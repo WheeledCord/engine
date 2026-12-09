@@ -69,7 +69,7 @@ app.CaptureInput = ArenaCaptureInput;
 
 `Draw` renders the world's columns and then draws custom art over the canvas rectangles (`CanvasGetRect`, `CanvasGetClip`); the canvas itself draws nothing. `Shutdown` frees the canvas and the collision world; the world is caller-owned storage with no heap of its own.
 
-Treat a save file as a deliberate boundary. Serialize durable facts such as level identifier, score, unlocked items, and player checkpoint. On load, validate the file, set those facts, then call the same round-spawn function used for a reset. Do not serialize raw row addresses, packed handles, canvas ids, or the spatial hash; all are transient implementation details. A networked game replicates the world itself through `core/mealy_net.h` snapshots instead — see [networking](networking.md).
+Treat a save file as a deliberate boundary. Either serialize durable facts (level identifier, score, unlocked items) or use `trench_world_save_file` / `trench_world_load_file` (or `(world-save! path)` / `(world-load! path)` from Scheme) to persist a schema-checked, zero-base `TWLD` snapshot of `TrenchWorld` and all registered extension tables atomically. On load, `trench_world_load_file` validates the magic, version, `ext_count`, and `trench_world_schema_hash` transactionally before swapping the live world. Do not serialize raw row pointers, canvas ids, or the spatial hash; all are transient implementation details. A networked game replicates the world itself through `core/mealy_net.h` snapshots instead — see [networking](networking.md).
 
 ```text
 load durable facts -> validate -> ArenaSpawnRound -> register collision proxies

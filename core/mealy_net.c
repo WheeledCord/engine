@@ -11,31 +11,16 @@
 #include <string.h>
 static TrenchWorld s_empty; /* zero baseline for FULL snapshots */
 static unsigned char s_scratch[MEALY_MAX_CHUNKS * MEALY_CHUNK_PAYLOAD];
-static uint32_t HashFieldMeta(uint32_t h, const TrenchFieldMeta *f) {
-    for (const char *s = f->name; s && *s; ++s) { h ^= (uint8_t)*s; h *= 16777619u; }
-    h ^= (uint32_t)f->type; h *= 16777619u; h ^= f->col_id; h *= 16777619u;
-    h ^= f->networked ? 1u : 0u; h *= 16777619u;
-    for (const char *s = f->target_kind; s && *s; ++s) { h ^= (uint8_t)*s; h *= 16777619u; }
-    return h;
-}
-/* FNV-1a over the three built-in kinds' and any registered extension tables' metadata: once at init. */
+/* FNV-1a over built-in & extension schema metadata (trench_world_schema_hash), plus MealyNet's
+   per-extension replication-ring presence bit. */
 static uint32_t SchemaHash(const TrenchWorld *world) {
-    const TrenchFieldMeta *t[3] = {trench_body_fields, trench_renderable_fields, trench_iso_actor_fields};
-    const uint32_t n[3] = {TRENCH_BODY_FIELD_COUNT, TRENCH_RENDERABLE_FIELD_COUNT, TRENCH_ISO_ACTOR_FIELD_COUNT};
-    uint32_t h = 2166136261u;
-    for (int k = 0; k < 3; k++) for (uint32_t i = 0; i < n[k]; i++) {
-        h = HashFieldMeta(h, &t[k][i]);
-    }
+    uint32_t h = trench_world_schema_hash(world);
     if (world != NULL) {
-        for (uint32_t k = 0u; k < world->ext_count; k++) {
-            const TrenchTableVTable *vt = world->ext_tables[k].vt;
-            if (vt == NULL) continue;
-            for (const char *s = vt->name; s && *s; ++s) { h ^= (uint8_t)*s; h *= 16777619u; }
-            h ^= vt->kind_id; h *= 16777619u;
-            h ^= vt->capacity; h *= 16777619u;
+        uint32_t ext_n = world->ext_count;
+        if (ext_n > TRENCH_MAX_EXT_TABLES) ext_n = TRENCH_MAX_EXT_TABLES;
+        for (uint32_t k = 0u; k < ext_n; k++) {
+            if (world->ext_tables[k].vt == NULL) continue;
             h ^= (world->ext_tables[k].ring_and_scratch_buf != NULL) ? 1u : 0u; h *= 16777619u;
-            h ^= vt->field_count; h *= 16777619u;
-            for (uint32_t i = 0u; i < vt->field_count; i++) h = HashFieldMeta(h, &vt->fields[i]);
         }
     }
     return h;

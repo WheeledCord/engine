@@ -1187,6 +1187,32 @@ static s7_pointer BWorldExtHandles(s7_scheme *sc, s7_pointer args)
     return list;
 }
 
+/* (world-save! path): save the world snapshot atomically to path (forbidden inside stratum 2). */
+static s7_pointer BWorldSave(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    if (sm->active_ctx != NULL)
+        return MealyError(sc, sm, "stratum-2 row isolation: world-save! is forbidden inside stratum 2");
+    if (!s7_is_string(s7_car(args)))
+        return s7_wrong_type_arg_error(sc, "world-save!", 1, s7_car(args), "a file path string");
+    return s7_make_boolean(sc, trench_world_save_file(sm->world, s7_string(s7_car(args))));
+}
+
+/* (world-load! path): transactionally load a world snapshot from path (forbidden inside stratum 2). */
+static s7_pointer BWorldLoad(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    if (sm->active_ctx != NULL)
+        return MealyError(sc, sm, "stratum-2 row isolation: world-load! is forbidden inside stratum 2");
+    if (!s7_is_string(s7_car(args)))
+        return s7_wrong_type_arg_error(sc, "world-load!", 1, s7_car(args), "a file path string");
+    return s7_make_boolean(sc, trench_world_load_file(sm->world, s7_string(s7_car(args))));
+}
+
 /* ---- canvas: skinless layout and pointer state ------------------------------------------------ */
 /* The canvas builtins mirror core/canvas.h one-for-one and stay 100% headless: no raylib here,
    only rectangles and pointer answers. Mutating calls error when no canvas is bound; queries
@@ -1675,6 +1701,10 @@ TrenchScriptMealy *TrenchScriptMealyOpen(TrenchWorld *world)
                        "(ctx-input i) (list tick player-id buttons move-x move-y yaw pitch), or #f outside stratum 2");
     s7_define_function(sc, "world-bodies", BWorldBodies, 0, 0, false,
                        "(world-bodies) list of every live body handle, ascending slot order");
+    s7_define_function(sc, "world-save!", BWorldSave, 1, 0, false,
+                       "(world-save! path) save the world snapshot to a file (forbidden inside stratum 2)");
+    s7_define_function(sc, "world-load!", BWorldLoad, 1, 0, false,
+                       "(world-load! path) load a world snapshot from a file (forbidden inside stratum 2)");
     s7_define_function(sc, "canvas-id", BCanvasId, 1, 0, false,
                        "(canvas-id name) the stable integer canvas id of a string or symbol");
     s7_define_function(sc, "canvas-begin!", BCanvasBegin, 7, 0, false,
@@ -1754,6 +1784,8 @@ TrenchScriptMealy *TrenchScriptMealyOpen(TrenchWorld *world)
 /* Match TrenchGen.EmitC.toUpperSnakeCase: split on _, -, space, and uppercase transitions. */
 static void FormatKindIdConst(const char *kind_name, char *out, size_t cap)
 {
+    if (!out || cap == 0u)
+        return;
     size_t pos = 0u;
     const char *prefix = "TRENCH_";
     for (size_t i = 0u; prefix[i] && pos + 1u < cap; ++i)
@@ -1794,11 +1826,6 @@ bool TrenchScriptMealySyncTables(TrenchScriptMealy *sm)
     if (!sm || !sm->sc || !sm->world)
         return false;
     s7_scheme *sc = sm->sc;
-    for (uint32_t i = 0u; i < sm->extCount; ++i)
-        FreeSchema(&sm->ext[i].schema);
-    memset(sm->ext, 0, sizeof sm->ext);
-    sm->extCount = 0u;
-
     uint32_t count = sm->world->ext_count;
     if (count > TRENCH_MAX_EXT_TABLES)
         count = TRENCH_MAX_EXT_TABLES;
@@ -1807,8 +1834,19 @@ bool TrenchScriptMealySyncTables(TrenchScriptMealy *sm)
     {
         const TrenchTableVTable *vt = sm->world->ext_tables[i].vt;
         void *tbl = sm->world->ext_tables[i].table;
-        if (!vt || !vt->name || !tbl || vt->kind_id < 4u || vt->kind_id > 255u)
+        if (!vt || !vt->name || !vt->name[0] || !tbl || vt->kind_id < 4u || vt->kind_id > 255u)
             return false;
+    }
+
+    for (uint32_t i = 0u; i < sm->extCount; ++i)
+        FreeSchema(&sm->ext[i].schema);
+    memset(sm->ext, 0, sizeof sm->ext);
+    sm->extCount = 0u;
+
+    for (uint32_t i = 0u; i < count; ++i)
+    {
+        const TrenchTableVTable *vt = sm->world->ext_tables[i].vt;
+        void *tbl = sm->world->ext_tables[i].table;
         uint32_t idx = sm->extCount++;
         sm->ext[idx].kind_id = vt->kind_id;
         sm->ext[idx].vt = vt;
@@ -1828,6 +1866,7 @@ bool TrenchScriptMealySyncTables(TrenchScriptMealy *sm)
                 FreeSchema(&sm->ext[j].schema);
             memset(sm->ext, 0, sizeof sm->ext);
             sm->extCount = 0u;
+            s7_gc_protect_via_location(sc, s7_nil(sc), sm->extCacheLoc);
             return false;
         }
         cached = s7_cons(sc, sm->ext[i].kindSym, cached);

@@ -2761,7 +2761,8 @@ static void TrenchGenSchemaHazardChecks(void)
               "  (\"col\"   color #t)\n"
               "  (\"qpos\"  q10  #t \"-256\")\n"
               "  (\"ref\"   (handle \"body\") #t)\n"
-              "  (field   i32  #f \"7\"))\n", f);
+              "  (field   i32  #f \"7\")\n"
+              "  (field   i32  i32 #t))\n", f);
         fclose(f);
         char cmd[512];
         snprintf(cmd, sizeof cmd, "%s --schema %s --header-out %s --source-out %s >/dev/null 2>&1",
@@ -2823,6 +2824,202 @@ static void TrenchGenSchemaHazardChecks(void)
     remove(out_c);
 }
 
+static void DummySaveHandler(TrenchRowCtx *ctx, uint32_t self_handle, uint32_t slot)
+{
+    (void)ctx;
+    (void)self_handle;
+    (void)slot;
+}
+
+static void WorldSaveLoadChecks(void)
+{
+    TrenchWorld *sw = calloc(1, sizeof *sw);
+    TrenchWorld *lw = calloc(1, sizeof *lw);
+    TrenchGameStateTable *sg = calloc(1, sizeof *sg);
+    TrenchGameStateTable *lg = calloc(1, sizeof *lg);
+    TrenchUnitTable *su = calloc(1, sizeof *su);
+    TrenchUnitTable *lu = calloc(1, sizeof *lu);
+    Check(sw && lw && sg && lg && su && lu, "save/load test allocs");
+    if (!sw || !lw || !sg || !lg || !su || !lu)
+        goto cleanup;
+
+    trench_world_init(sw);
+    trench_world_init(lw);
+    /* Register ext tables with ring_and_scratch_buf == NULL (offline single-player mode). */
+    Check(trench_world_register_table(sw, &trench_game_state_vtable, sg, NULL) &&
+              trench_world_register_table(sw, &trench_unit_vtable, su, NULL) &&
+              trench_world_register_table(lw, &trench_game_state_vtable, lg, NULL) &&
+              trench_world_register_table(lw, &trench_unit_vtable, lu, NULL),
+          "save/load registers ext tables with NULL ring_and_scratch_buf");
+
+    sw->tick = 42u;
+    uint32_t p = trench_body_spawn(&sw->bodies);
+    uint32_t pslot = trench_handle_slot(p);
+    sw->bodies.col_pos_x[pslot] = 1024;
+    sw->bodies.col_pos_y[pslot] = 2048;
+    sw->bodies.col_pos_z[pslot] = -512;
+    sw->bodies.col_vel_x[pslot] = 64;
+    sw->bodies.col_vel_y[pslot] = -32;
+    sw->bodies.col_vel_z[pslot] = 16;
+    sw->bodies.col_yaw[pslot] = 1.25f;
+    sw->bodies.col_flags[pslot] = 7u;
+
+    uint32_t c = trench_body_spawn(&sw->bodies);
+    uint32_t cslot = trench_handle_slot(c);
+    sw->bodies.col_parent[cslot] = p;
+    sw->bodies.col_pos_x[cslot] = 256;
+    sw->bodies.col_pos_y[cslot] = 512;
+    sw->bodies.col_pos_z[cslot] = 128;
+    sw->bodies.col_flags[cslot] = 9u;
+
+    uint32_t r = trench_renderable_spawn(&sw->renderables);
+    uint32_t rslot = trench_handle_slot(r);
+    sw->renderables.col_body[rslot] = c;
+    sw->renderables.col_mesh_id[rslot] = 3u;
+    sw->renderables.col_texture_id[rslot] = 4u;
+    sw->renderables.col_shader_id[rslot] = 2u;
+    sw->renderables.col_tint[rslot] = (TrenchColor){10u, 20u, 30u, 200u};
+    sw->renderables.col_visible[rslot] = true;
+
+    uint32_t a = trench_iso_actor_spawn(&sw->iso_actors);
+    uint32_t aslot = trench_handle_slot(a);
+    sw->iso_actors.col_parent[aslot] = p;
+    sw->iso_actors.col_hex_q[aslot] = -3;
+    sw->iso_actors.col_hex_r[aslot] = 5;
+    sw->iso_actors.col_elevation[aslot] = 1024;
+    sw->iso_actors.col_facing[aslot] = 2;
+    sw->iso_actors.col_anim_clip[aslot] = 4u;
+    sw->iso_actors.col_anim_frame[aslot] = 11u;
+
+    uint32_t g0 = trench_game_state_spawn(sg);
+    uint32_t gslot = trench_handle_slot(g0);
+    sg->col_seed[gslot] = 777;
+    sg->col_phase[gslot] = 2;
+    sg->col_phase_t[gslot] = 0.75f;
+    sg->col_active[gslot] = true;
+    sg->col_tint[gslot] = (TrenchColor){9u, 8u, 7u, 255u};
+
+    uint32_t u0 = trench_unit_spawn(su);
+    uint32_t uslot = trench_handle_slot(u0);
+    su->col_owner[uslot] = c;
+    su->col_pos_x[uslot] = 1280;
+    su->col_hp[uslot] = 85;
+    su->col_score[uslot] = 450u;
+    su->col_speed[uslot] = 3.5f;
+    su->col_dead[uslot] = false;
+
+    const char *save_path = "/tmp/trench_w9_save.twld";
+    Check(trench_world_save_file(sw, save_path), "trench_world_save_file writes TWLD snapshot");
+
+    /* Seed dirty state and handler pointers on lw before loading. */
+    int sentinel = 0x1234;
+    lw->body_handler = DummySaveHandler;
+    lw->handler_user = &sentinel;
+    lw->tick = 999u;
+    lw->cmd_count = 3u;
+    lw->fx_count = 2u;
+    lw->inbox_mask[0] = UINT64_C(1);
+    lw->fired_mask[0] = UINT64_C(1);
+    (void)trench_body_spawn(&lw->bodies);
+    uint32_t dirty_u = trench_unit_spawn(lu);
+    lu->col_hp[trench_handle_slot(dirty_u)] = 123;
+
+    Check(trench_world_load_file(lw, save_path), "trench_world_load_file restores TWLD snapshot");
+    Check(lw->tick == 42u && lw->body_handler == DummySaveHandler && lw->handler_user == &sentinel &&
+              lw->ext_count == 2u && lw->ext_tables[0].table == lg && lw->ext_tables[1].table == lu,
+          "load preserves handler/user/ext bindings and restores tick");
+    Check(lw->cmd_count == 0u && lw->fx_count == 0u &&
+              lw->inbox_mask[0] == UINT64_C(0) && lw->fired_mask[0] == UINT64_C(0),
+          "load clears transient command/fx queues and wake masks");
+    Check(trench_body_alive(&lw->bodies, p) && trench_body_alive(&lw->bodies, c) &&
+              lw->bodies.col_parent[cslot] == p &&
+              lw->bodies.col_pos_x[pslot] == 1024 && lw->bodies.col_pos_y[pslot] == 2048 &&
+              lw->bodies.col_pos_z[pslot] == -512 && lw->bodies.col_vel_x[pslot] == 64 &&
+              lw->bodies.col_vel_y[pslot] == -32 && lw->bodies.col_vel_z[pslot] == 16 &&
+              lw->bodies.col_yaw[pslot] == 1.25f && lw->bodies.col_flags[pslot] == 7u &&
+              lw->bodies.col_flags[cslot] == 9u &&
+              lw->depth[cslot] == 1u &&
+              lw->world_x[cslot] == 1280 && lw->world_y[cslot] == 2560 && lw->world_z[cslot] == -384,
+          "load restores parent-child hierarchy, velocities/yaw/flags, and propagates world_{x,y,z}");
+    Check(trench_renderable_alive(&lw->renderables, r) &&
+              lw->renderables.col_body[rslot] == c && lw->renderables.col_mesh_id[rslot] == 3u &&
+              lw->renderables.col_texture_id[rslot] == 4u && lw->renderables.col_shader_id[rslot] == 2u &&
+              lw->renderables.col_tint[rslot].r == 10u && lw->renderables.col_visible[rslot],
+          "load restores renderables");
+    Check(trench_iso_actor_alive(&lw->iso_actors, a) &&
+              lw->iso_actors.col_parent[aslot] == p && lw->iso_actors.col_hex_q[aslot] == -3 &&
+              lw->iso_actors.col_hex_r[aslot] == 5 && lw->iso_actors.col_elevation[aslot] == 1024 &&
+              lw->iso_actors.col_facing[aslot] == 2 && lw->iso_actors.col_anim_clip[aslot] == 4u &&
+              lw->iso_actors.col_anim_frame[aslot] == 11u,
+          "load restores iso_actors");
+    Check(trench_game_state_alive(lg, g0) && lg->col_seed[gslot] == 777 &&
+              lg->col_phase[gslot] == 2 && lg->col_phase_t[gslot] == 0.75f &&
+              lg->col_active[gslot] && lg->col_tint[gslot].r == 9u &&
+              trench_unit_alive(lu, u0) && lu->col_owner[uslot] == c &&
+              lu->col_pos_x[uslot] == 1280 && lu->col_hp[uslot] == 85 &&
+              lu->col_score[uslot] == 450u && lu->col_speed[uslot] == 3.5f && !lu->col_dead[uslot],
+          "load restores custom extension tables registered without ring buffers");
+
+    /* Transactional rejection checks: truncated file, bad magic, schema_hash mismatch. */
+    size_t raw_len = 0u;
+    unsigned char *raw = CoreReadData(save_path, &raw_len);
+    Check(raw != NULL && raw_len > 16u, "read raw save bytes for tamper tests");
+    if (raw != NULL && raw_len > 16u)
+    {
+        lw->tick = 55u;
+        lu->col_hp[uslot] = 77;
+
+        const char *trunc_path = "/tmp/trench_w9_trunc.twld";
+        FILE *tf = fopen(trunc_path, "wb");
+        if (tf)
+        {
+            fwrite(raw, 1u, raw_len / 2u, tf);
+            fclose(tf);
+            Check(!trench_world_load_file(lw, trunc_path) && lw->tick == 55u && lu->col_hp[uslot] == 77,
+                  "load rejects truncated file and leaves live world unmodified");
+            remove(trunc_path);
+        }
+
+        uint8_t *bad_magic = malloc(raw_len);
+        uint8_t *bad_hash = malloc(raw_len);
+        if (bad_magic && bad_hash)
+        {
+            memcpy(bad_magic, raw, raw_len);
+            bad_magic[0] = (uint8_t)'X';
+            Check(!trench_world_read_save(lw, bad_magic, raw_len) && lw->tick == 55u && lu->col_hp[uslot] == 77,
+                  "read_save rejects wrong magic and leaves live world unmodified");
+
+            memcpy(bad_hash, raw, raw_len);
+            bad_hash[8] ^= 0xFFu;
+            Check(!trench_world_read_save(lw, bad_hash, raw_len) && lw->tick == 55u && lu->col_hp[uslot] == 77,
+                  "read_save rejects schema_hash mismatch and leaves live world unmodified");
+        }
+        free(bad_magic);
+        free(bad_hash);
+
+        TrenchWorld *empty_ext_w = calloc(1, sizeof *empty_ext_w);
+        if (empty_ext_w)
+        {
+            trench_world_init(empty_ext_w);
+            empty_ext_w->tick = 17u;
+            Check(!trench_world_read_save(empty_ext_w, raw, raw_len) && empty_ext_w->tick == 17u,
+                  "read_save rejects ext_count/schema mismatch on world without registered tables");
+            free(empty_ext_w);
+        }
+        CoreFreeData(raw);
+    }
+
+    remove(save_path);
+
+cleanup:
+    free(sw);
+    free(lw);
+    free(sg);
+    free(lg);
+    free(su);
+    free(lu);
+}
+
 int main(void)
 {
     CanvasHeadlessChecks();
@@ -2848,6 +3045,7 @@ int main(void)
     MealyNetChecks();
     MealyNetExtChecks();
     TrenchGenSchemaHazardChecks();
+    WorldSaveLoadChecks();
     BinAssetsChecks();
     if (failures)
     {

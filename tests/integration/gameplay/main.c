@@ -490,6 +490,91 @@ static void ExtTableScriptChecks(Test *test)
     Check(test, ok && units->count == 1u,
           "stratum 2 refuses ext-destroy!");
 
+    /* Scheme (world-save! path) and (world-load! path) round-trip + Stratum-2 isolation. */
+    const char *save_path = "/tmp/trench_w9_scheme.twld";
+    const char *stratum2_save_path = "/tmp/trench_w9_scheme_s2.twld";
+    remove(save_path);
+    remove(stratum2_save_path);
+    ok = TrenchScriptMealyEval(
+        sm,
+        "(world-save! \"/tmp/trench_w9_scheme.twld\")",
+        &answer);
+    Check(test, ok && answer && strcmp(answer, "#t") == 0,
+          "(world-save! path) succeeds outside stratum 2");
+    free(answer);
+    answer = NULL;
+
+    uint32_t saved_tick = mw->tick;
+    ok = TrenchScriptMealyEval(
+        sm,
+        "(begin\n"
+        "  (set! (b 'pos_x) 9999)\n"
+        "  (set! (u1 'hp) 1)\n"
+        "  (ext-spawn! TRENCH_UNIT_KIND_ID)\n"
+        "  (and (= (u1 'hp) 1) (= (length (world-ext-handles TRENCH_UNIT_KIND_ID)) 2)))",
+        &answer);
+    Check(test, ok && answer && strcmp(answer, "#t") == 0,
+          "world mutated before (world-load! path)");
+    free(answer);
+    answer = NULL;
+
+    ok = TrenchScriptMealyEval(
+        sm,
+        "(world-load! \"/tmp/trench_w9_scheme.twld\")",
+        &answer);
+    Check(test, ok && answer && strcmp(answer, "#t") == 0,
+          "(world-load! path) succeeds outside stratum 2");
+    free(answer);
+    answer = NULL;
+
+    ok = TrenchScriptMealyEval(
+        sm,
+        "(and (= (b 'pos_x) 512)\n"
+        "     (= (gs 'seed) 1337)\n"
+        "     (= (u1 'hp) 75)\n"
+        "     (equal? (p1 'shooter) u1)\n"
+        "     (= (length (world-ext-handles TRENCH_UNIT_KIND_ID)) 1))",
+        &answer);
+    Check(test, ok && answer && strcmp(answer, "#t") == 0 && mw->tick == saved_tick,
+          "(world-load! path) restores both body and ext rows and tick");
+    free(answer);
+    answer = NULL;
+
+    ok = TrenchScriptMealyEval(
+        sm,
+        "(varlet (rootlet) 's2-load-ran #f)\n"
+        "(set! (b 'next_think_tick) (+ (world-tick) 1))\n"
+        "(define (on-body-tick self inbox fired)\n"
+        "  (world-load! \"/tmp/trench_w9_scheme.twld\")\n"
+        "  (varlet (rootlet) 's2-load-ran #t))\n",
+        NULL);
+    trench_world_step(mw, NULL, 0u, 1024u);
+    ok = TrenchScriptMealyEval(sm, "s2-load-ran", &answer);
+    Check(test, ok && answer && strcmp(answer, "#f") == 0 && units->col_hp[0] == 75 && mw->tick == saved_tick + 1u,
+          "stratum 2 refuses (world-load! path) with isolation error without corrupting tick");
+    free(answer);
+    answer = NULL;
+
+    ok = TrenchScriptMealyEval(
+        sm,
+        "(varlet (rootlet) 's2-save-ran #f)\n"
+        "(set! (b 'next_think_tick) (+ (world-tick) 1))\n"
+        "(define (on-body-tick self inbox fired)\n"
+        "  (world-save! \"/tmp/trench_w9_scheme_s2.twld\")\n"
+        "  (varlet (rootlet) 's2-save-ran #t))\n",
+        NULL);
+    trench_world_step(mw, NULL, 0u, 1024u);
+    ok = TrenchScriptMealyEval(sm, "s2-save-ran", &answer);
+    FILE *s2f = fopen(stratum2_save_path, "rb");
+    Check(test, ok && answer && strcmp(answer, "#f") == 0 && s2f == NULL,
+          "stratum 2 refuses (world-save! path) with isolation error");
+    if (s2f)
+        fclose(s2f);
+    free(answer);
+    answer = NULL;
+    remove(save_path);
+    remove(stratum2_save_path);
+
     /* SyncTables idempotency + Reload preserving TRENCH_<EXT>_KIND_ID constants. */
     Check(test, TrenchScriptMealySyncTables(sm) && TrenchScriptMealySyncTables(sm),
           "TrenchScriptMealySyncTables is idempotent across repeated calls");

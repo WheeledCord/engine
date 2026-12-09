@@ -162,11 +162,11 @@ private def parseFieldArgs (args : List SExpr) : Except String FieldDecl :=
 private def parseField : SExpr → Except String FieldDecl
   | .list (.atom "field" :: rest) =>
     match rest with
-    | [tyCandidate, _] | [tyCandidate, _, _] =>
+    | [tyCandidate, netCandidate] | [tyCandidate, netCandidate, _] =>
       -- Distinguish a field literally named "field" (field type #t [def]) from (field name type #t [def])
-      match parseFieldType tyCandidate with
-      | .ok _ => parseFieldArgs (.atom "field" :: rest)
-      | .error _ => parseFieldArgs rest
+      match parseFieldType tyCandidate, expectBool netCandidate with
+      | .ok _, .ok _ => parseFieldArgs (.atom "field" :: rest)
+      | _, _ => parseFieldArgs rest
     | _ => parseFieldArgs rest
   | .list xs => parseFieldArgs xs
   | _ => .error "Expected field declaration list"

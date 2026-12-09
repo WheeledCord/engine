@@ -74,6 +74,7 @@ World and rows:
 | `(mark-teleported!)` | mark this row as teleported (stratum 2) |
 | `(ctx-dt-q10)` / `(ctx-inbox-tag)` / `(ctx-input-count)` / `(ctx-input i)` | this tick's context |
 | `(world-bodies)` | every live body handle, ascending slot order |
+| `(world-save! path)` / `(world-load! path)` | save or transactionally load a schema-checked `TWLD` world snapshot (outside stratum 2) |
 | `(ext-spawn! kind-id)` | spawn a row in a registered extension table (outside stratum 2) |
 | `(ext-destroy! h)` | destroy an extension row (outside stratum 2) |
 | `(ext-alive? h)` | whether the extension handle names a live row (safe in stratum 2) |

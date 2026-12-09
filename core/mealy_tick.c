@@ -2,7 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 #include "core/mealy_tick.h"
+#include "core/file.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -326,8 +328,10 @@ bool trench_world_register_table(TrenchWorld *w, const TrenchTableVTable *vt,
     if (w == NULL || vt == NULL || table_storage == NULL) {
         return false;
     }
-    if (vt->name == NULL || vt->kind_id < 4u || vt->kind_id > 255u ||
-        vt->capacity == 0u || vt->byte_size == 0u || (vt->byte_size & (size_t)15u) != 0u) {
+    if (vt->name == NULL || vt->name[0] == '\0' || vt->kind_id < 4u || vt->kind_id > 255u ||
+        vt->capacity == 0u || (vt->capacity & 63u) != 0u || vt->capacity > 1048576u ||
+        vt->byte_size == 0u || (vt->byte_size & (size_t)15u) != 0u ||
+        (vt->field_count > 0u && vt->fields == NULL)) {
         return false;
     }
     if (trench_ext_ring_bytes(vt) == 0u) {
@@ -705,4 +709,331 @@ bool trench_world_ring_read_delta(const TrenchWorldRing *ring, uint32_t base_tic
     target->tick = new_tick;
     rebuild_hierarchy_and_propagate(target);
     return true;
+}
+
+#define TRENCH_SAVE_MAGIC_0 ((uint8_t)'T')
+#define TRENCH_SAVE_MAGIC_1 ((uint8_t)'W')
+#define TRENCH_SAVE_MAGIC_2 ((uint8_t)'L')
+#define TRENCH_SAVE_MAGIC_3 ((uint8_t)'D')
+#define TRENCH_SAVE_VERSION 1u
+#define TRENCH_SAVE_HEADER_BYTES 16u
+
+static inline void write_be16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)(v);
+}
+
+static inline void write_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)(v);
+}
+
+static inline uint16_t read_be16(const uint8_t *p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static inline uint32_t read_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static uint32_t hash_field_meta(uint32_t h, const TrenchFieldMeta *f) {
+    for (const char *s = f->name; s != NULL && *s != '\0'; ++s) {
+        h ^= (uint8_t)*s;
+        h *= 16777619u;
+    }
+    h ^= (uint32_t)f->type;
+    h *= 16777619u;
+    h ^= f->col_id;
+    h *= 16777619u;
+    h ^= f->networked ? 1u : 0u;
+    h *= 16777619u;
+    for (const char *s = f->target_kind; s != NULL && *s != '\0'; ++s) {
+        h ^= (uint8_t)*s;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+uint32_t trench_world_schema_hash(const TrenchWorld *w) {
+    const TrenchFieldMeta *t[3] = {
+        trench_body_fields,
+        trench_renderable_fields,
+        trench_iso_actor_fields
+    };
+    const uint32_t n[3] = {
+        TRENCH_BODY_FIELD_COUNT,
+        TRENCH_RENDERABLE_FIELD_COUNT,
+        TRENCH_ISO_ACTOR_FIELD_COUNT
+    };
+    uint32_t h = 2166136261u;
+    for (int k = 0; k < 3; ++k) {
+        for (uint32_t i = 0u; i < n[k]; ++i) {
+            h = hash_field_meta(h, &t[k][i]);
+        }
+    }
+    if (w != NULL) {
+        uint32_t ext_n = w->ext_count;
+        if (ext_n > TRENCH_MAX_EXT_TABLES) {
+            ext_n = TRENCH_MAX_EXT_TABLES;
+        }
+        for (uint32_t k = 0u; k < ext_n; ++k) {
+            const TrenchTableVTable *vt = w->ext_tables[k].vt;
+            if (vt == NULL) {
+                continue;
+            }
+            for (const char *s = vt->name; s != NULL && *s != '\0'; ++s) {
+                h ^= (uint8_t)*s;
+                h *= 16777619u;
+            }
+            h ^= vt->kind_id;
+            h *= 16777619u;
+            h ^= vt->capacity;
+            h *= 16777619u;
+            h ^= (w->ext_tables[k].table != NULL || w->ext_tables[k].ring_and_scratch_buf != NULL) ? 1u : 0u;
+            h *= 16777619u;
+            h ^= vt->field_count;
+            h *= 16777619u;
+            if (vt->fields != NULL) {
+                for (uint32_t i = 0u; i < vt->field_count; ++i) {
+                    h = hash_field_meta(h, &vt->fields[i]);
+                }
+            }
+        }
+    }
+    return h;
+}
+
+static bool validate_save_ext_tables(const TrenchWorld *w, bool need_write, bool need_read) {
+    if (w->ext_count > TRENCH_MAX_EXT_TABLES) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < w->ext_count; ++i) {
+        const TrenchTableVTable *vt = w->ext_tables[i].vt;
+        if (vt == NULL || vt->init == NULL || vt->byte_size == 0u ||
+            w->ext_tables[i].table == NULL) {
+            return false;
+        }
+        if (need_write && vt->write_delta == NULL) {
+            return false;
+        }
+        if (need_read && vt->read_delta == NULL) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void free_ext_ptrs(void **ptrs, uint32_t count) {
+    for (uint32_t i = 0u; i < count; ++i) {
+        free(ptrs[i]);
+        ptrs[i] = NULL;
+    }
+}
+
+bool trench_world_write_save(const TrenchWorld *w, uint8_t *buf, size_t cap, size_t *out_len) {
+    if (out_len != NULL) {
+        *out_len = 0u;
+    }
+    if (w == NULL || buf == NULL || cap < TRENCH_SAVE_HEADER_BYTES ||
+        !validate_save_ext_tables(w, true, false)) {
+        return false;
+    }
+
+    TrenchBodyTable *eb = (TrenchBodyTable *)calloc(1, sizeof(*eb));
+    TrenchRenderableTable *er = (TrenchRenderableTable *)calloc(1, sizeof(*er));
+    TrenchIsoActorTable *ei = (TrenchIsoActorTable *)calloc(1, sizeof(*ei));
+    void *ext_empty[TRENCH_MAX_EXT_TABLES] = {0};
+    bool alloc_ok = (eb != NULL && er != NULL && ei != NULL);
+    for (uint32_t i = 0u; alloc_ok && i < w->ext_count; ++i) {
+        ext_empty[i] = calloc(1, w->ext_tables[i].vt->byte_size);
+        if (ext_empty[i] == NULL) {
+            alloc_ok = false;
+        }
+    }
+
+    bool ok = false;
+    size_t payload_bytes = 0u;
+    if (alloc_ok) {
+        trench_body_init(eb);
+        trench_renderable_init(er);
+        trench_iso_actor_init(ei);
+        for (uint32_t i = 0u; i < w->ext_count; ++i) {
+            w->ext_tables[i].vt->init(ext_empty[i]);
+        }
+
+        TrenchBitWriter bw;
+        trench_bw_init(&bw, buf + TRENCH_SAVE_HEADER_BYTES, cap - TRENCH_SAVE_HEADER_BYTES);
+        trench_bw_put_bits(&bw, (uint64_t)w->tick, 32u);
+        ok = !bw.overflow &&
+             trench_body_write_delta(eb, &w->bodies, &bw) &&
+             trench_renderable_write_delta(er, &w->renderables, &bw) &&
+             trench_iso_actor_write_delta(ei, &w->iso_actors, &bw);
+        for (uint32_t i = 0u; ok && i < w->ext_count; ++i) {
+            ok = w->ext_tables[i].vt->write_delta(ext_empty[i], w->ext_tables[i].table, &bw);
+        }
+        payload_bytes = trench_bw_bytes_written(&bw);
+        ok = ok && !bw.overflow && payload_bytes > 0u && payload_bytes <= (size_t)UINT32_MAX;
+    }
+
+    free_ext_ptrs(ext_empty, w->ext_count);
+    free(ei);
+    free(er);
+    free(eb);
+    if (!ok) {
+        return false;
+    }
+
+    buf[0] = TRENCH_SAVE_MAGIC_0;
+    buf[1] = TRENCH_SAVE_MAGIC_1;
+    buf[2] = TRENCH_SAVE_MAGIC_2;
+    buf[3] = TRENCH_SAVE_MAGIC_3;
+    write_be16(buf + 4u, (uint16_t)TRENCH_SAVE_VERSION);
+    write_be16(buf + 6u, (uint16_t)w->ext_count);
+    write_be32(buf + 8u, trench_world_schema_hash(w));
+    write_be32(buf + 12u, (uint32_t)payload_bytes);
+    if (out_len != NULL) {
+        *out_len = TRENCH_SAVE_HEADER_BYTES + payload_bytes;
+    }
+    return true;
+}
+
+bool trench_world_read_save(TrenchWorld *w, const uint8_t *data, size_t len) {
+    if (w == NULL || data == NULL || len < TRENCH_SAVE_HEADER_BYTES ||
+        !validate_save_ext_tables(w, false, true)) {
+        return false;
+    }
+    if (data[0] != TRENCH_SAVE_MAGIC_0 || data[1] != TRENCH_SAVE_MAGIC_1 ||
+        data[2] != TRENCH_SAVE_MAGIC_2 || data[3] != TRENCH_SAVE_MAGIC_3) {
+        return false;
+    }
+    uint16_t version = read_be16(data + 4u);
+    uint16_t ext_count = read_be16(data + 6u);
+    uint32_t schema_hash = read_be32(data + 8u);
+    uint32_t payload_bytes = read_be32(data + 12u);
+    if (version != TRENCH_SAVE_VERSION || (uint32_t)ext_count != w->ext_count ||
+        schema_hash != trench_world_schema_hash(w)) {
+        return false;
+    }
+    if (payload_bytes == 0u || (size_t)payload_bytes != len - TRENCH_SAVE_HEADER_BYTES ||
+        (len - TRENCH_SAVE_HEADER_BYTES) > (SIZE_MAX / 8u)) {
+        return false;
+    }
+
+    TrenchWorld *scratch = (TrenchWorld *)calloc(1, sizeof(*scratch));
+    TrenchBodyTable *eb = (TrenchBodyTable *)calloc(1, sizeof(*eb));
+    TrenchRenderableTable *er = (TrenchRenderableTable *)calloc(1, sizeof(*er));
+    TrenchIsoActorTable *ei = (TrenchIsoActorTable *)calloc(1, sizeof(*ei));
+    void *ext_empty[TRENCH_MAX_EXT_TABLES] = {0};
+    void *ext_scratch[TRENCH_MAX_EXT_TABLES] = {0};
+    bool alloc_ok = (scratch != NULL && eb != NULL && er != NULL && ei != NULL);
+    for (uint32_t i = 0u; alloc_ok && i < w->ext_count; ++i) {
+        size_t sz = w->ext_tables[i].vt->byte_size;
+        ext_empty[i] = calloc(1, sz);
+        ext_scratch[i] = calloc(1, sz);
+        if (ext_empty[i] == NULL || ext_scratch[i] == NULL) {
+            alloc_ok = false;
+        }
+    }
+
+    bool ok = false;
+    if (alloc_ok) {
+        trench_world_init(scratch);
+        trench_body_init(eb);
+        trench_renderable_init(er);
+        trench_iso_actor_init(ei);
+        for (uint32_t i = 0u; i < w->ext_count; ++i) {
+            w->ext_tables[i].vt->init(ext_empty[i]);
+            w->ext_tables[i].vt->init(ext_scratch[i]);
+        }
+
+        TrenchBitReader br;
+        trench_br_init(&br, data + TRENCH_SAVE_HEADER_BYTES, (size_t)payload_bytes * 8u);
+        uint32_t new_tick = (uint32_t)trench_br_get_bits(&br, 32u);
+        ok = !br.overflow &&
+             trench_body_read_delta(eb, &scratch->bodies, &br) &&
+             trench_renderable_read_delta(er, &scratch->renderables, &br) &&
+             trench_iso_actor_read_delta(ei, &scratch->iso_actors, &br);
+        for (uint32_t i = 0u; ok && i < w->ext_count; ++i) {
+            ok = w->ext_tables[i].vt->read_delta(ext_empty[i], ext_scratch[i], &br);
+        }
+        ok = ok && !br.overflow && ((br.bit_pos + 7u) >> 3) == (size_t)payload_bytes;
+        if (ok) {
+            scratch->tick = new_tick;
+            rebuild_hierarchy_and_propagate(scratch);
+
+            TrenchBodyHandlerFn saved_handler = w->body_handler;
+            void *saved_user = w->handler_user;
+            uint32_t saved_ext_count = w->ext_count;
+            uint8_t saved_ext[sizeof(w->ext_tables)];
+            memcpy(saved_ext, w->ext_tables, sizeof(saved_ext));
+
+            *w = *scratch;
+            w->body_handler = saved_handler;
+            w->handler_user = saved_user;
+            w->ext_count = saved_ext_count;
+            memcpy(w->ext_tables, saved_ext, sizeof(saved_ext));
+            for (uint32_t i = 0u; i < w->ext_count; ++i) {
+                memcpy(w->ext_tables[i].table, ext_scratch[i], w->ext_tables[i].vt->byte_size);
+            }
+        }
+    }
+
+    free_ext_ptrs(ext_scratch, w->ext_count);
+    free_ext_ptrs(ext_empty, w->ext_count);
+    free(ei);
+    free(er);
+    free(eb);
+    free(scratch);
+    return ok;
+}
+
+bool trench_world_save_file(const TrenchWorld *w, const char *path) {
+    if (w == NULL || path == NULL || path[0] == '\0' || !validate_save_ext_tables(w, true, false)) {
+        return false;
+    }
+    size_t cap = TRENCH_SAVE_HEADER_BYTES + 4u + sizeof(w->bodies) + sizeof(w->renderables) +
+                 sizeof(w->iso_actors) + 4096u;
+    for (uint32_t i = 0u; i < w->ext_count; ++i) {
+        const TrenchTableVTable *vt = w->ext_tables[i].vt;
+        size_t extra = vt->byte_size + ((size_t)(vt->capacity / 64u) + 1u) * 32u + 64u;
+        if (extra > SIZE_MAX - cap) {
+            return false;
+        }
+        cap += extra;
+    }
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (buf == NULL) {
+        return false;
+    }
+    size_t len = 0u;
+    bool ok = trench_world_write_save(w, buf, cap, &len);
+    if (ok) {
+        CoreAtomicFile af;
+        FILE *f = CoreAtomicBegin(&af, path);
+        if (f == NULL) {
+            ok = false;
+        } else {
+            ok = (fwrite(buf, 1u, len, f) == len);
+            ok = CoreAtomicCommit(&af, ok);
+        }
+    }
+    free(buf);
+    return ok;
+}
+
+bool trench_world_load_file(TrenchWorld *w, const char *path) {
+    if (w == NULL || path == NULL || path[0] == '\0') {
+        return false;
+    }
+    size_t len = 0u;
+    unsigned char *data = CoreReadData(path, &len);
+    if (data == NULL) {
+        return false;
+    }
+    bool ok = trench_world_read_save(w, (const uint8_t *)data, len);
+    CoreFreeData(data);
+    return ok;
 }

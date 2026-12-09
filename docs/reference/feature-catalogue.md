@@ -13,7 +13,7 @@ linked guide explains authoring where one exists.
 | Files | Data-root resolution, checked reads, atomic writes | `core/file.h` |
 | Networking | ENet-backed client/server endpoints, peer events, reliable messages and replaceable snapshots | `core/network.h`; [networking](../user/networking.md) |
 | Networking | Fixed server tick, a separate snapshot rate, and the client clock that draws the world in the past | `core/net_clock.h`; [networking](../user/networking.md) |
-| Simulation | Fixed-tick world of generational rows, bulk kernels, row-isolated reactive handlers and command queues | `core/mealy_tick.h` |
+| Simulation | Fixed-tick world of generational rows, bulk kernels, row-isolated reactive handlers and command queues; schema-checked save/load (`trench_world_save_file`, `trench_world_load_file`) | `core/mealy_tick.h` |
 | Simulation | World snapshot ring and bit-exact network deltas over the verified schema | `core/mealy_net.h`, `core/trench_schema_gen.h`, `core/trench_verified.h` |
 | Rendering | GLSL 120 shader tables, `#include` expansion, and frame uniforms | `core/shader.h`, `core/frame_uniforms.h` |
 | Rendering | Colour/depth render targets | `core/render_target.h` |

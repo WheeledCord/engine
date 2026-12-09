@@ -190,6 +190,12 @@ bool trench_world_register_table(TrenchWorld *w, const TrenchTableVTable *vt,
 void trench_world_init(TrenchWorld *w);
 void trench_world_step(TrenchWorld *w, const TrenchInputCmd *inputs, uint32_t input_count, uint32_t dt_q10);
 
+uint32_t trench_world_schema_hash(const TrenchWorld *w);
+bool trench_world_write_save(const TrenchWorld *w, uint8_t *buf, size_t cap, size_t *out_len);
+bool trench_world_read_save(TrenchWorld *w, const uint8_t *data, size_t len);
+bool trench_world_save_file(const TrenchWorld *w, const char *path);
+bool trench_world_load_file(TrenchWorld *w, const char *path);
+
 void trench_world_ring_init(TrenchWorldRing *ring);
 void trench_world_ring_push(TrenchWorldRing *ring, const TrenchWorld *w);
 bool trench_world_ring_write_delta(const TrenchWorldRing *ring, uint32_t base_tick,
