@@ -13,14 +13,30 @@ static void Segment(Vector2 a, Vector2 b, bool end, Color colour)
 {
     int x=(int)roundf(a.x),y=(int)roundf(a.y),tx=(int)roundf(b.x),ty=(int)roundf(b.y);
     int dx=abs(tx-x),dy=-abs(ty-y),sx=x<tx?1:-1,sy=y<ty?1:-1,error=dx+dy;
+    /* Horizontal run merging: consecutive emitted pixels on one row become a single
+       DrawRectangle. Runs are maximal in emission order and cover exactly the same pixel
+       centres as the per-pixel quads they replace (axis-aligned integer geometry), so coverage,
+       draw order and cross-segment double-draws are pixel-identical. The terminal pixel is
+       still owned only when end is set: segments own their start, not their end, and only the
+       last segment of an open path gets end. */
+    int runX=x,runY=y,runW=0;
     for (;;)
     {
-        if (x==tx && y==ty) { if(end) DrawRectangle(x,y,1,1,colour); break; }
-        DrawRectangle(x,y,1,1,colour);
+        bool last=(x==tx && y==ty);
+        if (last && !end) break;
+        if (runW && (y!=runY || x!=runX+runW*sx))
+        {
+            DrawRectangle(sx>0?runX:runX-runW+1,runY,runW,1,colour);
+            runW=0;
+        }
+        if (!runW) { runX=x; runY=y; }
+        runW++;
+        if (last) break;
         int twice=2*error;
         if (twice>=dy) { error+=dy; x+=sx; }
         if (twice<=dx) { error+=dx; y+=sy; }
     }
+    if (runW) DrawRectangle(sx>0?runX:runX-runW+1,runY,runW,1,colour);
 }
 bool CoreDrawPixelLine(Vector2 a, Vector2 b, Color colour)
 {

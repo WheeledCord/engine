@@ -2734,6 +2734,198 @@ static void CoreFontChecks(void)
     CoreFontFree(&font);
 }
 
+// ---- pixel primitives match an independent Bresenham reference, pixel for pixel ------------------
+/* The implementation merges horizontal runs into rectangles; this reference emits one pixel at a
+   time with the same integer-error walk, so any coverage drift in the optimisation shows up as a
+   mismatch. World coordinates map 1:1 to pixels under an identity 2D camera. */
+static unsigned char s_bresRef[320 * 240];
+static void BresRefSegment(Vector2 a, Vector2 b, bool end)
+{
+    int x = (int)roundf(a.x), y = (int)roundf(a.y), tx = (int)roundf(b.x), ty = (int)roundf(b.y);
+    int dx = abs(tx - x), dy = -abs(ty - y), sx = x < tx ? 1 : -1, sy = y < ty ? 1 : -1, err = dx + dy;
+    for (;;)
+    {
+        bool last = (x == tx && y == ty);
+        if (last && !end)
+            break;
+        if (x >= 0 && x < 320 && y >= 0 && y < 240)
+            s_bresRef[y * 320 + x] = 1;
+        if (last)
+            break;
+        int twice = 2 * err;
+        if (twice >= dy) { err += dy; x += sx; }
+        if (twice <= dx) { err += dx; y += sy; }
+    }
+}
+static bool BresCoverageMatches(void)
+{
+    Image img = LoadImageFromTexture(scratch.texture);
+    ImageFlipVertical(&img);
+    bool ok = true;
+    for (int y = 0; y < 240; y++)
+        for (int x = 0; x < 320; x++)
+            if ((GetImageColor(img, x, y).r > 0) != (s_bresRef[y * 320 + x] != 0))
+                ok = false;
+    UnloadImage(img);
+    return ok;
+}
+static bool BresLineExact(Vector2 a, Vector2 b)
+{
+    memset(s_bresRef, 0, sizeof s_bresRef);
+    BresRefSegment(a, b, true);
+    BeginTextureMode(scratch); ClearBackground(BLACK);
+    BeginMode2D((Camera2D){.zoom = 1});
+    bool drawn = CoreDrawPixelLine(a, b, WHITE);
+    EndMode2D(); EndTextureMode();
+    return drawn && BresCoverageMatches();
+}
+static bool BresPathExact(const Vector2 *p, size_t n, bool closed)
+{
+    memset(s_bresRef, 0, sizeof s_bresRef);
+    size_t segs = closed ? n : n - 1;
+    for (size_t i = 0; i < segs; i++)
+        BresRefSegment(p[i], p[(i + 1) % n], !closed && i == segs - 1);
+    BeginTextureMode(scratch); ClearBackground(BLACK);
+    BeginMode2D((Camera2D){.zoom = 1});
+    bool drawn = CoreDrawPixelPath(p, n, closed, WHITE);
+    EndMode2D(); EndTextureMode();
+    return drawn && BresCoverageMatches();
+}
+static void PixelBresenhamChecks(void)
+{
+    Check(BresLineExact((Vector2){10, 20}, (Vector2){60, 20}), "pixel line: horizontal matches Bresenham exactly");
+    Check(BresLineExact((Vector2){15, 5}, (Vector2){15, 70}), "pixel line: vertical matches Bresenham exactly");
+    Check(BresLineExact((Vector2){10, 10}, (Vector2){70, 28}), "pixel line: shallow matches Bresenham exactly");
+    Check(BresLineExact((Vector2){10, 10}, (Vector2){28, 70}), "pixel line: steep matches Bresenham exactly");
+    Check(BresLineExact((Vector2){10, 10}, (Vector2){60, 60}), "pixel line: diagonal matches Bresenham exactly");
+    Check(BresLineExact((Vector2){60, 10}, (Vector2){10, 60}), "pixel line: anti-diagonal matches Bresenham exactly");
+    Check(BresLineExact((Vector2){30, 30}, (Vector2){30, 30}), "pixel line: a single point draws exactly one pixel");
+    Check(BresLineExact((Vector2){70, 70}, (Vector2){10, 20}), "pixel line: reversed direction matches Bresenham exactly");
+    const Vector2 open[4] = {{10, 10}, {70, 25}, {90, 80}, {30, 90}};
+    Check(BresPathExact(open, 4, false), "pixel path: open matches Bresenham, terminal pixel only on the last segment");
+    Check(BresPathExact(open, 4, true), "pixel path: closed matches Bresenham with no double-owned corners");
+    const Vector2 two[2] = {{20, 20}, {80, 60}};
+    Check(BresPathExact(two, 2, false), "pixel path: two points open is a single segment");
+    Check(BresPathExact(two, 2, true), "pixel path: two points closed covers the segment both ways");
+}
+
+// ---- the importer welds shared corners into indexed uint16 meshes --------------------------------
+static void ModelIndexedMeshChecks(void)
+{
+    /* A quad as two triangles sharing an edge: six corners, four distinct (position, normal, uv,
+       colour, bone) tuples. The importer must weld the shared pair and emit 16-bit indices. */
+    char objPathBuf[256];
+    snprintf(objPathBuf, sizeof objPathBuf, "%s", Scratch("regression_weld.obj"));
+    FILE *f = fopen(objPathBuf, "w");
+    Check(f != NULL, "the welded-quad OBJ fixture opens");
+    if (f)
+    {
+        fputs("v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\n"
+              "vn 0 0 1\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n"
+              "f 1/1/1 2/2/1 3/3/1\nf 1/1/1 3/3/1 4/4/1\n", f);
+        fclose(f);
+    }
+    unsigned int fallback = rlGetTextureIdDefault();
+    Check(glIsTexture(fallback) == GL_TRUE, "raylib's default texture is live before importing");
+    ImportedModel quad = {0};
+    bool loaded = ModelImport(&quad, objPathBuf, NULL);
+    Check(loaded, "the shared-vertex OBJ imports");
+    if (loaded)
+    {
+        Check(quad.model.meshCount >= 1, "the welded quad produces a mesh");
+        const Mesh *m = &quad.model.meshes[0];
+        Check(m->indices != NULL, "the imported mesh is indexed, not a flat triangle soup");
+        Check(m->vertexCount == 4, "the six corners weld to four unique vertices");
+        Check(m->triangleCount == 2, "triangleCount is indexCount/3");
+        bool inRange = m->indices != NULL;
+        if (m->indices)
+            for (int i = 0; i < m->triangleCount * 3; i++)
+                if (m->indices[i] >= m->vertexCount)
+                    inRange = false;
+        Check(inRange, "every 16-bit index names a vertex inside the welded chunk");
+    }
+    ModelImportFree(&quad);
+    Check(glIsTexture(fallback) == GL_TRUE, "freeing a textureless model leaves raylib's default texture intact");
+    remove(objPathBuf);
+
+    /* The raylib glTF path keeps the file's own indexed geometry. */
+    ImportedModel glb = {0};
+    if (ModelImport(&glb, "tests/regression/fixtures/model-textures/embedded.glb", NULL))
+    {
+        const Mesh *m = &glb.model.meshes[0];
+        Check(m->indices != NULL && m->triangleCount == 12 && m->vertexCount == 24,
+              "the glTF cube stays indexed with its original 24 vertices and 12 triangles");
+        ModelImportFree(&glb);
+    }
+    else
+        Check(false, "the embedded glb fixture imports for the indexed check");
+    Check(glIsTexture(fallback) == GL_TRUE, "the default texture still lives after freeing a textured model");
+}
+
+// ---- the skinned vertex shader links with both its own and a minimal fragment shader -------------
+static void SkinnedShaderLinkChecks(void)
+{
+    ShaderFile pair[1] = {{"core/shaders/skinning.vs", "core/shaders/toonlit.fs"}};
+    Shader toon = {0};
+    Check(CoreLoadShaders(pair, 1, &toon), "skinning.vs links with toonlit.fs");
+    CoreUnloadShaders(&toon, 1);
+
+    /* A minimal GLSL 120 fragment shader that reads the world-position varying the vertex stage
+       writes; the pair must link, not just compile. */
+    char fsPathBuf[256];
+    snprintf(fsPathBuf, sizeof fsPathBuf, "%s", Scratch("regression_fragposition.fs"));
+    FILE *f = fopen(fsPathBuf, "w");
+    Check(f != NULL, "the fragPosition fragment fixture opens");
+    if (f)
+    {
+        fputs("#version 120\nvarying vec3 fragPosition;\n"
+              "void main(){ gl_FragColor = vec4(fragPosition, 1.0); }\n", f);
+        fclose(f);
+    }
+    ShaderFile minimal[1] = {{"core/shaders/skinning.vs", fsPathBuf}};
+    Shader frag = {0};
+    Check(CoreLoadShaders(minimal, 1, &frag), "skinning.vs links with a minimal fragPosition fragment shader");
+    CoreUnloadShaders(&frag, 1);
+    remove(fsPathBuf);
+}
+
+// ---- ray queries are safe on an empty mesh and exact on a known triangle -------------------------
+static void Collision3DRayEdgeChecks(void)
+{
+    Mesh empty = {0}; /* vertexCount 0, vertices NULL: nothing to scan, nothing to hit */
+    Model emptyModel = LoadModelFromMesh(empty);
+    CoreCollision3D world = {0};
+    Check(CoreCollision3DAdd(&world, &emptyModel, 1, 7), "an empty-mesh model registers");
+    Ray ray = {{0, 0, 5}, {0, 0, -1}};
+    Check(!CoreCollision3DRay(&world, ray, 100.0f, 1).hit,
+          "a ray against an empty mesh hits nothing without reading its vertices");
+    UnloadModel(emptyModel);
+
+    /* One triangle in the z=0 plane: (-1,-1), (1,-1), (0,1). A ray down -Z through (0,0) hits it
+       at distance 5 with a +Z normal; a ray through (3,3) misses. */
+    Mesh tri = {0};
+    tri.vertexCount = 3;
+    tri.triangleCount = 1;
+    tri.vertices = malloc(9 * sizeof(float));
+    tri.normals = malloc(9 * sizeof(float));
+    tri.indices = malloc(3 * sizeof(unsigned short));
+    const float verts[9] = {-1, -1, 0, 1, -1, 0, 0, 1, 0};
+    const float norms[9] = {0, 0, 1, 0, 0, 1, 0, 0, 1};
+    memcpy(tri.vertices, verts, sizeof verts);
+    memcpy(tri.normals, norms, sizeof norms);
+    tri.indices[0] = 0; tri.indices[1] = 1; tri.indices[2] = 2;
+    Model triModel = LoadModelFromMesh(tri);
+    CoreCollision3D one = {0};
+    CoreCollision3DAdd(&one, &triModel, 1, 9);
+    CoreRayHit hit = CoreCollision3DRay(&one, ray, 100.0f, 1);
+    Check(hit.hit && fabsf(hit.distance - 5.0f) < 1e-4f && Vector3Distance(hit.point, (Vector3){0, 0, 0}) < 1e-4f,
+          "a ray through the triangle hits at the exact distance and point");
+    Check(Vector3Distance(hit.normal, (Vector3){0, 0, 1}) < 1e-4f, "the triangle hit normal faces back against the ray");
+    Ray miss = {{3, 3, 5}, {0, 0, -1}};
+    Check(!CoreCollision3DRay(&one, miss, 100.0f, 1).hit, "a ray outside the triangle misses");
+    UnloadModel(triModel);
+}
+
 int main(int argc, char **argv)
 {
     SetTraceLogLevel(LOG_WARNING);
@@ -2744,13 +2936,16 @@ int main(int argc, char **argv)
     scratch = LoadRenderTexture(320, 240);
     FrameTextureChecks();
     ShaderIncludeChecks();
+    SkinnedShaderLinkChecks();
     InputChecks();
     FileChecks();
     TextureChecks();
     SourcePaletteChecks();
     ConventionChecks();
     PixelDrawChecks();
+    PixelBresenhamChecks();
     ModelTextureChecks();
+    ModelIndexedMeshChecks();
     PlaybackChecks();
     SpriteSheetChecks();
     SpriteTrimChecks();
@@ -2764,6 +2959,7 @@ int main(int argc, char **argv)
     NetworkChecks();
     NetClockChecks();
     Collision3DChecks();
+    Collision3DRayEdgeChecks();
     ParticlesChecks();
     WaypointsChecks();
     AudioChecks();

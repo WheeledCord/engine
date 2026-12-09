@@ -23,12 +23,19 @@ vec3 CoreSurfaceNormal(sampler2D surfaceMap, vec2 uv, vec3 position, vec3 normal
     float dHdx = CoreSurfaceHeight(surfaceMap, uv + dFdx(uv)) - height;
     float dHdy = CoreSurfaceHeight(surfaceMap, uv + dFdy(uv)) - height;
     vec3 dPdx = dFdx(position), dPdy = dFdy(position);
-    vec3 n = normalize(normal);
+    // normalize() of a zero-length vector is NaN, and a NaN normal poisons every later lighting
+    // dot product. This file fixes no up axis -- the frame is the caller's geometric normal --
+    // so a degenerate input normal falls back to +Z, and a degenerate relief below falls back to
+    // the unperturbed normal, the same answer as the degenerate-area case.
+    float normalLen = length(normal);
+    vec3 n = normalLen > 1e-6 ? normal / normalLen : vec3(0.0, 0.0, 1.0);
     // Gradient of the height along the surface, with the component along the normal removed so the
     // perturbation only tilts the normal and never flips it.
     vec3 gradient = dHdx * cross(dPdy, n) + dHdy * cross(n, dPdx);
     float area = dot(dPdx, cross(dPdy, n));
     if (abs(area) < 1e-12) return n;
     gradient /= area;
-    return normalize(n - strength * (gradient - dot(gradient, n) * n));
+    vec3 relief = n - strength * (gradient - dot(gradient, n) * n);
+    float reliefLen = length(relief);
+    return reliefLen > 1e-6 ? relief / reliefLen : n;
 }

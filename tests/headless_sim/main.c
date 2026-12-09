@@ -6,6 +6,7 @@
    window. Everything here runs on a server with no display at all. */
 #include "core/bin_assets.h"
 #include "core/canvas.h"
+#include "core/collision2d.h"
 #include "core/file.h"
 #include "core/iso_grid.h"
 #include "core/mealy_net.h"
@@ -382,8 +383,66 @@ static void TimerChecks(void)
     CoreTimer one = {.wait = 0.5f, .left = 0.5f, .oneShot = true, .running = true};
     Check(CoreTimerUpdate(&one, 0.5f) && !one.running, "a one-shot stops after its timeout");
     Check(!CoreTimerUpdate(&one, 1.0f), "a stopped one-shot stays stopped");
+    /* A non-positive or non-finite wait is a meaningless period: refused, not fired. */
     CoreTimer zero = {.wait = 0.0f, .left = 0.0f, .running = true};
-    Check(CoreTimerUpdate(&zero, 0.1f), "a zero-period timer fires without looping forever");
+    Check(!CoreTimerUpdate(&zero, 0.1f), "a zero-period timer is refused");
+    CoreTimer bad = {.wait = NAN, .left = 1.0f, .running = true};
+    Check(!CoreTimerUpdate(&bad, 0.1f), "a NaN wait is refused");
+    bad.wait = INFINITY;
+    Check(!CoreTimerUpdate(&bad, 0.1f), "an infinite wait is refused");
+    bad.wait = -1.0f;
+    Check(!CoreTimerUpdate(&bad, 0.1f), "a negative wait is refused");
+    /* A poisoned countdown restarts from a full period instead of spreading NaN. */
+    CoreTimer poisoned = {.wait = 1.0f, .left = NAN, .running = true};
+    Check(!CoreTimerUpdate(&poisoned, 0.25f) && poisoned.left == 0.75f,
+          "a NaN left restarts from a full period");
+    /* O(1) resync: a dt/wait ratio of 1e18 must fold into one remainder, not loop ~forever. */
+    CoreTimer tiny = {.wait = 1e-6f, .left = 1e-6f, .running = true};
+    Check(CoreTimerUpdate(&tiny, 1e12f), "a huge dt over a tiny period fires once");
+    Check(tiny.left > 0.0f && tiny.left <= tiny.wait,
+          "the O(1) resync lands inside the next tiny period");
+    Check(!CoreTimerUpdate(&tiny, 0.0f), "no backlog burst fires after the huge resync");
+    CoreTimer once = {.wait = 1e-6f, .left = 1e-6f, .oneShot = true, .running = true};
+    Check(CoreTimerUpdate(&once, 1e12f) && !once.running, "a one-shot huge stall fires once and stops");
+}
+static void Collision2DChecks(void)
+{
+    Collision2DWorld w;
+    Check(Collision2DWorldInit(&w, 4, 8.0f), "a collision2d query world initializes");
+    /* Box (0,0)-(10,4): horizontal penetration is measured against x=0/x=10, vertical against
+       y=0/y=4. */
+    Collision2DShape box = {COLLISION2D_AABB, {5, 2}, {5, 2}, 0};
+    Collision2DHandle h = Collision2DWorldAdd(&w, box, (Collision2DFilter){1u, 1u}, NULL);
+    Check(h.index != UINT32_MAX, "the box registers in the query world");
+    Collision2DSweep s;
+    /* A circle starting inside the box overlaps at fraction 0. The push-out normal must be the
+       least-penetrated face, not an arbitrary fixed direction. */
+    Check(Collision2DSweepCircle(&w, (Vector2){1, 2}, 0.5f, (Vector2){0, 0}, 1u, &s) &&
+              s.fraction == 0.0f && s.normal.x == -1.0f && s.normal.y == 0.0f,
+          "an inside circle near the left face pushes out left");
+    Check(Collision2DSweepCircle(&w, (Vector2){9, 2}, 0.5f, (Vector2){0, 0}, 1u, &s) &&
+              s.fraction == 0.0f && s.normal.x == 1.0f && s.normal.y == 0.0f,
+          "an inside circle near the right face pushes out right");
+    Check(Collision2DSweepCircle(&w, (Vector2){5, 0.5f}, 0.5f, (Vector2){0, 0}, 1u, &s) &&
+              s.fraction == 0.0f && s.normal.x == 0.0f && s.normal.y == -1.0f,
+          "an inside circle near the top face pushes up");
+    Check(Collision2DSweepCircle(&w, (Vector2){5, 3.5f}, 0.5f, (Vector2){0, 0}, 1u, &s) &&
+              s.fraction == 0.0f && s.normal.x == 0.0f && s.normal.y == 1.0f,
+          "an inside circle near the bottom face pushes down");
+    /* Dead centre: vertical penetration (2) beats horizontal (5); the top/bottom tie keeps the
+       first candidate, so the answer is deterministic. */
+    Check(Collision2DSweepCircle(&w, (Vector2){5, 2}, 0.5f, (Vector2){0, 0}, 1u, &s) &&
+              s.fraction == 0.0f && s.normal.x == 0.0f && s.normal.y == -1.0f,
+          "a centred circle resolves ties to the first minimal face");
+    /* Overlap with the centre outside the box still pushes away from the closest point. */
+    Check(Collision2DSweepCircle(&w, (Vector2){-0.25f, 2}, 0.5f, (Vector2){0, 0}, 1u, &s) &&
+              s.fraction == 0.0f && s.normal.x == -1.0f && s.normal.y == 0.0f,
+          "an overlapping outside centre pushes away from the closest point");
+    /* Regression: a genuine travel sweep still lands on the face at the right fraction. */
+    Check(Collision2DSweepCircle(&w, (Vector2){-2, 2}, 0.5f, (Vector2){4, 0}, 1u, &s) &&
+              fabsf(s.fraction - 0.375f) < 1e-6f && s.normal.x == -1.0f && s.normal.y == 0.0f,
+          "a travel sweep hits the left face at the swept fraction");
+    Collision2DWorldFree(&w);
 }
 static void RigChecks(void)
 {
@@ -1709,6 +1768,89 @@ static void BinAssetsChecks(void)
         }
     }
 
+    /* Clip table hardening: unsorted overlaps, zero-length and wrapping ranges, and the 4096 cap. */
+    {
+        TrenchRigCBone one_bone[1] = {bones[0]};
+        float six_poses[6 * 1 * 12];
+        memset(six_poses, 0, sizeof six_poses);
+        /* [2,4), [0,2), [3,5) sum to the 6-frame pose section, but the first and third clips both
+           claim frame 3. No adjacent pair in array order overlaps, so only a sort+sweep catches
+           it. */
+        TrenchRigCClip unsorted[3] = {
+            {.name = "mid", .firstFrame = 2u, .frameCount = 2u},
+            {.name = "low", .firstFrame = 0u, .frameCount = 2u},
+            {.name = "high", .firstFrame = 3u, .frameCount = 2u},
+        };
+        TrenchRigCData overlap_rig = {.fps = 30.0f,
+                                      .boneCount = 1u,
+                                      .vertexCount = 0u,
+                                      .clipCount = 3u,
+                                      .frameCount = 6u,
+                                      .bones = one_bone,
+                                      .vertices = NULL,
+                                      .clips = unsorted,
+                                      .poses = six_poses};
+        unsigned char *tmp = NULL;
+        uint32_t tmp_sz = 0u;
+        Check(!TrenchRigCWrite(&overlap_rig, &tmp, &tmp_sz),
+              "TrenchRigCWrite refuses unsorted overlapping clips");
+
+        TrenchRigCClip zero_len[2] = {
+            {.name = "real", .firstFrame = 0u, .frameCount = 2u},
+            {.name = "empty", .firstFrame = 2u, .frameCount = 0u},
+        };
+        TrenchRigCData zero_rig = overlap_rig;
+        zero_rig.clipCount = 2u;
+        zero_rig.frameCount = 2u;
+        zero_rig.clips = zero_len;
+        Check(!TrenchRigCWrite(&zero_rig, &tmp, &tmp_sz),
+              "TrenchRigCWrite refuses a zero-length clip");
+
+        TrenchRigCClip wrap[1] = {{.name = "wrap", .firstFrame = UINT32_MAX, .frameCount = 2u}};
+        TrenchRigCData wrap_rig = overlap_rig;
+        wrap_rig.clipCount = 1u;
+        wrap_rig.frameCount = 2u;
+        wrap_rig.clips = wrap;
+        Check(!TrenchRigCWrite(&wrap_rig, &tmp, &tmp_sz),
+              "TrenchRigCWrite refuses a wrapping clip range");
+
+        /* 4096 well-formed clips write cleanly (the overlap sweep's heap path); one more is
+           refused up front by the explicit cap. */
+        const uint32_t cap = 4096u;
+        TrenchRigCClip *many = malloc((size_t)(cap + 1u) * sizeof *many);
+        float *many_poses = malloc((size_t)(cap + 1u) * 12u * sizeof *many_poses);
+        Check(many != NULL && many_poses != NULL, "clip-cap test allocs");
+        if (many && many_poses)
+        {
+            for (uint32_t i = 0; i <= cap; i++)
+            {
+                many[i] = (TrenchRigCClip){.firstFrame = i, .frameCount = 1u};
+                many[i].name[0] = 'c';
+            }
+            memset(many_poses, 0, (size_t)(cap + 1u) * 12u * sizeof *many_poses);
+            TrenchRigCData big = {.fps = 30.0f,
+                                  .boneCount = 1u,
+                                  .vertexCount = 0u,
+                                  .clipCount = cap,
+                                  .frameCount = cap,
+                                  .bones = one_bone,
+                                  .vertices = NULL,
+                                  .clips = many,
+                                  .poses = many_poses};
+            Check(TrenchRigCWrite(&big, &tmp, &tmp_sz) && tmp != NULL,
+                  "4096 clips at the cap write cleanly");
+            free(tmp);
+            tmp = NULL;
+            tmp_sz = 0u;
+            big.clipCount = cap + 1u;
+            big.frameCount = cap + 1u;
+            Check(!TrenchRigCWrite(&big, &tmp, &tmp_sz),
+                  "TrenchRigCWrite refuses more than 4096 clips");
+        }
+        free(many);
+        free(many_poses);
+    }
+
     /* Out-of-bounds white-pixel and glyph rect in .font_c */
     {
         TrenchFontCHeader bad_white = font_in.header;
@@ -2176,7 +2318,8 @@ static void MealyNetChecks(void)
     Check(NearCurrent(cli, sw) && cli->state == MEALY_CLIENT_ACTIVE,
           "a later complete delta supersedes the mismatched one");
 
-    /* A duplicate WELCOME on a live client must not reset its state back to BUILDING. */
+    /* A duplicate WELCOME on a live client must not reset its state back to BUILDING, and must
+       never re-key player_id or seed: this one carries hostile values for both. */
     unsigned char welcome[8 + 15];
     CoreNetWriter ww = CoreNetWriterBegin(welcome, sizeof welcome);
     CoreNetWriteU32(&ww, MEALY_MAGIC);
@@ -2184,13 +2327,18 @@ static void MealyNetChecks(void)
     CoreNetWriteU8(&ww, MEALY_MSG_WELCOME);
     CoreNetWriteU16(&ww, 0u);
     CoreNetWriteU8(&ww, MEALY_REFUSE_NONE);
-    CoreNetWriteU16(&ww, 0u); /* same player id */
+    CoreNetWriteU16(&ww, 7u); /* hostile player id */
     CoreNetWriteU32(&ww, sw->tick);
-    CoreNetWriteU32(&ww, cfg.world_seed);
+    CoreNetWriteU32(&ww, 4321u); /* hostile seed, differs from the negotiated 1234 */
     CoreNetWriteU32(&ww, cli->schema_hash);
     CoreNetSend(&srv->ep, srv->actors[0].peer, 0, welcome, sizeof welcome, true);
     Pump(srv, cli, 4);
     Check(cli->state == MEALY_CLIENT_ACTIVE, "a duplicate WELCOME does not reset a live client");
+    Check(cli->player_id == 0u && cli->seed == 1234u,
+          "a duplicate WELCOME cannot re-key player_id or seed");
+    Pump(srv, cli, 60);
+    Check(cli->state == MEALY_CLIENT_ACTIVE && NearCurrent(cli, sw),
+          "the client keeps replicating after the duplicate WELCOME");
 
     /* Eviction: the server runs >32 ticks ahead with no client ACKs; the acked base evicts and
        the fallback is a reliable zero-base FULL that re-syncs the client. */
@@ -2251,6 +2399,7 @@ int main(void)
     TransformChecks();
     NetClockChecks();
     TimerChecks();
+    Collision2DChecks();
     RigChecks();
     HandleChecks();
     DrawKeyChecks();

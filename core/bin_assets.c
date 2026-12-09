@@ -296,9 +296,29 @@ static bool BinRequire(const TrenchBinView *view, uint32_t tag, uint32_t count, 
 
 /* ---- .rig_c ------------------------------------------------------------------------------------ */
 
+/* Explicit asset contract cap: a crafted .rig_c claiming hundreds of thousands of clips must be
+   refused up front, not drive the overlap check (or any reader) for minutes. */
+#define RIG_MAX_CLIPS 4096u
+
+/* Scratch record for the clip disjointness pass: sorting by start and sweeping a running max end
+   keeps the check O(n log n) even for a hostile clip table at the cap. */
+typedef struct RigClipRange {
+    uint32_t start;
+    uint32_t end;
+} RigClipRange;
+
+static int RigClipRangeByStart(const void *a, const void *b)
+{
+    const RigClipRange *ra = (const RigClipRange *)a;
+    const RigClipRange *rb = (const RigClipRange *)b;
+    return (ra->start > rb->start) - (ra->start < rb->start);
+}
+
 static bool RigDataCheck(const TrenchRigCData *d)
 {
     if (!d || d->boneCount < 1u || d->boneCount > CORE_BONE_CAPACITY)
+        return false;
+    if (d->clipCount > RIG_MAX_CLIPS)
         return false;
     if (!d->bones || (d->vertexCount && !d->vertices) || (d->clipCount && !d->clips) ||
         (d->frameCount && !d->poses))
@@ -312,24 +332,53 @@ static bool RigDataCheck(const TrenchRigCData *d)
         for (uint32_t k = 0; k < TRENCH_RIG_WEIGHTS; k++)
             if ((uint32_t)d->vertices[v].bone[k] >= d->boneCount)
                 return false;
+    /* Clips tile the pose section: overlapping intervals would let two clips claim the same
+       frames while the totals still add up. Collect (start, end) ranges -- small tables stay on
+       the stack, larger ones up to the cap pay one malloc -- then sort and sweep once. */
+    RigClipRange stackRanges[64];
+    RigClipRange *ranges = stackRanges;
+    if (d->clipCount > 64u)
+    {
+        ranges = (RigClipRange *)malloc((size_t)d->clipCount * sizeof *ranges);
+        if (!ranges)
+            return false;
+    }
     uint64_t frames = 0;
+    bool ok = true;
     for (uint32_t c = 0; c < d->clipCount; c++)
     {
         const TrenchRigCClip *clip = &d->clips[c];
-        if ((uint64_t)clip->firstFrame + (uint64_t)clip->frameCount > d->frameCount)
-            return false;
-        /* Clips tile the pose section: overlapping intervals would let two clips claim the same
-           frames while the totals still add up. */
-        for (uint32_t o = 0; o < c; o++)
+        /* A zero-length clip claims no frames and is refused outright; firstFrame + frameCount
+           must not wrap uint32 (the 64-bit bound check below would also catch it). */
+        if (clip->frameCount == 0u || clip->frameCount > UINT32_MAX - clip->firstFrame ||
+            (uint64_t)clip->firstFrame + (uint64_t)clip->frameCount > d->frameCount)
         {
-            const TrenchRigCClip *other = &d->clips[o];
-            if ((uint64_t)clip->firstFrame < (uint64_t)other->firstFrame + other->frameCount &&
-                (uint64_t)other->firstFrame < (uint64_t)clip->firstFrame + clip->frameCount)
-                return false;
+            ok = false;
+            break;
         }
+        ranges[c].start = clip->firstFrame;
+        ranges[c].end = clip->firstFrame + clip->frameCount;
         frames += clip->frameCount;
     }
-    if (frames != d->frameCount)
+    if (ok && d->clipCount > 1u)
+    {
+        qsort(ranges, d->clipCount, sizeof *ranges, RigClipRangeByStart);
+        /* A clip overlaps some earlier clip iff its start is below the maximum end so far. */
+        uint32_t maxEnd = 0;
+        for (uint32_t c = 0; c < d->clipCount; c++)
+        {
+            if (ranges[c].start < maxEnd)
+            {
+                ok = false;
+                break;
+            }
+            if (ranges[c].end > maxEnd)
+                maxEnd = ranges[c].end;
+        }
+    }
+    if (ranges != stackRanges)
+        free(ranges);
+    if (!ok || frames != d->frameCount)
         return false;
     /* The pose section's byte count must stay addressable by the 32-bit slice validators. */
     if ((uint64_t)d->frameCount * (uint64_t)d->boneCount * 48ULL > UINT32_MAX)

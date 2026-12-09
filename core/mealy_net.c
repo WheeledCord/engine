@@ -141,6 +141,10 @@ static void ServerSend(MealyNet *net) {
     }
 }
 static void ClientWelcome(MealyNet *net, CoreNetReader *r) {
+    /* WELCOME keys a client exactly once, while CONNECTING: a duplicate or spoofed packet while
+       BUILDING/ACTIVE must never overwrite player_id or seed -- a malicious relay could re-key
+       the deterministic sim's randomness mid-session. */
+    if (net->state != MEALY_CLIENT_CONNECTING) return;
     uint8_t refusal; uint32_t tick, seed, hash;
     if (!CoreNetReadU8(r, &refusal) || !CoreNetReadU16(r, &net->player_id) || !CoreNetReadU32(r, &tick) || !CoreNetReadU32(r, &seed) || !CoreNetReadU32(r, &hash)) return;
     net->seed = seed;
@@ -148,8 +152,7 @@ static void ClientWelcome(MealyNet *net, CoreNetReader *r) {
        sim would diverge. Seed 0 means the client does not care. */
     if (refusal != MEALY_REFUSE_NONE || hash != net->schema_hash ||
         (net->cfg.world_seed != 0u && seed != net->cfg.world_seed)) { net->state = MEALY_CLIENT_FAILED; CoreNetDisconnect(&net->ep, net->peer, false); return; }
-    /* Only a connecting client advances: a duplicate WELCOME must not tear down live state. */
-    if (net->state == MEALY_CLIENT_CONNECTING) net->state = MEALY_CLIENT_BUILDING;
+    net->state = MEALY_CLIENT_BUILDING;
 }
 static void ClientApply(MealyNet *net) {
     MealyAssembly *a = &net->asm_;

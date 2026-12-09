@@ -45,16 +45,20 @@ bool RigInit(CoreSkeleton *r, const BoneInfo *b, const Transform *bind, int n)
             }
     for (int i = 0; i < n; i++)
         r->inverseBind[i] = MatrixInvert(TransformMatrix(bind[i]));
+    /* Descendant bitmasks: walk each bone's ancestor chain once here (the hierarchy is already
+       proven acyclic and n <= 64), so RigBoneFix/RigBoneHide membership tests are O(1) bits
+       instead of O(depth) parent steps per bone. A bone is its own descendant, matching the
+       chain walk RigIsDescendant used to do. */
+    for (int i = 0; i < n; i++)
+        for (int p = i; p >= 0; p = b[p].parent)
+            r->descendants[p] |= UINT64_C(1) << i;
     return true;
 }
 bool RigIsDescendant(const CoreSkeleton *r, int bone, int ancestor)
 {
     if (bone < 0 || bone >= r->count || ancestor < 0 || ancestor >= r->count)
         return false;
-    for (int p = bone; p >= 0; p = r->bones[p].parent)
-        if (p == ancestor)
-            return true;
-    return false;
+    return (r->descendants[ancestor] & (UINT64_C(1) << bone)) != 0;
 }
 bool RigToLocal(const CoreSkeleton *r, const Transform *g, Transform *l)
 {

@@ -56,5 +56,11 @@ bool CoreCollision3DAdd(CoreCollision3D *collision, const Model *model, unsigned
  * @return The closest hit strictly nearer than maxDistance and beyond distance zero, in insertion
  * order among ties; hit false when nothing qualified. */
 CoreRayHit CoreCollision3DRay(const CoreCollision3D *collision, Ray ray, float maxDistance, unsigned mask);
+/** @brief Drops every cached mesh-local bounding box used by the ray broadphase.
+ * The cache keys on a mesh's VBO, vertex count, vertex pointer and first/last vertex bits, so
+ * ordinary in-place edits invalidate themselves; call this after bulk mesh changes (re-imports,
+ * CPU-skin rebinds) to be certain no stale box survives. Safe to call at any time.
+ * @return No value. */
+void CoreCollision3DInvalidateCache(void);
 
 #endif

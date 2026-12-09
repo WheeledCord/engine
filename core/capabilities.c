@@ -63,14 +63,20 @@ bool CoreCheckCapabilities(CoreRequirements r)
         return false;
     }
 
-    /* GPU skinning is core's own path, so core knows what it costs to run. */
+    /* GPU skinning is core's own path, so core knows what it costs to run. Budget every mat4
+       skinning.vs declares -- mvp, matNormal, matModel, clipTransform -- not just one: the
+       declared total (1088 floats at the default capacity) is what the worst pair needs, even
+       though a cheaper fragment shader lets the compiler strip some of it. */
     if (r.gpuSkinning)
     {
-        int bones = CORE_BONE_CAPACITY * 16 + 16;
+        int bones = CORE_BONE_CAPACITY * 16 + 4 * 16;
         if (r.vertexUniformComponents < bones)
             r.vertexUniformComponents = bones;
-        if (r.vertexAttributes < 9)
-            r.vertexAttributes = 9;
+        /* skinning.vs uses 6 attributes (position, texcoord, normal, color, boneIds,
+           boneWeights); GL2.1 guarantees at least 8, so a floor of 9 would reject a
+           spec-compliant GPU for no reason. */
+        if (r.vertexAttributes < 6)
+            r.vertexAttributes = 6;
     }
 
     bool ok = MeetsLimit(GL_MAX_VERTEX_UNIFORM_COMPONENTS, "GL_MAX_VERTEX_UNIFORM_COMPONENTS",
@@ -101,7 +107,9 @@ bool CoreCheckCapabilities(CoreRequirements r)
 
     if (r.gpuSkinning)
     {
-        const ShaderFile requiredShader = {"core/shaders/skinning.vs", "core/shaders/textured.fs"};
+        /* Probe the worst pair the engine actually loads (toonlit reads every varying and
+           matrix), not the cheapest: a GPU that links this links the bake's other pairs too. */
+        const ShaderFile requiredShader = {"core/shaders/skinning.vs", "core/shaders/toonlit.fs"};
         Shader skin = {0};
         if (!CoreLoadShaders(&requiredShader, 1, &skin))
             return false;

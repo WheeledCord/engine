@@ -1028,17 +1028,18 @@ static s7_pointer BWorldBodies(s7_scheme *sc, s7_pointer args)
    answer neutral values ({0,0,0,0} / #f) so a script can ask before anything is attached. */
 
 /* An id is a positive integer from canvas-id, or a string/symbol hashed the same way for
-   convenience. Zero and negatives are refused: 0 is the implicit root's slot and a negative
-   s7_int would wrap into an unrelated uint32 id. */
+   convenience. Zero, negatives and values above UINT32_MAX are refused: 0 is the implicit root's
+   slot, and anything outside 1..UINT32_MAX would truncate into an unrelated uint32 id (2^32+1
+   aliasing to 1). */
 static bool ToCanvasId(s7_scheme *sc, s7_pointer p, CanvasId *out)
 {
     (void)sc;
     if (s7_is_integer(p))
     {
         s7_int v = s7_integer(p);
-        if (v <= 0)
+        if (v <= 0 || (uint64_t)v > (uint64_t)UINT32_MAX)
             return false;
-        *out = (CanvasId)(uint32_t)(uint64_t)v;
+        *out = (CanvasId)(uint32_t)v;
         return true;
     }
     if (s7_is_string(p))

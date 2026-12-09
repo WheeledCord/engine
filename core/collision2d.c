@@ -196,7 +196,23 @@ static bool SweepCircleAabb(Vector2 c, float r, Vector2 d, Collision2DShape targ
         Vector2 closest = {c.x < b.min.x ? b.min.x : (c.x > b.max.x ? b.max.x : c.x),
                            c.y < b.min.y ? b.min.y : (c.y > b.max.y ? b.max.y : c.y)};
         Vector2 offset = Vector2Subtract(c, closest);
-        *normal = Vector2LengthSqr(offset) > 0 ? Vector2Normalize(offset) : (Vector2){0, -1};
+        if (Vector2LengthSqr(offset) > 0)
+        {
+            *normal = Vector2Normalize(offset);
+        }
+        else
+        {
+            /* The centre is inside the box, so every closest-point offset is zero: push out
+               along the face with the least penetration instead of an arbitrary fixed
+               direction. Strict < keeps the first candidate on ties, so the answer is
+               deterministic. */
+            float best = c.x - b.min.x;
+            Vector2 n = {-1, 0};
+            if (b.max.x - c.x < best) { best = b.max.x - c.x; n = (Vector2){1, 0}; }
+            if (c.y - b.min.y < best) { best = c.y - b.min.y; n = (Vector2){0, -1}; }
+            if (b.max.y - c.y < best) { n = (Vector2){0, 1}; }
+            *normal = n;
+        }
         return true;
     }
     float best = FLT_MAX;

@@ -7,12 +7,18 @@
 #include "config.h"
 #include "raylib.h"
 #include <stdbool.h>
+#include <stdint.h>
+/* The descendant bitmask stores one bit per bone, so the capacity must fit a uint64_t. */
+typedef char CoreSkeletonBoneBitsCheck[CORE_BONE_CAPACITY <= 64 ? 1 : -1];
 typedef struct CoreSkeleton
 {
     const BoneInfo *bones;
     int count;
     int order[CORE_BONE_CAPACITY];
     Matrix inverseBind[CORE_BONE_CAPACITY];
+    /* Bit b of descendants[anc] is 1 iff bone b is anc or below it (RigIsDescendant), filled once
+       by RigInit so membership tests are O(1) instead of a parent-chain walk. */
+    uint64_t descendants[CORE_BONE_CAPACITY];
 } CoreSkeleton;
 /* raylib bindPose/framePoses are model-space TRS. Local poses are used for blending. */
 bool RigInit(CoreSkeleton *r, const BoneInfo *bones, const Transform *bindPose, int count);

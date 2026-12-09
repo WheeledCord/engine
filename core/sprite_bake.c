@@ -182,7 +182,13 @@ static bool LoadVariant(SpriteRenderer *r, int skinned)
     }
     for (int pass = 0; pass < 3; pass++)
         if (!FrameUniformsAdd(&r->uniforms, r->shaders[skinned][pass]))
+        {
+            /* Unload the whole variant, not just the failing pass: the programs already loaded for
+               the earlier passes would otherwise leak, and r->loaded stays false so the next attempt
+               would load fresh programs into the same slots on top of them. */
+            CoreUnloadShaders(r->shaders[skinned], 3);
             return false;
+        }
     r->loaded[skinned] = true;
     return true;
 }

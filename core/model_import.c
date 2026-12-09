@@ -6,6 +6,7 @@
 #include "config.h"
 #include "raymath.h"
 #include "rlgl.h"
+#include <config.h> /* raylib's: MAX_MATERIAL_MAPS */
 #include <ctype.h>
 #include <math.h>
 #include <stdarg.h>
@@ -28,6 +29,9 @@
    config.h, which rlgl.h only exposes when a program defines RL_SUPPORT_MESH_GPU_SKINNING itself. */
 #define MESH_BUFFER_BONE_IDS 7
 #define MESH_BUFFER_BONE_WEIGHTS 8
+
+/* Defined with the free path below; used by the animation importer's temporary model too. */
+static void UnloadModelTextures(Model *model);
 
 ModelImportOptions ModelImportDefaults(void)
 {
@@ -189,8 +193,16 @@ static Texture2D TextureBeside(const char *modelPath, char *found, size_t capaci
 
 /* Bones nothing is weighted to and nothing weighted hangs from -- Mixamo's *_End markers, most
    finger tips -- cost a shader uniform each and move nothing. They are dropped so that a full
-   humanoid fits the engine's bone budget. */
-static bool CullBones(Model *model, ModelAnimation *animations, int animationCount, ImportedModel *out)
+   humanoid fits the engine's bone budget.
+
+   wideIds, when given, is one full-width int id array per mesh (vertexCount*4 each, NULL for a mesh
+   with no skinning). The ufbx path keeps ids as ints until here: a scene can number bones past 255,
+   and truncating them to unsigned char before the cull would wrap them onto the wrong bones. This
+   remaps them into the compacted numbering and only then writes Mesh.boneIds. Those meshes are not
+   uploaded yet, so nothing needs re-sending to the GPU. The raylib path passes NULL and uses the
+   unsigned char ids its own loader already produced, re-uploading the buffers it changed. */
+static bool CullBones(Model *model, ModelAnimation *animations, int animationCount, ImportedModel *out,
+                      int *const *wideIds)
 {
     int count = model->boneCount;
     if (count <= 0)
@@ -206,11 +218,25 @@ static bool CullBones(Model *model, ModelAnimation *animations, int animationCou
     for (int m = 0; m < model->meshCount; m++)
     {
         const Mesh *mesh = &model->meshes[m];
-        if (!mesh->boneIds || !mesh->boneWeights)
+        if (!mesh->boneWeights)
             continue;
-        for (int i = 0; i < mesh->vertexCount * 4; i++)
-            if (mesh->boneWeights[i] > 0 && mesh->boneIds[i] < count)
-                keep[mesh->boneIds[i]] = true;
+        if (wideIds)
+        {
+            const int *ids = wideIds[m];
+            if (!ids)
+                continue;
+            for (int i = 0; i < mesh->vertexCount * 4; i++)
+                if (mesh->boneWeights[i] > 0 && ids[i] >= 0 && ids[i] < count)
+                    keep[ids[i]] = true;
+        }
+        else
+        {
+            if (!mesh->boneIds)
+                continue;
+            for (int i = 0; i < mesh->vertexCount * 4; i++)
+                if (mesh->boneWeights[i] > 0 && mesh->boneIds[i] < count)
+                    keep[mesh->boneIds[i]] = true;
+        }
     }
     /* Anything a kept bone hangs from is kept too, or it would lose the motion it inherits. */
     for (int b = 0; b < count; b++)
@@ -252,33 +278,57 @@ static bool CullBones(Model *model, ModelAnimation *animations, int animationCou
             for (int b = 0; b < kept; b++)
                 animations[a].bones[b] = model->bones[b];
         }
-        for (int m = 0; m < model->meshCount; m++)
+    }
+    for (int m = 0; m < model->meshCount; m++)
+    {
+        Mesh *mesh = &model->meshes[m];
+        if (wideIds)
         {
-            Mesh *mesh = &model->meshes[m];
-            if (mesh->boneIds)
+            const int *ids = wideIds[m];
+            if (ids && mesh->boneWeights)
             {
+                /* Materialise the remapped ids into the raylib mesh. Kept numbering is <= capacity
+                   (64), so every surviving id fits unsigned char without wrapping. */
+                mesh->boneIds = RL_MALLOC((size_t)mesh->vertexCount * 4);
+                if (!mesh->boneIds)
+                {
+                    free(keep);
+                    free(map);
+                    return false;
+                }
                 for (int i = 0; i < mesh->vertexCount * 4; i++)
                 {
-                    int id = mesh->boneIds[i] < count ? map[mesh->boneIds[i]] : -1;
+                    int id = ids[i] >= 0 && ids[i] < count ? map[ids[i]] : -1;
                     mesh->boneIds[i] = (unsigned char)(id >= 0 ? id : 0);
-                    if (id < 0 && mesh->boneWeights)
+                    if (id < 0)
                         mesh->boneWeights[i] = 0;
                 }
-                /* Sent again: the ids on the GPU still name the old numbering. */
-                if (mesh->vboId && mesh->vboId[MESH_BUFFER_BONE_IDS])
-                    UpdateMeshBuffer(*mesh, MESH_BUFFER_BONE_IDS, mesh->boneIds,
-                                     mesh->vertexCount * 4 * (int)sizeof(unsigned char), 0);
-                if (mesh->boneWeights && mesh->vboId &&
-                    mesh->vboId[MESH_BUFFER_BONE_WEIGHTS])
-                    UpdateMeshBuffer(*mesh, MESH_BUFFER_BONE_WEIGHTS,
-                                     mesh->boneWeights, mesh->vertexCount * 4 * (int)sizeof(float), 0);
             }
-            if (mesh->boneCount > kept)
-                mesh->boneCount = kept;
         }
-        model->boneCount = kept;
-        Report(out, "Dropped %d unweighted end bones. ", count - kept);
+        else if (kept < count && mesh->boneIds)
+        {
+            for (int i = 0; i < mesh->vertexCount * 4; i++)
+            {
+                int id = mesh->boneIds[i] < count ? map[mesh->boneIds[i]] : -1;
+                mesh->boneIds[i] = (unsigned char)(id >= 0 ? id : 0);
+                if (id < 0 && mesh->boneWeights)
+                    mesh->boneWeights[i] = 0;
+            }
+            /* Sent again: the ids on the GPU still name the old numbering. */
+            if (mesh->vboId && mesh->vboId[MESH_BUFFER_BONE_IDS])
+                UpdateMeshBuffer(*mesh, MESH_BUFFER_BONE_IDS, mesh->boneIds,
+                                 mesh->vertexCount * 4 * (int)sizeof(unsigned char), 0);
+            if (mesh->boneWeights && mesh->vboId &&
+                mesh->vboId[MESH_BUFFER_BONE_WEIGHTS])
+                UpdateMeshBuffer(*mesh, MESH_BUFFER_BONE_WEIGHTS,
+                                 mesh->boneWeights, mesh->vertexCount * 4 * (int)sizeof(float), 0);
+        }
+        if (mesh->boneCount > kept)
+            mesh->boneCount = kept;
     }
+    model->boneCount = kept;
+    if (kept < count)
+        Report(out, "Dropped %d unweighted end bones. ", count - kept);
     free(keep);
     free(map);
     return true;
@@ -303,23 +353,23 @@ static void CancelTravel(ModelAnimation *animation, Vector3 travel, ImportedMode
     Report(out, "Held \"%s\" in place (it travelled %.2f m). ", animation->name,
            sqrtf(travel.x * travel.x + travel.z * travel.z));
 }
-/* Travel of a clip sampled with its closing frame: the drift from the first frame to the last. */
+/* Travel of a clip sampled with its closing frame: the drift of the rig's root from the first frame
+   to the last. The root is the first bone with no parent (falling back to bone 0). Taking the bone
+   that travelled farthest instead would mistake a swinging hand or a striding leg for the whole
+   rig's motion, and subtracting that drift from every bone would warp the clip. */
 static Vector3 ClipTravel(const ModelAnimation *animation)
 {
     if (animation->frameCount < 2 || animation->boneCount < 1)
         return (Vector3){0};
-    int best = 0;
-    float most = -1;
+    int root = 0;
     for (int b = 0; b < animation->boneCount; b++)
-    {
-        Vector3 a = animation->framePoses[0][b].translation;
-        Vector3 z = animation->framePoses[animation->frameCount - 1][b].translation;
-        float d = (z.x - a.x) * (z.x - a.x) + (z.z - a.z) * (z.z - a.z);
-        if (d > most)
-            most = d, best = b;
-    }
-    Vector3 a = animation->framePoses[0][best].translation;
-    Vector3 z = animation->framePoses[animation->frameCount - 1][best].translation;
+        if (animation->bones[b].parent < 0)
+        {
+            root = b;
+            break;
+        }
+    Vector3 a = animation->framePoses[0][root].translation;
+    Vector3 z = animation->framePoses[animation->frameCount - 1][root].translation;
     return (Vector3){z.x - a.x, 0, z.z - a.z};
 }
 
@@ -327,16 +377,34 @@ static bool AllocateAnimation(ModelAnimation *animation, const char *name, const
 {
     *animation = (ModelAnimation){0};
     snprintf(animation->name, sizeof animation->name, "%s", name && *name ? name : "clip");
+    BoneInfo *bones = RL_CALLOC((size_t)model->boneCount, sizeof(BoneInfo));
+    Transform **poses = RL_CALLOC((size_t)frames, sizeof(Transform *));
+    if (!bones || !poses)
+    {
+        RL_FREE(bones);
+        RL_FREE(poses);
+        return false;
+    }
+    memcpy(bones, model->bones, (size_t)model->boneCount * sizeof(BoneInfo));
+    for (int f = 0; f < frames; f++)
+    {
+        poses[f] = RL_CALLOC((size_t)model->boneCount, sizeof(Transform));
+        if (!poses[f])
+        {
+            for (int i = 0; i < f; i++)
+                RL_FREE(poses[i]);
+            RL_FREE(poses);
+            RL_FREE(bones);
+            return false;
+        }
+    }
+    /* Published last, and only once whole: UnloadModelAnimation walks frameCount entries of
+       framePoses without checking either, so a half-built clip left visible would be a wild read.
+       On any failure the partial allocations are freed here and the clip stays zeroed. */
     animation->boneCount = model->boneCount;
     animation->frameCount = frames;
-    animation->bones = RL_CALLOC((size_t)model->boneCount, sizeof(BoneInfo));
-    animation->framePoses = RL_CALLOC((size_t)frames, sizeof(Transform *));
-    if (!animation->bones || !animation->framePoses)
-        return false;
-    memcpy(animation->bones, model->bones, (size_t)model->boneCount * sizeof(BoneInfo));
-    for (int f = 0; f < frames; f++)
-        if (!(animation->framePoses[f] = RL_CALLOC((size_t)model->boneCount, sizeof(Transform))))
-            return false;
+    animation->bones = bones;
+    animation->framePoses = poses;
     return true;
 }
 static bool GrowAnimations(ImportedModel *m, int more)
@@ -421,54 +489,147 @@ static int ParentBone(const ufbx_node *node, const int *map)
     return -1;
 }
 
-typedef struct Soup
+/* ---- welded, indexed meshes -------------------------------------------------------------------- */
+
+/* -0.0f and 0.0f compare equal but their bits differ, so two corners that should weld would hash
+   apart. Normalise every float that goes into a corner to +0.0f when it is zero. */
+static float WeldFloat(float f)
 {
-    float *positions, *normals, *uvs, *weights;
-    unsigned char *ids;
+    return f == 0.0f ? 0.0f : f;
+}
+
+/* One triangle corner, the unit of welding. Two corners weld only when every attribute matches
+   exactly: position, normal, uv, colour, bone ids and bone weights. Bone ids stay full-width ints
+   here; CullBones remaps them into unsigned char after the skeleton is compacted. The struct has no
+   padding (all members 4-byte aligned, 68 bytes total), so memcmp over the whole object is a
+   well-defined attribute comparison. */
+typedef struct Corner
+{
+    float position[3], normal[3], uv[2], weights[4];
+    unsigned char color[4];
+    int ids[4];
+} Corner;
+
+/* raylib draws indexed meshes with 16-bit indices, so a chunk holds at most 65535 unique vertices;
+   a material needing more is split across several meshes of the same material. */
+#define WELD_CHUNK_LIMIT 65535
+
+typedef struct Welder
+{
+    Corner *verts; /* unique corners */
+    int *next;     /* hash chain per unique vertex */
+    int *buckets;  /* hash heads, -1 empty; capacity entries, capacity a power of two */
     int count, capacity;
-} Soup;
-static bool SoupGrow(Soup *s, int more, bool skinned)
+    unsigned short *indices;
+    int indexCount, indexCapacity;
+} Welder;
+
+static unsigned int CornerHash(const Corner *c)
 {
-    if (s->count + more <= s->capacity)
-        return true;
-    int capacity = s->capacity ? s->capacity * 2 : 1024;
-    while (capacity < s->count + more)
-        capacity *= 2;
-    float *p = RL_REALLOC(s->positions, (size_t)capacity * 3 * sizeof(float));
-    if (p)
-        s->positions = p;
-    float *n = RL_REALLOC(s->normals, (size_t)capacity * 3 * sizeof(float));
-    if (n)
-        s->normals = n;
-    float *t = RL_REALLOC(s->uvs, (size_t)capacity * 2 * sizeof(float));
-    if (t)
-        s->uvs = t;
-    if (!p || !n || !t)
-        return false;
-    if (skinned)
+    const unsigned char *p = (const unsigned char *)c;
+    unsigned int h = 2166136261u;
+    for (size_t i = 0; i < sizeof *c; i++)
     {
-        float *w = RL_REALLOC(s->weights, (size_t)capacity * 4 * sizeof(float));
-        if (w)
-            s->weights = w;
-        unsigned char *i = RL_REALLOC(s->ids, (size_t)capacity * 4);
-        if (i)
-            s->ids = i;
-        if (!w || !i)
-            return false;
+        h ^= p[i];
+        h *= 16777619u;
     }
-    s->capacity = capacity;
+    return h;
+}
+static void WelderRehash(Welder *w)
+{
+    memset(w->buckets, -1, (size_t)w->capacity * sizeof *w->buckets);
+    for (int i = 0; i < w->count; i++)
+    {
+        unsigned int b = CornerHash(&w->verts[i]) & (unsigned int)(w->capacity - 1);
+        w->next[i] = w->buckets[b];
+        w->buckets[b] = i;
+    }
+}
+static bool WelderGrow(Welder *w)
+{
+    int capacity = w->capacity ? w->capacity * 2 : 1024;
+    Corner *verts = RL_REALLOC(w->verts, (size_t)capacity * sizeof *verts);
+    if (verts)
+        w->verts = verts;
+    int *next = RL_REALLOC(w->next, (size_t)capacity * sizeof *next);
+    if (next)
+        w->next = next;
+    int *buckets = RL_REALLOC(w->buckets, (size_t)capacity * sizeof *buckets);
+    if (buckets)
+        w->buckets = buckets;
+    if (!verts || !next || !buckets)
+        return false;
+    w->capacity = capacity;
+    WelderRehash(w);
     return true;
+}
+/* The vertex index for a corner, welding an exact duplicate. -1 means the chunk is full (flush it
+   and retry); -2 means out of memory. */
+static int WelderVertex(Welder *w, const Corner *c)
+{
+    if (w->capacity)
+    {
+        unsigned int b = CornerHash(c) & (unsigned int)(w->capacity - 1);
+        for (int i = w->buckets[b]; i >= 0; i = w->next[i])
+            if (!memcmp(&w->verts[i], c, sizeof *c))
+                return i;
+    }
+    if (w->count >= WELD_CHUNK_LIMIT)
+        return -1;
+    if (w->count == w->capacity && !WelderGrow(w))
+        return -2;
+    int at = w->count++;
+    w->verts[at] = *c;
+    unsigned int b = CornerHash(c) & (unsigned int)(w->capacity - 1);
+    w->next[at] = w->buckets[b];
+    w->buckets[b] = at;
+    return at;
+}
+static bool WelderAppend(Welder *w, int vertex)
+{
+    if (w->indexCount == w->indexCapacity)
+    {
+        int capacity = w->indexCapacity ? w->indexCapacity * 2 : 4096;
+        unsigned short *indices = RL_REALLOC(w->indices, (size_t)capacity * sizeof *indices);
+        if (!indices)
+            return false;
+        w->indices = indices;
+        w->indexCapacity = capacity;
+    }
+    w->indices[w->indexCount++] = (unsigned short)vertex;
+    return true;
+}
+static void WelderReset(Welder *w)
+{
+    w->count = 0;
+    w->indexCount = 0;
+    if (w->buckets)
+        memset(w->buckets, -1, (size_t)w->capacity * sizeof *w->buckets);
+}
+static void WelderFree(Welder *w)
+{
+    RL_FREE(w->verts);
+    RL_FREE(w->next);
+    RL_FREE(w->buckets);
+    RL_FREE(w->indices);
+    *w = (Welder){0};
 }
 
 typedef struct Builder
 {
     Mesh *meshes;
     int *meshMaterial;
+    int **boneIds; /* full-width ids per mesh, remapped into Mesh.boneIds by CullBones */
     int count, capacity;
 } Builder;
-static bool AddMesh(Builder *b, Soup *soup, int material, int boneCount)
+
+/* Emit one welded chunk as an indexed mesh. The mesh is not uploaded here: its bone ids are still
+   full-width ints in the builder, and CullBones must remap them first. Ownership of the id array
+   passes to the builder; the welder keeps its own storage for reuse. Every allocation is freed on
+   any failure, so the caller never inherits a half-built mesh. */
+static bool AddWeldedMesh(Builder *b, const Welder *w, int material, int boneCount)
 {
-    if (soup->count == 0)
+    if (w->indexCount == 0)
         return true;
     if (b->count == b->capacity)
     {
@@ -479,36 +640,83 @@ static bool AddMesh(Builder *b, Soup *soup, int material, int boneCount)
         int *materials = RL_REALLOC(b->meshMaterial, (size_t)capacity * sizeof *materials);
         if (materials)
             b->meshMaterial = materials;
-        if (!meshes || !materials)
+        int **ids = RL_REALLOC(b->boneIds, (size_t)capacity * sizeof *ids);
+        if (ids)
+            b->boneIds = ids;
+        if (!meshes || !materials || !ids)
             return false;
         b->capacity = capacity;
     }
+    int count = w->count;
     Mesh mesh = {0};
-    mesh.vertexCount = soup->count;
-    mesh.triangleCount = soup->count / 3;
-    mesh.vertices = soup->positions;
-    mesh.normals = soup->normals;
-    mesh.texcoords = soup->uvs;
-    mesh.boneIds = soup->ids;
-    mesh.boneWeights = soup->weights;
+    mesh.vertexCount = count;
+    mesh.triangleCount = w->indexCount / 3;
+    mesh.vertices = RL_MALLOC((size_t)count * 3 * sizeof(float));
+    mesh.normals = RL_MALLOC((size_t)count * 3 * sizeof(float));
+    mesh.texcoords = RL_MALLOC((size_t)count * 2 * sizeof(float));
+    mesh.colors = RL_MALLOC((size_t)count * 4);
+    /* unsigned short, allocated with RL_MALLOC: UnloadMesh frees indices with RL_FREE. */
+    mesh.indices = RL_MALLOC((size_t)w->indexCount * sizeof(unsigned short));
+    int *ids = NULL;
+    if (boneCount > 0)
+    {
+        mesh.boneWeights = RL_MALLOC((size_t)count * 4 * sizeof(float));
+        ids = RL_MALLOC((size_t)count * 4 * sizeof *ids);
+    }
+    if (!mesh.vertices || !mesh.normals || !mesh.texcoords || !mesh.colors || !mesh.indices ||
+        (boneCount > 0 && (!mesh.boneWeights || !ids)))
+    {
+        RL_FREE(mesh.vertices);
+        RL_FREE(mesh.normals);
+        RL_FREE(mesh.texcoords);
+        RL_FREE(mesh.colors);
+        RL_FREE(mesh.indices);
+        RL_FREE(mesh.boneWeights);
+        RL_FREE(ids);
+        return false;
+    }
+    for (int v = 0; v < count; v++)
+    {
+        const Corner *c = &w->verts[v];
+        memcpy(&mesh.vertices[v * 3], c->position, sizeof c->position);
+        memcpy(&mesh.normals[v * 3], c->normal, sizeof c->normal);
+        memcpy(&mesh.texcoords[v * 2], c->uv, sizeof c->uv);
+        memcpy(&mesh.colors[v * 4], c->color, sizeof c->color);
+        if (boneCount > 0)
+        {
+            memcpy(&mesh.boneWeights[v * 4], c->weights, sizeof c->weights);
+            memcpy(&ids[v * 4], c->ids, sizeof c->ids);
+        }
+    }
+    memcpy(mesh.indices, w->indices, (size_t)w->indexCount * sizeof(unsigned short));
     if (boneCount > 0)
     {
         mesh.boneCount = boneCount;
         mesh.boneMatrices = RL_CALLOC((size_t)boneCount, sizeof(Matrix));
         if (!mesh.boneMatrices)
+        {
+            RL_FREE(mesh.vertices);
+            RL_FREE(mesh.normals);
+            RL_FREE(mesh.texcoords);
+            RL_FREE(mesh.colors);
+            RL_FREE(mesh.indices);
+            RL_FREE(mesh.boneWeights);
+            RL_FREE(ids);
             return false;
+        }
         for (int i = 0; i < boneCount; i++)
             mesh.boneMatrices[i] = MatrixIdentity();
     }
-    UploadMesh(&mesh, false);
     b->meshes[b->count] = mesh;
     b->meshMaterial[b->count] = material;
+    b->boneIds[b->count] = ids;
     b->count++;
-    *soup = (Soup){0};
     return true;
 }
 
-/* One node's mesh, split by material, as flat triangle lists in model space. */
+/* One node's mesh, split by material, welded into indexed chunks in model space. Faces of any
+   corner count are triangulated through a scratch sized from the mesh's own worst face, so a
+   polygon with more than 64 corners is no longer dropped. */
 static bool BuildNodeMesh(Builder *builder, const ufbx_node *node, const int *bones, int boneCount,
                           const ufbx_scene *scene, int materialBase)
 {
@@ -521,29 +729,36 @@ static bool BuildNodeMesh(Builder *builder, const ufbx_node *node, const int *bo
         rigid = bones[node->typed_id];
     if (rigid < 0)
         rigid = 0; /* nothing better to follow: the top of the skeleton */
-    uint32_t triangles[3 * 64];
+    size_t scratch = mesh->max_face_triangles * 3;
+    uint32_t *triangles = RL_MALLOC((scratch ? scratch : 1) * sizeof *triangles);
+    if (!triangles)
+        return false;
+    Welder welder = {0};
+    bool ok = true;
     size_t parts = mesh->materials.count ? mesh->materials.count : 1;
-    for (size_t part = 0; part < parts; part++)
+    for (size_t part = 0; ok && part < parts; part++)
     {
-        Soup soup = {0};
-        for (size_t f = 0; f < mesh->faces.count; f++)
+        int material = materialBase;
+        if (mesh->materials.count)
+            material = materialBase + (int)mesh->materials.data[part]->typed_id;
+        for (size_t f = 0; ok && f < mesh->faces.count; f++)
         {
             if (mesh->materials.count && mesh->face_material.count &&
                 mesh->face_material.data[f] != part)
                 continue;
             ufbx_face face = mesh->faces.data[f];
-            if (face.num_indices < 3 || face.num_indices > 64)
+            if (face.num_indices < 3)
                 continue;
-            uint32_t made = ufbx_triangulate_face(triangles, sizeof triangles / sizeof *triangles, mesh, face);
-            if (!SoupGrow(&soup, (int)made * 3, boneCount > 0))
-                return false;
-            for (uint32_t t = 0; t < made * 3; t++)
+            uint32_t made = ufbx_triangulate_face(triangles, scratch, mesh, face);
+            for (uint32_t t = 0; ok && t < made * 3; t++)
             {
                 uint32_t index = triangles[t];
-                int at = soup.count++;
+                Corner c = {0};
                 ufbx_vec3 p = ufbx_get_vertex_vec3(&mesh->vertex_position, index);
                 Vector3 position = Vector3Transform((Vector3){(float)p.x, (float)p.y, (float)p.z}, toModel);
-                memcpy(&soup.positions[at * 3], &position, sizeof position);
+                c.position[0] = WeldFloat(position.x);
+                c.position[1] = WeldFloat(position.y);
+                c.position[2] = WeldFloat(position.z);
                 Vector3 normal = {0, 1, 0};
                 if (mesh->vertex_normal.exists)
                 {
@@ -551,7 +766,9 @@ static bool BuildNodeMesh(Builder *builder, const ufbx_node *node, const int *bo
                     normal = Vector3Normalize(Vector3Transform((Vector3){(float)n.x, (float)n.y, (float)n.z},
                                                                normalMatrix));
                 }
-                memcpy(&soup.normals[at * 3], &normal, sizeof normal);
+                c.normal[0] = WeldFloat(normal.x);
+                c.normal[1] = WeldFloat(normal.y);
+                c.normal[2] = WeldFloat(normal.z);
                 float u = 0, v = 0;
                 if (mesh->vertex_uv.exists)
                 {
@@ -559,14 +776,19 @@ static bool BuildNodeMesh(Builder *builder, const ufbx_node *node, const int *bo
                     u = (float)uv.x;
                     v = 1.0f - (float)uv.y; /* FBX rows run bottom-up, textures top-down */
                 }
-                soup.uvs[at * 2] = u;
-                soup.uvs[at * 2 + 1] = v;
+                c.uv[0] = WeldFloat(u);
+                c.uv[1] = WeldFloat(v);
+                c.color[0] = c.color[1] = c.color[2] = c.color[3] = 255;
+                if (mesh->vertex_color.exists)
+                {
+                    ufbx_vec4 col = ufbx_get_vertex_vec4(&mesh->vertex_color, index);
+                    c.color[0] = (unsigned char)Clamp((float)col.x * 255, 0, 255);
+                    c.color[1] = (unsigned char)Clamp((float)col.y * 255, 0, 255);
+                    c.color[2] = (unsigned char)Clamp((float)col.z * 255, 0, 255);
+                    c.color[3] = (unsigned char)Clamp((float)col.w * 255, 0, 255);
+                }
                 if (boneCount > 0)
                 {
-                    unsigned char *ids = &soup.ids[at * 4];
-                    float *weights = &soup.weights[at * 4];
-                    memset(ids, 0, 4);
-                    memset(weights, 0, 4 * sizeof(float));
                     float total = 0;
                     int used = 0;
                     if (skin)
@@ -575,15 +797,15 @@ static bool BuildNodeMesh(Builder *builder, const ufbx_node *node, const int *bo
                         if (vertex < skin->vertices.count)
                         {
                             ufbx_skin_vertex sv = skin->vertices.data[vertex];
-                            for (uint32_t w = 0; w < sv.num_weights && used < 4; w++)
+                            for (uint32_t k = 0; k < sv.num_weights && used < 4; k++)
                             {
-                                ufbx_skin_weight weight = skin->weights.data[sv.weight_begin + w];
+                                ufbx_skin_weight weight = skin->weights.data[sv.weight_begin + k];
                                 const ufbx_skin_cluster *cluster = skin->clusters.data[weight.cluster_index];
                                 int bone = cluster->bone_node ? bones[cluster->bone_node->typed_id] : -1;
                                 if (bone < 0 || weight.weight <= 0)
                                     continue;
-                                ids[used] = (unsigned char)bone;
-                                weights[used] = (float)weight.weight;
+                                c.ids[used] = bone; /* full width: no truncation before the cull */
+                                c.weights[used] = (float)weight.weight;
                                 total += (float)weight.weight;
                                 used++;
                             }
@@ -591,25 +813,36 @@ static bool BuildNodeMesh(Builder *builder, const ufbx_node *node, const int *bo
                     }
                     if (total <= 0)
                     {
-                        ids[0] = (unsigned char)rigid;
-                        weights[0] = 1;
+                        c.ids[0] = rigid;
+                        c.weights[0] = 1;
                     }
                     else
-                        for (int w = 0; w < used; w++)
-                            weights[w] /= total;
+                        for (int k = 0; k < used; k++)
+                            c.weights[k] = WeldFloat(c.weights[k] / total);
                 }
+                int vertex = WelderVertex(&welder, &c);
+                if (vertex == -1)
+                {
+                    /* Chunk full: emit it and start the next with the same material. */
+                    if (!AddWeldedMesh(builder, &welder, material, boneCount))
+                    {
+                        ok = false;
+                        break;
+                    }
+                    WelderReset(&welder);
+                    vertex = WelderVertex(&welder, &c);
+                }
+                if (vertex < 0 || !WelderAppend(&welder, vertex))
+                    ok = false;
             }
         }
-        int material = materialBase;
-        if (mesh->materials.count)
-        {
-            const ufbx_material *which = mesh->materials.data[part];
-            material = materialBase + (int)which->typed_id;
-        }
-        if (!AddMesh(builder, &soup, material, boneCount))
-            return false;
+        if (ok && welder.indexCount && !AddWeldedMesh(builder, &welder, material, boneCount))
+            ok = false;
+        WelderReset(&welder);
     }
-    return true;
+    WelderFree(&welder);
+    RL_FREE(triangles);
+    return ok;
 }
 
 /* A clip, as raylib wants it: the model-space pose of every bone at each sampled frame. */
@@ -768,11 +1001,16 @@ static bool ImportUfbx(ImportedModel *out, const char *path, const ModelImportOp
         model->meshes = builder.meshes;
         model->meshMaterial = builder.meshMaterial;
         model->meshCount = builder.count;
-        builder = (Builder){0};
+        /* The meshes move to the model, but the full-width bone ids stay in the builder until
+           CullBones has remapped them into Mesh.boneIds below. */
+        builder.meshes = NULL;
+        builder.meshMaterial = NULL;
     }
     int stacks = ok && boneCount > 0 ? (int)scene->anim_stacks.count : 0;
-    if (ok && stacks > 0 && GrowAnimations(out, stacks))
-        for (int s = 0; s < stacks && ok; s++)
+    if (ok && stacks > 0)
+    {
+        ok = GrowAnimations(out, stacks);
+        for (int s = 0; ok && s < stacks; s++)
         {
             ModelAnimation *animation = &out->animations[out->animationCount];
             ok = SampleStack(scene, scene->anim_stacks.data[s], order, parent, boneCount, model,
@@ -787,6 +1025,15 @@ static bool ImportUfbx(ImportedModel *out, const char *path, const ModelImportOp
             else
                 UnloadModelAnimation(*animation);
         }
+    }
+    /* Compact the skeleton and remap the full-width ids into the meshes, then upload. Truncating
+       ids to unsigned char before this point would wrap bone numbers above 255 onto wrong bones.
+       The clips were sampled against the original numbering, so CullBones compacts them too. */
+    if (ok)
+        ok = CullBones(model, out->animations, out->animationCount, out, builder.boneIds);
+    if (ok)
+        for (int i = 0; i < model->meshCount; i++)
+            UploadMesh(&model->meshes[i], false);
     if (scene->settings.unit_meters > 0)
         Report(out, "%s via ufbx, converted from %.3g m units to metres, Y up: ", Extension(path),
                scene->settings.unit_meters);
@@ -794,9 +1041,15 @@ static bool ImportUfbx(ImportedModel *out, const char *path, const ModelImportOp
         Report(out, "%s via ufbx, which states no units; read as metres: ", Extension(path));
     Report(out, "%d mesh(es), %d bone(s), %d clip(s). ", model->meshCount, model->boneCount, out->animationCount);
     for (int i = 0; i < builder.count; i++)
-        UnloadMesh(builder.meshes[i]);
+    {
+        /* Still owned here only when the transfer above did not happen (an earlier failure). */
+        if (builder.meshes)
+            UnloadMesh(builder.meshes[i]);
+        RL_FREE(builder.boneIds[i]);
+    }
     RL_FREE(builder.meshes);
     RL_FREE(builder.meshMaterial);
+    RL_FREE(builder.boneIds);
     free(bones);
     free(order);
     free(parent);
@@ -1000,8 +1253,10 @@ int ModelImportAnimations(ImportedModel *m, const char *path, const ModelImportO
         free(rest);
         if (clips)
             UnloadModelAnimations(clips, count);
-        if (other.meshCount)
-            UnloadModel(other);
+        /* LoadModel can fail with no meshes but maps already allocated, and UnloadModel leaves
+           textures to the caller either way: free both unconditionally. */
+        UnloadModelTextures(&other);
+        UnloadModel(other);
     }
     free(bindLocal);
     free(source);
@@ -1090,7 +1345,7 @@ bool ModelImport(ImportedModel *out, const char *path, const ModelImportOptions 
                                  mesh->vertexCount * 2 * (int)sizeof(float), 0);
         }
     if (ok)
-        ok = CullBones(&out->model, out->animations, out->animationCount, out);
+        ok = CullBones(&out->model, out->animations, out->animationCount, out, NULL);
     if (ok && options->inPlace)
         for (int a = 0; a < out->animationCount; a++)
             CancelTravel(&out->animations[a], ClipTravel(&out->animations[a]), out);
@@ -1145,6 +1400,54 @@ bool ModelImportSetAlbedo(ImportedModel *m, const char *path)
     return true;
 }
 
+/* raylib's UnloadModel frees the map arrays but leaves every texture to the caller, and one image
+   is routinely shared -- the diffuse of two materials, or several maps of one. Collect the distinct
+   ids across every map slot first so each is unloaded exactly once. The engine's own 1x1 fallback
+   belongs to rlgl and must survive. The dedup buffer is a small stack array when it fits, and heap
+   otherwise; no variable-length array. */
+static void UnloadModelTextures(Model *model)
+{
+    unsigned int fallback = rlGetTextureIdDefault();
+    size_t slots = (size_t)model->materialCount * MAX_MATERIAL_MAPS;
+    unsigned int local[128];
+    unsigned int *ids = slots <= sizeof local / sizeof *local ? local : malloc(slots * sizeof *ids);
+    if (ids)
+    {
+        size_t found = 0;
+        for (int i = 0; i < model->materialCount; i++)
+            for (int s = 0; s < MAX_MATERIAL_MAPS; s++)
+            {
+                unsigned int id = model->materials[i].maps[s].texture.id;
+                if (!id || id == fallback)
+                    continue;
+                size_t k = 0;
+                while (k < found && ids[k] != id)
+                    k++;
+                if (k == found)
+                    ids[found++] = id;
+            }
+        for (size_t k = 0; k < found; k++)
+            rlUnloadTexture(ids[k]);
+        if (ids != local)
+            free(ids);
+        return;
+    }
+    /* No room to collect: unload one id at a time and blank every slot that named it, so a shared
+       image is still unloaded exactly once. */
+    for (int i = 0; i < model->materialCount; i++)
+        for (int s = 0; s < MAX_MATERIAL_MAPS; s++)
+        {
+            unsigned int id = model->materials[i].maps[s].texture.id;
+            if (!id || id == fallback)
+                continue;
+            rlUnloadTexture(id);
+            for (int j = 0; j < model->materialCount; j++)
+                for (int t = 0; t < MAX_MATERIAL_MAPS; t++)
+                    if (model->materials[j].maps[t].texture.id == id)
+                        model->materials[j].maps[t].texture.id = 0;
+        }
+}
+
 void ModelImportFree(ImportedModel *m)
 {
     if (!m)
@@ -1153,18 +1456,7 @@ void ModelImportFree(ImportedModel *m)
     if (m->animations)
         UnloadModelAnimations(m->animations, m->animationCount);
     free(m->clipFps);
-    /* raylib leaves textures to their owner, and several materials may share one. */
-    unsigned int fallback = rlGetTextureIdDefault();
-    for (int i = 0; i < m->model.materialCount; i++)
-    {
-        Texture2D t = m->model.materials[i].maps[MATERIAL_MAP_DIFFUSE].texture;
-        if (!t.id || t.id == fallback)
-            continue;
-        UnloadTexture(t);
-        for (int j = i; j < m->model.materialCount; j++)
-            if (m->model.materials[j].maps[MATERIAL_MAP_DIFFUSE].texture.id == t.id)
-                m->model.materials[j].maps[MATERIAL_MAP_DIFFUSE].texture.id = 0;
-    }
+    UnloadModelTextures(&m->model);
     if (m->model.meshCount || m->model.materialCount)
         UnloadModel(m->model);
     *m = (ImportedModel){0};

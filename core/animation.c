@@ -20,7 +20,26 @@ static bool ClipValid(const Actor *a, int i)
 static bool FrameLocal(Actor *a, int clip, int frame, Transform *out)
 {
     const ModelAnimation *anim = a->clips[clip].animation;
-    return frame >= 0 && frame < anim->frameCount && RigToLocal(&a->skeleton, anim->framePoses[frame], out);
+    if (frame < 0 || frame >= anim->frameCount)
+        return false;
+    /* Sample's first/second frames, the blend target and ActorPoseFrames revisit the same few
+       frames constantly; a hit skips the whole RigToLocal conversion. The key borrows the
+       immutable clip's animation pointer, so a value-copied Actor's memo stays correct. */
+    for (int s = 0; s < 2; s++)
+        if (a->memo[s].valid && a->memo[s].anim == anim && a->memo[s].frame == frame)
+        {
+            memcpy(out, a->memo[s].local, sizeof a->memo[s].local);
+            return true;
+        }
+    if (!RigToLocal(&a->skeleton, anim->framePoses[frame], out))
+        return false;
+    /* Frame parity evicts: adjacent frames (the usual sample pair) land in different slots. */
+    ActorPoseMemo *slot = &a->memo[frame & 1];
+    slot->anim = anim;
+    slot->frame = frame;
+    memcpy(slot->local, out, sizeof slot->local);
+    slot->valid = true;
+    return true;
 }
 static void Sample(Actor *a, Transform *out)
 {
@@ -157,7 +176,13 @@ void ActorUpdate(Actor *a, float dt)
         a->blendTime += dt;
         float u = a->blendDuration > 0 ? Clamp(a->blendTime / a->blendDuration, 0, 1) : 1;
         Transform target[CORE_BONE_CAPACITY];
-        FrameLocal(a, a->blendClip, a->blendFrame, target);
+        /* A failed conversion would blend uninitialized stack into the pose: abort the blend
+           and hold the current pose instead. */
+        if (!FrameLocal(a, a->blendClip, a->blendFrame, target))
+        {
+            a->blending = false;
+            return;
+        }
         for (int b = 0; b < a->skeleton.count; b++)
             a->current[b] = RigTransformBlend(a->blendFrom[b], target[b], u);
         if (u >= 1)

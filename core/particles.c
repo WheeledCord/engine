@@ -16,8 +16,22 @@ static float CoreParticleNoiseHash(int x, int y, int z)
     n = (n ^ (n >> 13)) * 1274126177u;
     return (n & 0x7FFFFF) * (1.0f / 8388607.0f);
 }
+/* (int)floorf is undefined beyond int range, so noise coordinates are clamped into a safe band
+   first (NaN folds to the low edge). Turbulence at |coord| > 2^20 is far outside any playable
+   world; freezing the noise cell there is harmless. */
+static float CoreParticleNoiseCoord(float v)
+{
+    if (!(v > -1048576.0f))
+        return -1048576.0f;
+    if (!(v < 1048576.0f))
+        return 1048576.0f;
+    return v;
+}
 static float CoreParticleNoise3D(float x, float y, float z)
 {
+    x = CoreParticleNoiseCoord(x);
+    y = CoreParticleNoiseCoord(y);
+    z = CoreParticleNoiseCoord(z);
     int xi = (int)floorf(x), yi = (int)floorf(y), zi = (int)floorf(z);
     float u = x - xi, v = y - yi, w = z - zi;
     u = u * u * (3 - 2 * u);
@@ -84,7 +98,9 @@ CoreParticle *CoreParticleEmit(CoreParticles *pool, const CoreParticle *particle
 
 void CoreParticlesUpdate(CoreParticles *pool, float dt, CoreParticleStepFn step, void *user)
 {
-    if (!pool)
+    /* A non-finite or negative dt would poison the clock and every age/position; refuse it
+       without touching the pool. */
+    if (!pool || !isfinite(dt) || dt < 0.0f)
         return;
     pool->clock += dt;
     for (int i = 0; i < pool->count;)

@@ -22,6 +22,17 @@ typedef struct ActorAim
     Vector3 up, side;
     float maxYaw, maxPitch, response;
 } ActorAim;
+/* One slot of the inline pose memo: the local-space conversion of one animation frame, keyed by
+   (animation pointer, frame). Walk cycles re-sample the same two or three frames every tick, so
+   caching them removes most RigToLocal work. Inline and heap-free on purpose: an Actor is copied
+   by value, and the memo copies with it. Valid only while the borrowed clips stay immutable. */
+typedef struct ActorPoseMemo
+{
+    const ModelAnimation *anim;
+    int frame;
+    Transform local[CORE_BONE_CAPACITY];
+    bool valid;
+} ActorPoseMemo;
 typedef struct Actor
 {
     Model *model;
@@ -40,6 +51,7 @@ typedef struct Actor
     ActorAim aim;
     float lookYaw, lookPitch, targetYaw, targetPitch, previousYaw, previousPitch;
     bool cpuSkinning, cpuStreamed;
+    ActorPoseMemo memo[2]; /* 2-slot LRU-ish memo for FrameLocal; evicted by frame parity */
 } Actor;
 /* Borrows model, clips and aim joint storage. Each Actor owns its playback/pose state. */
 bool ActorInit(Actor *a, Model *model, const ActorClip *clips, int clipCount);
