@@ -4,8 +4,8 @@
 #ifndef CORE_NET_CLOCK_H
 #define CORE_NET_CLOCK_H
 
-#include "object.h"
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /* Two rates, not one. A server simulates in fixed steps and sends world snapshots at its own,
@@ -108,15 +108,10 @@ void CoreNetInterpolatorSnapshot(CoreNetInterpolator *interp, uint32_t tick);
  * @return No value. */
 void CoreNetInterpolatorAdvance(CoreNetInterpolator *interp, double dt);
 
-/** @brief The server tick to sample replicated objects at.
+/** @brief The server tick to sample the replicated world at.
  * @param interp Borrowed clock.
- * @return A fractional server tick, for CoreNetObjectSampleAt. Zero before the first snapshot. */
+ * @return A fractional server tick, for interpolating between world snapshots. Zero before the
+ * first snapshot. */
 double CoreNetInterpolatorRenderTick(const CoreNetInterpolator *interp);
-
-/* The two clocks as engine types. "net-clock" is created with a tick rate and a send rate:
-   advance!, ticked!, should-send? and tick. "net-interpolator" likewise: snapshot!, advance! and
-   render-tick. */
-extern const EngineType CoreNetClockType;
-extern const EngineType CoreNetInterpolatorType;
 
 #endif

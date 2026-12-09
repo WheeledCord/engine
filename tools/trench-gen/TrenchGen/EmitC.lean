@@ -584,6 +584,18 @@ private def emitKindImpl (k : KindSchema) : List String :=
     s!"t->col_{toSnakeCase f.name}[slot] = {fieldDefaultExpr f};"
   let initNonNetLines := nonNetFields.map fun f =>
     s!"target->col_{toSnakeCase f.name}[slot] = {fieldDefaultExpr f};"
+  /- A spawned row's prev_* interpolation columns are not networked; seed them from the decoded
+     pos_* so the client's first interpolated frame starts at the spawn position, not the origin.
+     Generic: any prev_<axis> field with a matching pos_<axis> field in the same kind. -/
+  let prevSeedLines := k.fields.flatMap fun f =>
+    match f.name.toList with
+    | 'p' :: 'r' :: 'e' :: 'v' :: '_' :: rest =>
+      let posName := "pos_" ++ String.ofList rest
+      if !(k.fields.filter (fun g => g.name == posName)).isEmpty then
+        [s!"target->col_{toSnakeCase f.name}[slot] = target->col_{toSnakeCase posName}[slot];"]
+      else
+        []
+    | _ => []
   let snapLines :=
     if netQ10Fields.isEmpty then
       ["    (void)t;"]
@@ -633,7 +645,8 @@ private def emitKindImpl (k : KindSchema) : List String :=
   let decodeSpawnedFields :=
     indentLines 20 initNonNetLines ++
     indentLines 20 (netFields.flatMap fun f =>
-      emitFieldDecodeLines f s!"target->col_{toSnakeCase f.name}[slot]" "sp")
+      emitFieldDecodeLines f s!"target->col_{toSnakeCase f.name}[slot]" "sp") ++
+    indentLines 20 prevSeedLines
   let decodeUpdatedFields :=
     if netFields.isEmpty then
       ["                    (void)slot;"]
@@ -864,9 +877,12 @@ private def emitKindImpl (k : KindSchema) : List String :=
     "        }",
     "    }",
     "    target->count = new_count;",
-    "    target->high_water = new_high_water;",
+    "    if (new_high_water > target->high_water) {",
+    "        target->high_water = new_high_water;",
+    "    }",
     "    target->free_count = 0u;",
-    "    for (uint32_t slot = 0u; slot < new_high_water; ++slot) {",
+    "    for (uint32_t s = target->high_water; s > 0u; --s) {",
+    "        uint32_t slot = s - 1u;",
     "        if (((target->live[slot >> 6] >> (slot & 63u)) & UINT64_C(1)) == UINT64_C(0)) {",
     "            target->free_slots[target->free_count++] = slot;",
     "        }",

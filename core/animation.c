@@ -7,7 +7,6 @@
 #include "playback.h"
 #include "raymath.h"
 #include "rlgl.h"
-#include "rlgl.h"
 #include <math.h>
 #include <stdint.h>
 #include <string.h>

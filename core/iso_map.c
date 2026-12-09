@@ -2029,6 +2029,10 @@ int IsoMapCollectPieces25D(const IsoMap *m, const IsoTileset *t, Rectangle visib
     return count;
 }
 
+/* Roof draw-order encoding: order = ISO_ROOF_ORDER_SPAN * level + rise, with the roof tile
+   itself at the top of its level's span (rise = span - 1). Fill pieces must stay below it. */
+#define ISO_ROOF_ORDER_SPAN 16
+
 static int RoofOrder(const void *a, const void *b)
 {
     /* Far to near by the tile each piece covers, not by how high it has been lifted. */
@@ -2090,10 +2094,11 @@ int IsoMapCollectRoofs(const IsoMap *m, const IsoTileset *t, Rectangle visible, 
                 IsoTile n = {x + steps[s][0], y + steps[s][1]};
                 end |= IsoMapRoofAt(m, n) < 0 || m->roofLevel[n.y * m->width + n.x] != level;
             }
-            for (int r = 0; end && r < rises && r < 15 && count < capacity; r++)
+            for (int r = 0; end && r < rises && r < ISO_ROOF_ORDER_SPAN - 1 && count < capacity; r++)
             {
                 float fillLift = (float)(level * ISO_MAP_BLOCK_HEIGHT + r * ISO_MAP_ROOF_RISE);
-                out[count++] = (IsoMapPiece){.kind = ISO_PIECE_ROOF, .hex = {2 * x, 2 * y + 1}, .order = 16 * level + r,
+                out[count++] = (IsoMapPiece){.kind = ISO_PIECE_ROOF, .hex = {2 * x, 2 * y + 1},
+                                             .order = ISO_ROOF_ORDER_SPAN * level + r,
                                              .ground = {centre.x, centre.y - fillLift},
                                              .sheet = sheet, .frame = ISO_ROOF_FILL, .sliceFrom = -1e6f,
                                              .sliceTo = 1e6f, .tile = {x, y},
@@ -2102,7 +2107,8 @@ int IsoMapCollectRoofs(const IsoMap *m, const IsoTileset *t, Rectangle visible, 
             }
             if (count >= capacity)
                 break;
-            out[count++] = (IsoMapPiece){.kind = ISO_PIECE_ROOF, .hex = {2 * x, 2 * y + 1}, .order = 16 * level + 15,
+            out[count++] = (IsoMapPiece){.kind = ISO_PIECE_ROOF, .hex = {2 * x, 2 * y + 1},
+                                         .order = ISO_ROOF_ORDER_SPAN * level + (ISO_ROOF_ORDER_SPAN - 1),
                                          .ground = ground, .shadowAt = ground, .sheet = sheet, .frame = frame,
                                          .sliceFrom = -1e6f, .sliceTo = 1e6f, .tile = {x, y},
                                          .baseHeight = (float)(level * ISO_MAP_BLOCK_HEIGHT + rises * ISO_MAP_ROOF_RISE),
@@ -2189,8 +2195,8 @@ Vector2 IsoScreenToTileUV(const IsoMap *map, Vector2 worldScreenPos)
     (void)map;
     Vector2 c = IsoMapTileCentre((IsoTile){0, 0});
     float px = worldScreenPos.x - c.x, py = worldScreenPos.y - c.y;
-    /* IsoMapTileCentre({0,0}) sits at Project(0.5, 0.5, 0) = (0, 0), whereas global (U, V) = (0, 0)
-       is Project(0, 0, 0) = (+8, -18). Adding +0.5f aligns continuous (U, V) with tile+u, tile+v. */
+    /* The inverse is taken about TileCentre({0,0}); +0.5 makes tile centres land on
+       half-integers, matching `ground = TileCentre(tile)` used by every collector. */
     return (Vector2){(32.0f * py - 24.0f * px) / 1536.0f + 0.5f,
                      (12.0f * px + 48.0f * py) / 1536.0f + 0.5f};
 }
@@ -2271,6 +2277,9 @@ void IsoDepthPassEnd(void)
     else
         glDisable(GL_ALPHA_TEST);
     rlDisableDepthTest();
+    /* raylib never sets a depth func; restore GL's default so later 3D passes are not left
+       running with this pass's GL_LEQUAL (depth ties would pass instead of fail). */
+    glDepthFunc(GL_LESS);
     s_isoDepthActive = false;
     s_isoDepthShaderMode = false;
 }

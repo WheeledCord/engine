@@ -4,7 +4,9 @@
 #ifndef CORE_PARTICLES_H
 #define CORE_PARTICLES_H
 
-#include "object.h"
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include "raylib.h"
 #include <stdbool.h>
 
@@ -113,6 +115,5 @@ void CoreParticlesDraw(const CoreParticles *pool, Camera camera, CoreParticleLoo
    count (read-only), and a template a script sets before emitting -- life, size-start, size-end,
    gravity, drag. emit! copies the template with a given position and velocity; clear! empties the
    pool. Drawing is a caller-owned pool and camera, so it is not reachable from a script. */
-extern const EngineType CoreParticlesType;
 
 #endif

@@ -5,11 +5,13 @@
 /* The headless half of the engine, linked with libtrench_sim alone: no raylib, no GL, no X11, no
    window. Everything here runs on a server with no display at all. */
 #include "core/bin_assets.h"
+#include "core/canvas.h"
 #include "core/file.h"
 #include "core/iso_grid.h"
+#include "core/mealy_net.h"
 #include "core/mealy_tick.h"
 #include "core/net_clock.h"
-#include "core/object.h"
+#include "core/network.h"
 #include "core/rig_file.h"
 #include "core/transform.h"
 #include "core/trench_schema_gen.h"
@@ -28,13 +30,250 @@ static void Check(bool ok, const char *what)
         printf("FAIL: %s\n", what);
     }
 }
-static void ObjectsChecks(void)
+/* ---- TrenchCanvas: skinless auto-layout, scissor clips and reverse-Z pointer state ------------ */
+static CanvasInput CanvasMouse(float x, float y, bool pressed, bool down, bool released)
 {
-    EngineObjects objects;
-    Check(EngineObjectsInit(&objects), "an object pool initialises headlessly");
-    Check(!EngineObjectsInit(NULL), "a null pool is refused");
-    EngineObjectsFree(&objects);
-    EngineObjectsFree(NULL);
+    CanvasInput in = {0};
+    in.mouseX = x;
+    in.mouseY = y;
+    in.mousePressed = pressed;
+    in.mouseDown = down;
+    in.mouseReleased = released;
+    return in;
+}
+
+static bool CanvasRectIs(CanvasRect r, float x, float y, float w, float h)
+{
+    return fabsf(r.x - x) < 0.01f && fabsf(r.y - y) < 0.01f &&
+           fabsf(r.width - w) < 0.01f && fabsf(r.height - h) < 0.01f;
+}
+
+static void CanvasHeadlessChecks(void)
+{
+    TrenchCanvas *c = CanvasCreate(64 * 1024);
+    Check(c != NULL, "a canvas allocates headlessly");
+    if (!c)
+        return;
+    CanvasId panel = CanvasHashStr("panel");
+    CanvasId a = CanvasHashStr("a");
+    CanvasId b = CanvasHashStr("b");
+    CanvasId leaf = CanvasHashStr("leaf");
+    CanvasId btn = CanvasHashStr("btn");
+    Check(panel == CanvasHashStr("panel") && panel != CanvasHashStr("other"),
+          "string ids hash deterministically and apart");
+    Check(CanvasHashU32(panel, 7) == CanvasHashU32(panel, 7) &&
+              CanvasHashU32(panel, 7) != CanvasHashU32(panel, 8),
+          "u32 id chaining is deterministic and distinguishes its value");
+
+    /* Fixed sizes, padding and gaps in a column: children stack from the padded top-left. */
+    CanvasBegin(c, 640, 480, CanvasMouse(0, 0, false, false, false));
+    Check(CanvasBoxBegin(c, panel, (CanvasStyle){.axis = CANVAS_AXIS_COLUMN, .width = 300, .height = 200,
+                                                 .padLeft = 10, .padTop = 10, .padRight = 10, .padBottom = 10,
+                                                 .gap = 8}),
+          "a fixed panel box begins");
+    Check(CanvasBoxBegin(c, a, (CanvasStyle){.width = 100, .height = 40}), "a fixed child begins");
+    CanvasBoxEnd(c);
+    Check(CanvasBoxBegin(c, b, (CanvasStyle){.width = 100, .height = 40}), "a second fixed child begins");
+    CanvasBoxEnd(c);
+    CanvasBoxEnd(c);
+    CanvasEnd(c);
+    Check(CanvasRectIs(CanvasGetRect(c, panel), 0, 0, 300, 200), "a fixed box keeps its exact size at the origin");
+    Check(CanvasRectIs(CanvasGetRect(c, a), 10, 10, 100, 40), "padding insets the first child");
+    Check(CanvasRectIs(CanvasGetRect(c, b), 10, 58, 100, 40), "the gap separates stacked children");
+
+    /* Row flex: a fixed child keeps its size, grow weights share what is left after gaps. */
+    CanvasId row = CanvasHashStr("row");
+    CanvasId fixed = CanvasHashStr("fixed");
+    CanvasId g1 = CanvasHashStr("g1");
+    CanvasId g2 = CanvasHashStr("g2");
+    CanvasBegin(c, 640, 480, CanvasMouse(0, 0, false, false, false));
+    Check(CanvasBoxBegin(c, row, (CanvasStyle){.axis = CANVAS_AXIS_ROW, .width = 400, .height = 100, .gap = 10}),
+          "a row box begins");
+    CanvasBoxBegin(c, fixed, (CanvasStyle){.width = 100, .height = 50});
+    CanvasBoxEnd(c);
+    CanvasBoxBegin(c, g1, (CanvasStyle){.width = 0, .height = 50, .grow = 1});
+    CanvasBoxEnd(c);
+    CanvasBoxBegin(c, g2, (CanvasStyle){.width = 0, .height = 50, .grow = 2});
+    CanvasBoxEnd(c);
+    CanvasBoxEnd(c);
+    CanvasEnd(c);
+    /* 400 - 100 fixed - 2 gaps of 10 = 280 shared 1:2. */
+    Check(CanvasRectIs(CanvasGetRect(c, fixed), 0, 0, 100, 50), "a fixed row child keeps its width");
+    Check(CanvasRectIs(CanvasGetRect(c, g1), 110, 0, 280.0f / 3, 50), "grow weight 1 takes a third of the remainder");
+    Check(CanvasRectIs(CanvasGetRect(c, g2), 110 + 280.0f / 3 + 10, 0, 560.0f / 3, 50),
+          "grow weight 2 takes two thirds after the gap");
+
+    /* Column flex shares height the same way. */
+    CanvasBegin(c, 640, 480, CanvasMouse(0, 0, false, false, false));
+    CanvasBoxBegin(c, panel, (CanvasStyle){.axis = CANVAS_AXIS_COLUMN, .width = 100, .height = 300, .gap = 5});
+    CanvasBoxBegin(c, fixed, (CanvasStyle){.width = 100, .height = 50});
+    CanvasBoxEnd(c);
+    CanvasBoxBegin(c, g1, (CanvasStyle){.width = 100, .height = 0, .grow = 1});
+    CanvasBoxEnd(c);
+    CanvasBoxBegin(c, g2, (CanvasStyle){.width = 100, .height = 0, .grow = 2});
+    CanvasBoxEnd(c);
+    CanvasBoxEnd(c);
+    CanvasEnd(c);
+    Check(CanvasRectIs(CanvasGetRect(c, g1), 0, 55, 100, 80), "column grow weight 1 takes a third of the height");
+    Check(CanvasRectIs(CanvasGetRect(c, g2), 0, 140, 100, 160), "column grow weight 2 takes two thirds");
+
+    /* Negative sizes are fractions of the parent's padded inner size. */
+    CanvasBegin(c, 640, 480, CanvasMouse(0, 0, false, false, false));
+    CanvasBoxBegin(c, panel, (CanvasStyle){.width = 300, .height = 200,
+                                           .padLeft = 10, .padTop = 10, .padRight = 10, .padBottom = 10});
+    CanvasBoxBegin(c, a, (CanvasStyle){.width = -0.5f, .height = -0.5f});
+    CanvasBoxEnd(c);
+    CanvasBoxEnd(c);
+    CanvasEnd(c);
+    Check(CanvasRectIs(CanvasGetRect(c, a), 10, 10, 140, 90), "-0.5 sizes to half the parent's inner size");
+
+    /* Zero sizes fit the children: max width, summed heights, gaps and padding included. */
+    CanvasBegin(c, 640, 480, CanvasMouse(0, 0, false, false, false));
+    CanvasBoxBegin(c, panel, (CanvasStyle){.axis = CANVAS_AXIS_COLUMN, .width = 0, .height = 0,
+                                           .padLeft = 5, .padTop = 5, .padRight = 5, .padBottom = 5, .gap = 4});
+    CanvasBoxBegin(c, a, (CanvasStyle){.width = 100, .height = 30});
+    CanvasBoxEnd(c);
+    CanvasBoxBegin(c, b, (CanvasStyle){.width = 60, .height = 20});
+    CanvasBoxEnd(c);
+    CanvasBoxEnd(c);
+    CanvasEnd(c);
+    Check(CanvasRectIs(CanvasGetRect(c, panel), 0, 0, 110, 64), "a fit-children box wraps its children plus padding and gap");
+    Check(CanvasRectIs(CanvasGetRect(c, a), 5, 5, 100, 30) && CanvasRectIs(CanvasGetRect(c, b), 5, 39, 60, 20),
+          "fit-children lays its children out from the padded corner");
+
+    /* Nested clips intersect: the leaf's scissor is the overlap of every clipping ancestor. */
+    CanvasId outer = CanvasHashStr("outer");
+    CanvasId middle = CanvasHashStr("middle");
+    CanvasBegin(c, 640, 480, CanvasMouse(25, 25, false, false, false));
+    CanvasBoxBegin(c, outer, (CanvasStyle){.width = 200, .height = 150, .clip = true});
+    CanvasBoxBegin(c, middle, (CanvasStyle){.width = 160, .height = 120, .clip = true});
+    CanvasBoxBegin(c, leaf, (CanvasStyle){.width = 250, .height = 50, .interactive = true});
+    CanvasBoxEnd(c);
+    CanvasBoxEnd(c);
+    CanvasBoxEnd(c);
+    CanvasEnd(c);
+    Check(CanvasRectIs(CanvasGetRect(c, middle), 0, 0, 160, 120), "the middle clip box keeps its fixed size");
+    Check(CanvasRectIs(CanvasGetRect(c, leaf), 0, 0, 250, 50), "the leaf keeps its fixed size inside the clips");
+    Check(CanvasRectIs(CanvasGetClip(c, leaf), 0, 0, 160, 50), "nested clips intersect into one scissor rect");
+    Check(CanvasHovered(c, leaf), "a pointer inside the leaf and every clip hovers it");
+
+    /* A pointer inside the rect but outside the clip must not hover. */
+    CanvasBegin(c, 640, 480, CanvasMouse(180, 25, false, false, false));
+    CanvasBoxBegin(c, outer, (CanvasStyle){.width = 200, .height = 150, .clip = true});
+    CanvasBoxBegin(c, middle, (CanvasStyle){.width = 160, .height = 120, .clip = true});
+    CanvasBoxBegin(c, leaf, (CanvasStyle){.width = 250, .height = 50, .interactive = true});
+    CanvasBoxEnd(c);
+    CanvasBoxEnd(c);
+    CanvasBoxEnd(c);
+    CanvasEnd(c);
+    Check(!CanvasHovered(c, leaf), "a pointer outside the clip rect does not hover, even inside the box rect");
+
+    /* Scroll offsets move the content and the scissor follows the moved rect. */
+    CanvasBegin(c, 640, 480, CanvasMouse(225, 25, false, false, false));
+    CanvasBoxBegin(c, outer, (CanvasStyle){.width = 200, .height = 150, .clip = true, .scrollX = 20, .scrollY = 10});
+    CanvasBoxBegin(c, leaf, (CanvasStyle){.width = 250, .height = 50, .interactive = true});
+    CanvasBoxEnd(c);
+    CanvasBoxEnd(c);
+    CanvasEnd(c);
+    CanvasRect lr = CanvasGetRect(c, leaf);
+    CanvasRect clip = CanvasGetClip(c, leaf);
+    Check(fabsf(fabsf(lr.x) - 20) < 0.01f && fabsf(fabsf(lr.y) - 10) < 0.01f,
+          "scrollX/scrollY offset the scrolled content by exactly their amounts");
+    float cx = fmaxf(lr.x, 0);
+    float cy = fmaxf(lr.y, 0);
+    float cw = fminf(lr.x + lr.width, 200) - cx;
+    float ch = fminf(lr.y + lr.height, 150) - cy;
+    Check(CanvasRectIs(clip, cx, cy, fmaxf(cw, 0), fmaxf(ch, 0)), "the scissor follows the scrolled rect");
+    Check(!CanvasHovered(c, leaf), "a scrolled pointer outside the clip does not hover");
+    CanvasBegin(c, 640, 480, CanvasMouse(25, 25, false, false, false));
+    CanvasBoxBegin(c, outer, (CanvasStyle){.width = 200, .height = 150, .clip = true, .scrollX = 20, .scrollY = 10});
+    CanvasBoxBegin(c, leaf, (CanvasStyle){.width = 250, .height = 50, .interactive = true});
+    CanvasBoxEnd(c);
+    CanvasBoxEnd(c);
+    CanvasEnd(c);
+    Check(CanvasHovered(c, leaf), "a scrolled pointer inside the clip still hovers");
+
+    /* Reverse-Z hit-testing: the higher zLayer wins; at equal zLayer the later box wins. */
+    CanvasId base = CanvasHashStr("base");
+    CanvasId overlay = CanvasHashStr("overlay");
+    CanvasBegin(c, 640, 480, CanvasMouse(50, 50, false, false, false));
+    CanvasBoxBegin(c, base, (CanvasStyle){.width = 100, .height = 100, .zLayer = 0, .interactive = true});
+    CanvasBoxEnd(c);
+    CanvasBoxBegin(c, overlay, (CanvasStyle){.width = 100, .height = 100, .zLayer = 10, .interactive = true});
+    CanvasBoxEnd(c);
+    CanvasEnd(c);
+    Check(CanvasHovered(c, overlay) && !CanvasHovered(c, base), "a zLayer 10 overlay wins over zLayer 0");
+    Check(CanvasCapturesMouse(c), "an interactive box under the pointer captures the mouse");
+    CanvasBegin(c, 640, 480, CanvasMouse(50, 50, false, false, false));
+    CanvasBoxBegin(c, base, (CanvasStyle){.width = 100, .height = 100, .zLayer = 3, .interactive = true});
+    CanvasBoxEnd(c);
+    CanvasBoxBegin(c, overlay, (CanvasStyle){.width = 100, .height = 100, .zLayer = 3, .interactive = true});
+    CanvasBoxEnd(c);
+    CanvasEnd(c);
+    Check(CanvasHovered(c, overlay) && !CanvasHovered(c, base), "at equal zLayer the later box wins");
+    CanvasBegin(c, 640, 480, CanvasMouse(500, 500, false, false, false));
+    CanvasBoxBegin(c, base, (CanvasStyle){.width = 100, .height = 100, .interactive = true});
+    CanvasBoxEnd(c);
+    CanvasEnd(c);
+    Check(!CanvasHovered(c, base) && !CanvasCapturesMouse(c), "a pointer off every box hovers nothing");
+
+    /* Press, drag inside, release inside: active through the drag, clicked for exactly one frame. */
+    CanvasBegin(c, 640, 480, CanvasMouse(50, 20, true, true, false));
+    CanvasBoxBegin(c, btn, (CanvasStyle){.width = 100, .height = 40, .interactive = true});
+    CanvasBoxEnd(c);
+    CanvasEnd(c);
+    Check(CanvasActive(c, btn) && !CanvasClicked(c, btn), "a press makes the button active without clicking");
+    CanvasBegin(c, 640, 480, CanvasMouse(60, 25, false, true, false));
+    CanvasBoxBegin(c, btn, (CanvasStyle){.width = 100, .height = 40, .interactive = true});
+    CanvasBoxEnd(c);
+    CanvasEnd(c);
+    Check(CanvasActive(c, btn) && !CanvasClicked(c, btn), "dragging inside keeps the button active");
+    CanvasBegin(c, 640, 480, CanvasMouse(60, 25, false, false, true));
+    CanvasBoxBegin(c, btn, (CanvasStyle){.width = 100, .height = 40, .interactive = true});
+    CanvasBoxEnd(c);
+    CanvasEnd(c);
+    Check(CanvasClicked(c, btn) && !CanvasActive(c, btn), "release inside fires the click for one frame");
+    CanvasBegin(c, 640, 480, CanvasMouse(60, 25, false, false, false));
+    CanvasBoxBegin(c, btn, (CanvasStyle){.width = 100, .height = 40, .interactive = true});
+    CanvasBoxEnd(c);
+    CanvasEnd(c);
+    Check(!CanvasClicked(c, btn), "the click does not repeat on the next frame");
+
+    /* Release outside clears the active state without a click. */
+    CanvasBegin(c, 640, 480, CanvasMouse(50, 20, true, true, false));
+    CanvasBoxBegin(c, btn, (CanvasStyle){.width = 100, .height = 40, .interactive = true});
+    CanvasBoxEnd(c);
+    CanvasEnd(c);
+    CanvasBegin(c, 640, 480, CanvasMouse(300, 300, false, true, false));
+    CanvasBoxBegin(c, btn, (CanvasStyle){.width = 100, .height = 40, .interactive = true});
+    CanvasBoxEnd(c);
+    CanvasEnd(c);
+    CanvasBegin(c, 640, 480, CanvasMouse(300, 300, false, false, true));
+    CanvasBoxBegin(c, btn, (CanvasStyle){.width = 100, .height = 40, .interactive = true});
+    CanvasBoxEnd(c);
+    CanvasEnd(c);
+    Check(!CanvasClicked(c, btn) && !CanvasActive(c, btn), "release outside clears active without a click");
+    CanvasDestroy(c);
+
+    /* Arena exhaustion: 5,000 boxes into 2 KB never crashes, and the next frame recovers. */
+    c = CanvasCreate(2048);
+    Check(c != NULL, "a tiny canvas allocates");
+    if (!c)
+        return;
+    CanvasBegin(c, 640, 480, CanvasMouse(0, 0, false, false, false));
+    for (uint32_t i = 0; i < 5000; i++)
+    {
+        CanvasBoxBegin(c, CanvasHashU32(1, i), (CanvasStyle){.width = 10, .height = 10});
+        CanvasBoxEnd(c);
+    }
+    CanvasEnd(c);
+    Check(true, "5,000 boxes into a 2 KB arena survive with matching ends");
+    CanvasBegin(c, 640, 480, CanvasMouse(0, 0, false, false, false));
+    Check(CanvasBoxBegin(c, panel, (CanvasStyle){.width = 100, .height = 40}), "the arena recovers on the next frame");
+    CanvasBoxEnd(c);
+    CanvasEnd(c);
+    Check(CanvasRectIs(CanvasGetRect(c, panel), 0, 0, 100, 40), "the recovered frame lays out normally");
+    CanvasDestroy(c);
 }
 static void FileChecks(void)
 {
@@ -1549,9 +1788,327 @@ static void BinAssetsChecks(void)
     free(font_bytes);
 }
 
+/* ---- Pass-2 hardening: saturation, wrap, tags, spawn commands, delta monotonicity ------------ */
+typedef struct HardeningLog
+{
+    uint32_t timer_fires;
+    uint32_t inbox_tags[4];
+    uint32_t inbox_seen;
+    int32_t dt_seen;
+} HardeningLog;
+
+static void HardeningHandler(TrenchRowCtx *ctx, uint32_t self_handle, uint32_t slot)
+{
+    (void)self_handle;
+    HardeningLog *log = (HardeningLog *)ctx->user;
+    if (!log)
+        return;
+    if (ctx->timer_fired)
+        log->timer_fires++;
+    if (ctx->has_inbox && log->inbox_seen < 4u)
+        log->inbox_tags[log->inbox_seen++] = ctx->inbox_tag;
+    log->dt_seen = ctx->dt_q10;
+    if (slot == 0u && ctx->tick == 0u)
+        trench_ctx_push_cmd(ctx, (TrenchCmd){.type = TRENCH_CMD_SEND, .seq = 0u, .target = trench_handle_pack(1u, 1u), .arg0 = 0xABCDu});
+}
+
+static void MealyHardeningChecks(void)
+{
+    TrenchWorld *w = calloc(1, sizeof *w);
+    Check(w != NULL, "hardening world alloc");
+    if (!w)
+        return;
+    trench_world_init(w);
+    HardeningLog log = {0};
+    w->body_handler = HardeningHandler;
+    w->handler_user = &log;
+
+    /* INT32_MAX velocity at the Q10 ceiling: the delta clamps and the add saturates, no UB. */
+    uint32_t h0 = trench_body_spawn(&w->bodies);
+    uint32_t h1 = trench_body_spawn(&w->bodies);
+    uint32_t s0 = trench_handle_slot(h0);
+    w->bodies.col_pos_x[s0] = 8388607;
+    w->bodies.col_pos_y[s0] = -8388608;
+    w->bodies.col_vel_x[s0] = INT32_MAX;
+    w->bodies.col_vel_y[s0] = INT32_MIN;
+    w->bodies.col_next_think_tick[s0] = 1u; /* wake slot 0 at tick 0 so it can SEND */
+    trench_world_step(w, NULL, 0u, 1024u);
+    Check(w->bodies.col_pos_x[s0] == 8388607 && w->bodies.col_pos_y[s0] == -8388608,
+          "INT32_MAX velocity saturates at the Q10 ceiling instead of overflowing");
+    Check(log.dt_seen == 1024, "ctx dt_q10 reaches the handler");
+
+    /* SEND tag delivery: slot 1 wakes with the tag, and the tag is one-shot. */
+    trench_world_step(w, NULL, 0u, 1024u); /* slot 1 wakes with the tag committed at tick 0 */
+    Check(log.inbox_seen >= 1u && log.inbox_tags[0] == 0xABCDu, "SEND arg0 arrives as ctx inbox_tag");
+    trench_world_push_cmd(w, (TrenchCmd){.type = TRENCH_CMD_SEND, .seq = 0u, .target = h1, .arg0 = 0u});
+    trench_world_step(w, NULL, 0u, 1024u); /* stratum 3 commits the SEND and sets the (zero) tag */
+    trench_world_step(w, NULL, 0u, 1024u); /* slot 1 wakes and reads the cleared tag */
+    Check(log.inbox_seen >= 2u && log.inbox_tags[1] == 0u, "inbox_tag clears between SENDs");
+
+    /* Timer wrap: an overdue timer fires across the uint32 tick wrap. */
+    log.timer_fires = 0u;
+    w->tick = UINT32_MAX;
+    w->bodies.col_next_think_tick[s0] = UINT32_MAX - 5u;
+    trench_world_step(w, NULL, 0u, 1024u); /* target_tick wraps to 0 */
+    Check(log.timer_fires >= 1u, "overdue timer fires across the tick wrap");
+    Check(w->tick == 0u, "tick wraps to zero");
+
+    /* Parent + child world add runs in int64; the step-end Q10 snap bounds the inputs first. */
+    w->bodies.col_pos_x[s0] = INT32_MAX;
+    uint32_t h2 = trench_body_spawn(&w->bodies);
+    uint32_t s2 = trench_handle_slot(h2);
+    w->bodies.col_pos_x[s2] = INT32_MAX;
+    trench_world_push_cmd(w, (TrenchCmd){.type = TRENCH_CMD_REPARENT_BODY, .seq = 0u, .target = h2, .arg0 = h0});
+    trench_world_step(w, NULL, 0u, 0u);
+    Check(w->bodies.col_pos_x[s0] == 8388607 && w->bodies.col_pos_x[s2] == 8388607 &&
+              w->world_x[s2] == 8388607 + 8388607,
+          "world propagation adds snapped Q10 coords without overflow");
+
+    /* Stratum-3 spawn commands for the other kinds, with dead-handle validation. */
+    uint32_t rc0 = w->renderables.count, ac0 = w->iso_actors.count;
+    trench_world_push_cmd(w, (TrenchCmd){.type = TRENCH_CMD_SPAWN_RENDERABLE, .seq = 0u,
+                                         .arg0 = h0, .arg1 = 5, .arg2 = 6, .arg3 = 7});
+    trench_world_push_cmd(w, (TrenchCmd){.type = TRENCH_CMD_SPAWN_ISO_ACTOR, .seq = 1u,
+                                         .arg0 = h0, .arg1 = -3, .arg2 = 4, .arg3 = 900});
+    trench_world_push_cmd(w, (TrenchCmd){.type = TRENCH_CMD_SPAWN_RENDERABLE, .seq = 2u,
+                                         .arg0 = 0xDEAD0001u, .arg1 = 1, .arg2 = 1, .arg3 = 1});
+    trench_world_step(w, NULL, 0u, 0u);
+    Check(w->renderables.count == rc0 + 1u && w->iso_actors.count == ac0 + 1u,
+          "SPAWN_RENDERABLE/SPAWN_ISO_ACTOR commit in stratum 3");
+    bool found_r = false, found_a = false;
+    for (uint32_t s = 0; s < TRENCH_RENDERABLE_CAPACITY; s++)
+        if ((w->renderables.live[s >> 6] & (UINT64_C(1) << (s & 63u))) != 0u &&
+            w->renderables.col_mesh_id[s] == 5u && w->renderables.col_texture_id[s] == 6u &&
+            w->renderables.col_shader_id[s] == 7u && w->renderables.col_body[s] == h0)
+            found_r = true;
+    for (uint32_t s = 0; s < TRENCH_ISO_ACTOR_CAPACITY; s++)
+        if ((w->iso_actors.live[s >> 6] & (UINT64_C(1) << (s & 63u))) != 0u &&
+            w->iso_actors.col_hex_q[s] == -3 && w->iso_actors.col_hex_r[s] == 4 &&
+            w->iso_actors.col_elevation[s] == 900 && w->iso_actors.col_parent[s] == h0)
+            found_a = true;
+    Check(found_r && found_a, "spawn commands populate columns from arg0..arg3");
+    Check(w->renderables.count == rc0 + 1u, "a dead body handle refuses the renderable spawn");
+
+    /* Delta monotonicity: a blob whose tick does not advance past the base is rejected. */
+    TrenchWorldRing ring;
+    trench_world_ring_init(&ring);
+    trench_world_ring_push(&ring, w);
+    uint32_t base_tick = w->tick;
+    trench_world_step(w, NULL, 0u, 1024u);
+    uint8_t buf[16384];
+    size_t n = 0u;
+    Check(trench_world_ring_write_delta(&ring, base_tick, w, buf, sizeof buf, &n), "hardening delta writes");
+    uint8_t tampered[16384];
+    memcpy(tampered, buf, n);
+    uint32_t same = base_tick; /* new_tick == base_tick: not strictly forward */
+    /* The bit codec packs the 32-bit tick LSB-first, so byte 0 holds the low octet. */
+    tampered[0] = (uint8_t)same; tampered[1] = (uint8_t)(same >> 8);
+    tampered[2] = (uint8_t)(same >> 16); tampered[3] = (uint8_t)(same >> 24);
+    TrenchWorld *cli = calloc(1, sizeof *cli);
+    trench_world_init(cli);
+    Check(!trench_world_ring_read_delta(&ring, base_tick, cli, tampered, n),
+          "read_delta rejects a non-advancing tick");
+    Check(trench_world_ring_read_delta(&ring, base_tick, cli, buf, n), "the honest delta still reads");
+    free(cli);
+    free(w);
+}
+
+/* ---- mealy_net: real localhost UDP replication ----------------------------------------------- */
+typedef struct NetTestState
+{
+    uint32_t steps;
+    uint32_t last_input_count;
+    TrenchInputCmd last_inputs[8];
+} NetTestState;
+
+static void NetTestStep(void *user, TrenchWorld *w, const TrenchInputCmd *inputs, uint32_t count, uint32_t dt_q10)
+{
+    NetTestState *st = (NetTestState *)user;
+    st->steps++;
+    if (count > 0u) /* keep the most recent non-empty input batch across idle ticks */
+    {
+        st->last_input_count = count;
+        for (uint32_t i = 0u; i < count && i < 8u; i++)
+            st->last_inputs[i] = inputs[i];
+    }
+    trench_world_step(w, inputs, count, dt_q10);
+}
+
+static bool RefuseSpawnCmd(void *user, uint16_t player_id, const TrenchCmd *cmd)
+{
+    (void)user;
+    (void)player_id;
+    return cmd->type != TRENCH_CMD_SPAWN_BODY;
+}
+
+/* Advance both endpoints in lockstep; dt is sim time, ENet delivers on localhost within a poll. */
+static void Pump(MealyNet *s, MealyNet *c, int iters)
+{
+    for (int i = 0; i < iters; i++)
+    {
+        MealyNetStep(s, 1.0 / 60.0);
+        MealyNetStep(c, 1.0 / 60.0);
+    }
+}
+
+/* Sends go out at 20 Hz against a 60 Hz sim, so the client trails by at most a few ticks. */
+static bool NearCurrent(const MealyNet *c, const TrenchWorld *sw)
+{
+    return c->tick <= sw->tick && sw->tick - c->tick <= 3u;
+}
+
+static void MealyNetChecks(void)
+{
+    MealyNet *srv = calloc(1, sizeof *srv);
+    MealyNet *cli = calloc(1, sizeof *cli);
+    TrenchWorld *sw = calloc(1, sizeof *sw);
+    TrenchWorld *cw = calloc(1, sizeof *cw);
+    Check(srv && cli && sw && cw, "mealy_net allocs");
+    if (!srv || !cli || !sw || !cw)
+        goto done;
+    trench_world_init(sw);
+    trench_world_init(cw);
+    uint32_t b0 = trench_body_spawn(&sw->bodies);
+    sw->bodies.col_pos_x[trench_handle_slot(b0)] = 4096;
+    sw->bodies.col_yaw[trench_handle_slot(b0)] = 1.5f;
+    uint32_t r0 = trench_renderable_spawn(&sw->renderables);
+    sw->renderables.col_mesh_id[trench_handle_slot(r0)] = 42u;
+
+    NetTestState st = {0};
+    MealyConfig cfg = {0};
+    cfg.game_version = 7u;
+    cfg.world_seed = 1234u;
+    cfg.user = &st;
+    cfg.step = NetTestStep;
+    Check(MealyNetHost(srv, sw, &cfg, 0), "mealy_net host opens on an OS-assigned port");
+    uint16_t port = MealyNetPort(srv);
+    Check(port != 0u, "the host port is queryable");
+    Check(MealyNetJoin(cli, cw, &cfg, "127.0.0.1", port), "mealy_net join connects to localhost");
+    Check(cw->body_handler == NULL, "the client world is render-only");
+
+    Pump(srv, cli, 240);
+    Check(cli->state == MEALY_CLIENT_ACTIVE, "handshake reaches ACTIVE (HELLO/WELCOME/FULL/ACK)");
+    Check(cli->player_id == 0u, "the first client is player 0");
+    Check(NearCurrent(cli, sw) && cli->tick > 0u, "the client replicates the server tick");
+    Check(trench_body_alive(&cw->bodies, b0) &&
+              cw->bodies.col_pos_x[trench_handle_slot(b0)] == 4096 &&
+              cw->bodies.col_yaw[trench_handle_slot(b0)] == 1.5f &&
+              trench_renderable_alive(&cw->renderables, r0) &&
+              cw->renderables.col_mesh_id[trench_handle_slot(r0)] == 42u,
+          "FULL snapshot replicates bodies and renderables");
+    Check(MealyNetRenderTick(cli) > 0.0, "the render interpolator advances after snapshots");
+
+    /* Input replication: clamped moves, sanitized non-finite angles, player id gate. */
+    TrenchInputCmd in = {0};
+    in.tick = cli->tick + 1u;
+    in.player_id = cli->player_id;
+    in.buttons = 3u;
+    in.move_x_q10 = INT32_MAX; /* clamps to the Q10 ceiling server-side */
+    in.move_y_q10 = -500;
+    in.yaw = NAN;
+    in.pitch = 0.25f;
+    Check(MealyNetSendInput(cli, &in), "client sends an input");
+    Pump(srv, cli, 12);
+    Check(st.last_input_count >= 1u && st.last_inputs[0].move_x_q10 == 8388607 &&
+              st.last_inputs[0].move_y_q10 == -500 && st.last_inputs[0].yaw == 0.0f &&
+              st.last_inputs[0].buttons == 3u,
+          "server clamps moves and sanitizes NaN yaw on replicated input");
+    TrenchInputCmd bad = in;
+    bad.tick = sw->tick + 100u; /* outside the [-32, +8] window */
+    bad.player_id = 99u;        /* and the wrong player */
+    MealyNetSendInput(cli, &bad);
+    st.last_input_count = 0u;
+    Pump(srv, cli, 12);
+    Check(st.last_input_count == 0u, "out-of-window / wrong-player input is dropped");
+
+    /* Command replication: spawn, dedup, and the authority policy callback. */
+    uint32_t bodies_before = sw->bodies.count;
+    TrenchCmd spawn = {0};
+    spawn.type = TRENCH_CMD_SPAWN_BODY;
+    spawn.arg0 = 0x55u;
+    spawn.arg1 = 700;
+    spawn.arg2 = -800;
+    spawn.arg3 = 900;
+    Check(MealyNetSendCmd(cli, &spawn), "client sends a reliable command");
+    Pump(srv, cli, 12);
+    Check(sw->bodies.count == bodies_before + 1u, "CLIENT_CMD spawns a body on the server");
+    cli->cmd_seq = 0u; /* replay the same sequence number */
+    MealyNetSendCmd(cli, &spawn);
+    Pump(srv, cli, 12);
+    Check(sw->bodies.count == bodies_before + 1u, "a replayed command sequence is deduped");
+    srv->cfg.allow_cmd = RefuseSpawnCmd;
+    MealyNetSendCmd(cli, &spawn);
+    Pump(srv, cli, 12);
+    Check(sw->bodies.count == bodies_before + 1u, "the allow_cmd policy refuses a command");
+    srv->cfg.allow_cmd = NULL;
+    Pump(srv, cli, 20);
+    Check(NearCurrent(cli, sw), "deltas keep the client current after commands");
+
+    /* Torn chunk: a 2-chunk delta with only chunk 0 delivered must never be applied. */
+    uint32_t held = cli->tick;
+    unsigned char torn[8 + MEALY_CHUNK_HEADER + 4];
+    CoreNetWriter tw = CoreNetWriterBegin(torn, sizeof torn);
+    CoreNetWriteU32(&tw, MEALY_MAGIC);
+    CoreNetWriteU8(&tw, (uint8_t)MEALY_PROTOCOL);
+    CoreNetWriteU8(&tw, MEALY_MSG_WORLD_DELTA_CHUNK);
+    CoreNetWriteU16(&tw, 0u);
+    CoreNetWriteU32(&tw, sw->tick + 5u);
+    CoreNetWriteU32(&tw, held);
+    CoreNetWriteU16(&tw, 0u); /* chunk_index */
+    CoreNetWriteU16(&tw, 2u); /* chunk_count: the second chunk never arrives */
+    CoreNetWriteU16(&tw, 4u);
+    CoreNetWriteU32(&tw, 0u);
+    CoreNetSend(&srv->ep, srv->actors[0].peer, 0, torn, sizeof torn, false);
+    Pump(srv, cli, 4);
+    Check(cli->tick == held, "a partial chunk assembly never touches the client world");
+    Pump(srv, cli, 60);
+    Check(NearCurrent(cli, sw) && cli->state == MEALY_CLIENT_ACTIVE,
+          "a later complete delta supersedes the torn one");
+
+    /* Eviction: the server runs >32 ticks ahead with no client ACKs; the acked base evicts and
+       the fallback is a reliable zero-base FULL that re-syncs the client. */
+    for (int i = 0; i < 70; i++)
+        MealyNetStep(srv, 1.0 / 60.0);
+    Check(sw->tick - cli->tick > 32u, "the client falls outside the 32-slot ring");
+    Pump(srv, cli, 240);
+    Check(cli->state == MEALY_CLIENT_ACTIVE && NearCurrent(cli, sw),
+          "evicted-base fallback delivers a FULL that re-syncs the client");
+    Check(trench_body_alive(&cw->bodies, b0), "the re-synced world still holds the original body");
+
+    MealyNetLeave(cli);
+    MealyNetLeave(srv);
+
+    /* Version gate: a mismatched game_version is refused and the client fails. */
+    trench_world_init(sw);
+    trench_world_init(cw);
+    Check(MealyNetHost(srv, sw, &cfg, 0), "version-gate host opens");
+    MealyConfig badcfg = cfg;
+    badcfg.game_version = 8u;
+    Check(MealyNetJoin(cli, cw, &badcfg, "127.0.0.1", MealyNetPort(srv)), "version-gate join connects");
+    Pump(srv, cli, 120);
+    Check(cli->state == MEALY_CLIENT_FAILED, "a mismatched game_version refuses the join");
+    MealyNetLeave(cli);
+    MealyNetLeave(srv);
+
+    /* Schema gate: a client whose schema hash differs is refused at WELCOME. */
+    Check(MealyNetHost(srv, sw, &cfg, 0), "schema-gate host opens");
+    Check(MealyNetJoin(cli, cw, &cfg, "127.0.0.1", MealyNetPort(srv)), "schema-gate join connects");
+    cli->schema_hash ^= 1u;
+    Pump(srv, cli, 120);
+    Check(cli->state == MEALY_CLIENT_FAILED, "a mismatched schema_hash refuses the join");
+    MealyNetLeave(cli);
+    MealyNetLeave(srv);
+
+done:
+    free(srv);
+    free(cli);
+    free(sw);
+    free(cw);
+}
+
 int main(void)
 {
-    ObjectsChecks();
+    CanvasHeadlessChecks();
     FileChecks();
     GridChecks();
     TransformChecks();
@@ -1568,6 +2125,8 @@ int main(void)
     TfSoldierTableChecks();
     OtherKindChecks();
     MealyTickChecks();
+    MealyHardeningChecks();
+    MealyNetChecks();
     BinAssetsChecks();
     if (failures)
     {

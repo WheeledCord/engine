@@ -4,7 +4,6 @@
 
 #include "engine.h"
 #include "file.h"
-#include "ui.h"
 #include "diagnostics_internal.h"
 #include <math.h>
 #include <string.h>
@@ -67,11 +66,6 @@ int EngineRunApplication(const EngineApplication *application)
         TraceLog(LOG_ERROR, "Engine: dimensions must be positive; FPS and finite timesteps must be nonnegative");
         return 1;
     }
-    if (application->BuildUi && !application->ui)
-    {
-        TraceLog(LOG_ERROR, "Engine: BuildUi needs a UiContext");
-        return 1;
-    }
     runningConfig = c;
     SetConfigFlags(c->windowFlags);
     InitWindow(c->width, c->height, c->title ? c->title : "Core");
@@ -83,14 +77,6 @@ int EngineRunApplication(const EngineApplication *application)
     bool initialised = !p->Init || p->Init(context);
     if (!initialised)
         TraceLog(LOG_ERROR, "Engine: the project's Init returned false; shutting down");
-    bool ownsUi = false;
-    if (initialised && application->BuildUi && !application->ui->state)
-    {
-        initialised = UiInit(application->ui, UiThemeDefault());
-        if (!initialised)
-            TraceLog(LOG_ERROR, "Engine: the UI could not be initialised; shutting down");
-        ownsUi = initialised;
-    }
     int result = initialised ? 0 : 1;
     double last = GetTime(), accumulator = 0;
     CoreDiagnostics diagnostics = {0};
@@ -123,14 +109,6 @@ int EngineRunApplication(const EngineApplication *application)
         if (active) lastActivity = now;
         if (p->FrameInput) p->FrameInput(context, &frame);
         EngineInputCapture capture = {0};
-        if (application->BuildUi)
-        {
-            UiBeginDeferredFrame(application->ui, &frame,
-                                 (UiRect){0, 0, GetScreenWidth(), GetScreenHeight()});
-            application->BuildUi(context, application->ui);
-            UiEndFrame(application->ui);
-            capture = UiCapture(application->ui);
-        }
         if (application->CaptureInput)
         {
             EngineInputCapture extra = application->CaptureInput(context, &frame);
@@ -172,7 +150,6 @@ int EngineRunApplication(const EngineApplication *application)
             BeginDrawing();
             ClearBackground(application->clearColor);
             if (p->Draw) p->Draw(context, alpha);
-            if (application->BuildUi && !UiRender(application->ui)) { result = 1; running = false; }
             /* Draw may enqueue a preview or other tool work; decide whether to sleep afterwards. */
             bool wait = running && c->waitWhenIdle && now - lastActivity >= 0.25 &&
                         application->NeedsContinuousFrames && !application->NeedsContinuousFrames(context);
@@ -186,7 +163,6 @@ int EngineRunApplication(const EngineApplication *application)
         }
     }
     if (p->Shutdown) p->Shutdown(context);
-    if (ownsUi) UiFree(application->ui);
     CloseWindow();
     runningConfig = NULL;
     CoreDiagnosticsSetCurrent(NULL);

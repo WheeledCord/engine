@@ -3,18 +3,17 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 #include "core/animation.h"
+#include "core/canvas.h"
 #include "core/engine.h"
 #include "core/file.h"
+#include "core/font.h"
 #include "core/fps_camera.h"
 #include "core/frame_uniforms.h"
 #include "core/math.h"
 #include "core/mesh_builder.h"
 #include "core/render_target.h"
 #include "core/shader.h"
-#include "core/ui.h"
 #include "core/uv_bake.h"
-#include "core/ui_containers.h"
-#include "core/ui_menu.h"
 #include "core/viewmodel.h"
 #include "core/world_draw.h"
 #include <stdio.h>
@@ -51,13 +50,11 @@ typedef struct Project
     unsigned char *firstImage;
     float *originalVertices;
     size_t vertexBytes;
-    UiContext ui;
-    UiPanel panel;
-    UiDock dock;
-    UiDockTile dockTiles[2];
+    CoreFont font;
+    TrenchCanvas *canvas;
     EngineInput uiInput;
     float uiSlider;
-    bool uiCheckbox, uiPaused;
+    bool uiPaused;
 } Project;
 static void Check(Project *p, bool ok, const char *message)
 {
@@ -66,61 +63,6 @@ static void Check(Project *p, bool ok, const char *message)
         p->failures++;
 }
 
-static void MenuToggleDepth(void *user)
-{
-    Project *p = user;
-    p->showDepth = !p->showDepth;
-    p->uiCheckbox = p->showDepth;
-}
-
-static void MenuPlayIdle(void *user)
-{
-    Project *p = user;
-    p->activeClip = 1;
-    p->uiPaused = false;
-    ActorPlay(&p->actor, 1, true);
-}
-
-static void MenuPlayMove(void *user)
-{
-    Project *p = user;
-    p->activeClip = 2;
-    p->uiPaused = false;
-    ActorPlay(&p->actor, 2, true);
-}
-
-static void MenuPlayAttack(void *user)
-{
-    Project *p = user;
-    p->activeClip = 3;
-    p->uiPaused = false;
-    ActorPlay(&p->actor, 3, false);
-}
-
-static void MenuResetPanel(void *user)
-{
-    Project *p = user;
-    p->panel.rect.x = 24;
-    p->panel.rect.y = 64;
-}
-
-static const UiMenuItem animationMenuItems[] = {
-    {"Idle", true, NULL, MenuPlayIdle},
-    {"Move", true, NULL, MenuPlayMove},
-    {"Attack once", true, NULL, MenuPlayAttack},
-};
-static const UiMenu animationMenu = {animationMenuItems, 3, 150, NULL};
-static const UiMenuItem displayMenuItems[] = {
-    {"Depth preview", true, NULL, MenuToggleDepth},
-    {"Animation", true, &animationMenu, NULL},
-};
-static const UiMenu displayMenu = {displayMenuItems, 2, 170, NULL};
-static const UiMenuItem rootMenuItems[] = {
-    {"Display", true, &displayMenu, NULL},
-    {"Reset panel", true, NULL, MenuResetPanel},
-    {"Unavailable", false, NULL, NULL},
-};
-static const UiMenu rootMenu = {rootMenuItems, 3, 170, NULL};
 static void InputCheck(Project *p)
 {
     EngineInput pending = {0}, frame = {0};
@@ -140,68 +82,87 @@ static void InputCheck(Project *p)
           "later updates see held keys, no repeated edge or mouse delta");
 }
 
-static void DrawPlayButton(UiContext *ui, UiRect content, void *user)
+/* ---- skinless HUD: TrenchCanvas computes the layout, CoreFont draws every pixel -------------- */
+static Rectangle HudRect(CanvasRect r)
 {
-    Project *p = user;
-    if (UiButtonBare(ui, content, "Play move"))
+    return (Rectangle){r.x, r.y, r.width, r.height};
+}
+
+/* One full HUD frame: a padded column carries the control panel, a grow spacer pushes the dock
+   row to the bottom, and a grow spacer inside that row right-aligns the two tiles. */
+static void HudLayout(Project *p, CanvasInput input)
+{
+    TrenchCanvas *c = p->canvas;
+    CanvasBegin(c, (float)GetScreenWidth(), (float)GetScreenHeight(), input);
+    CanvasBoxBegin(c, CanvasHashStr("hud"),
+                   (CanvasStyle){.axis = CANVAS_AXIS_COLUMN, .width = (float)GetScreenWidth(),
+                                 .height = (float)GetScreenHeight(), .padLeft = 24, .padTop = 64,
+                                 .padRight = 24, .padBottom = 24, .gap = 12});
+    CanvasBoxBegin(c, CanvasHashStr("panel"),
+                   (CanvasStyle){.axis = CANVAS_AXIS_COLUMN, .width = 260, .height = 116, .padLeft = 10,
+                                 .padTop = 10, .padRight = 10, .padBottom = 10, .gap = 8, .clip = true});
+    CanvasBoxBegin(c, CanvasHashStr("title"), (CanvasStyle){.width = -1, .height = 20});
+    CanvasBoxEnd(c);
+    CanvasBoxBegin(c, CanvasHashStr("controls"),
+                   (CanvasStyle){.axis = CANVAS_AXIS_ROW, .width = -1, .height = 32, .gap = 8});
+    CanvasBoxBegin(c, CanvasHashStr("play"),
+                   (CanvasStyle){.width = 0, .height = 32, .grow = 1, .interactive = true});
+    CanvasBoxEnd(c);
+    CanvasBoxBegin(c, CanvasHashStr("pause"),
+                   (CanvasStyle){.width = 0, .height = 32, .grow = 1, .interactive = true});
+    CanvasBoxEnd(c);
+    CanvasBoxEnd(c);
+    CanvasBoxBegin(c, CanvasHashStr("depth"),
+                   (CanvasStyle){.width = -1, .height = 28, .interactive = true});
+    CanvasBoxEnd(c);
+    CanvasBoxEnd(c);
+    CanvasBoxBegin(c, CanvasHashStr("spacer"), (CanvasStyle){.width = 0, .height = 0, .grow = 1});
+    CanvasBoxEnd(c);
+    CanvasBoxBegin(c, CanvasHashStr("dockrow"),
+                   (CanvasStyle){.axis = CANVAS_AXIS_ROW, .width = -1, .height = 72, .gap = 8});
+    CanvasBoxBegin(c, CanvasHashStr("dockspacer"),
+                   (CanvasStyle){.width = 0, .height = 72, .grow = 1});
+    CanvasBoxEnd(c);
+    CanvasBoxBegin(c, CanvasHashStr("status"), (CanvasStyle){.width = 110, .height = 72});
+    CanvasBoxEnd(c);
+    CanvasBoxBegin(c, CanvasHashStr("transport"),
+                   (CanvasStyle){.axis = CANVAS_AXIS_ROW, .width = 150, .height = 72, .padLeft = 6,
+                                 .padTop = 6, .padRight = 6, .padBottom = 6, .gap = 6});
+    CanvasBoxBegin(c, CanvasHashStr("prev"),
+                   (CanvasStyle){.width = 0, .height = 60, .grow = 1, .interactive = true});
+    CanvasBoxEnd(c);
+    CanvasBoxBegin(c, CanvasHashStr("pause2"),
+                   (CanvasStyle){.width = 0, .height = 60, .grow = 1, .interactive = true});
+    CanvasBoxEnd(c);
+    CanvasBoxBegin(c, CanvasHashStr("next"),
+                   (CanvasStyle){.width = 0, .height = 60, .grow = 1, .interactive = true});
+    CanvasBoxEnd(c);
+    CanvasBoxEnd(c);
+    CanvasBoxEnd(c);
+    CanvasBoxEnd(c);
+    CanvasEnd(c);
+}
+
+static void HudAct(Project *p)
+{
+    TrenchCanvas *c = p->canvas;
+    if (CanvasClicked(c, CanvasHashStr("play")))
     {
         p->activeClip = 2;
+        p->uiPaused = false;
         ActorPlay(&p->actor, 2, true);
     }
-}
-
-static void DrawPanelContents(UiContext *ui, UiRect content, void *user)
-{
-    Project *p = user;
-    int gap = ui->theme.containerGap;
-    UiRect row = {content.x + gap, content.y + gap, content.width - gap * 2,
-                  ui->theme.itemHeight};
-    UiLabel(ui, row, "Immediate widgets");
-    row.y += row.height + gap;
-    UiRect buttonWell = {row.x, row.y, row.width, ui->theme.itemHeight + ui->theme.indentWidth * 2};
-    UiIndent(ui, buttonWell, DrawPlayButton, p);
-    row.y += buttonWell.height + gap;
-    UiSlider(ui, row, &p->uiSlider, 0.0f, 1.0f);
-    row.y += row.height + gap;
-    if (UiCheckbox(ui, row, "Show depth", &p->uiCheckbox))
-        p->showDepth = p->uiCheckbox;
-}
-
-static void DrawStatusBar(UiContext *ui, UiRect content, void *user)
-{
-    Project *p = user;
-    int filled = (int)lroundf(content.width * p->uiSlider);
-    DrawRectangle(content.x, content.y, content.width, content.height, ui->theme.darkGrey);
-    DrawRectangle(content.x, content.y, filled, content.height, ui->theme.black);
-}
-
-static void DrawStatusTile(UiContext *ui, UiRect content, void *user)
-{
-    Project *p = user;
-    UiLabel(ui, (UiRect){content.x + 5, content.y + 4, content.width - 10, ui->theme.itemHeight},
-            "GL 2.1");
-    int gap = ui->theme.containerGap;
-    UiRect well = {content.x + gap, content.y + content.height - gap - 9,
-                   content.width - gap * 2, 9};
-    UiIndent(ui, well, DrawStatusBar, p);
-}
-
-static void DrawTransportButtons(UiContext *ui, UiRect content, void *user)
-{
-    Project *p = user;
-    int side = content.height;
-    UiRect button = {content.x, content.y, side, side};
-    if (UiButtonBare(ui, button, "<"))
+    if (CanvasClicked(c, CanvasHashStr("pause")) || CanvasClicked(c, CanvasHashStr("pause2")))
+        p->uiPaused = !p->uiPaused;
+    if (CanvasClicked(c, CanvasHashStr("depth")))
+        p->showDepth = !p->showDepth;
+    if (CanvasClicked(c, CanvasHashStr("prev")))
     {
         p->activeClip = (p->activeClip + p->animationCount - 1) % p->animationCount;
         p->uiPaused = false;
         ActorPlay(&p->actor, p->activeClip, true);
     }
-    button.x += side;
-    if (UiButtonBare(ui, button, "||"))
-        p->uiPaused = !p->uiPaused;
-    button.x += side;
-    if (UiButtonBare(ui, button, ">"))
+    if (CanvasClicked(c, CanvasHashStr("next")))
     {
         p->activeClip = (p->activeClip + 1) % p->animationCount;
         p->uiPaused = false;
@@ -209,18 +170,56 @@ static void DrawTransportButtons(UiContext *ui, UiRect content, void *user)
     }
 }
 
-static void DrawTransportTile(UiContext *ui, UiRect content, void *user)
+static void HudButton(Project *p, const char *id, const char *label)
 {
-    UiLabel(ui, (UiRect){content.x + 5, content.y + 3, content.width - 10, ui->theme.itemHeight},
-            "ANIM");
-    int gap = ui->theme.containerGap;
-    int available = content.width - gap * 2;
-    int side = (available - ui->theme.indentWidth * 2) / 3;
-    UiRect well = {content.x + gap,
-                   content.y + content.height - gap - side - ui->theme.indentWidth * 2,
-                   side * 3 + ui->theme.indentWidth * 2,
-                   side + ui->theme.indentWidth * 2};
-    UiIndent(ui, well, DrawTransportButtons, user);
+    CanvasId box = CanvasHashStr(id);
+    CanvasRect r = CanvasGetRect(p->canvas, box);
+    Color fill = {52, 62, 84, 255};
+    if (CanvasActive(p->canvas, box))
+        fill = (Color){30, 36, 50, 255};
+    else if (CanvasHovered(p->canvas, box))
+        fill = (Color){74, 88, 118, 255};
+    CoreFontDrawRect(&p->font, HudRect(r), fill);
+    Vector2 size = CoreFontMeasure(&p->font, label, 16, 1);
+    CoreFontDrawText(&p->font, label,
+                     (Vector2){r.x + (r.width - size.x) * 0.5f, r.y + (r.height - size.y) * 0.5f}, 16, 1,
+                     WHITE);
+}
+
+/* The border stretches one atlas glyph cell as a nine-slice: the compiled font owns no chrome. */
+static void HudBorder(Project *p, CanvasRect r, Color tint)
+{
+    int glyph = CoreFontGlyphIndex(&p->font, 'A');
+    if (glyph >= 0)
+        CoreFontDrawNineSlice(&p->font, p->font.atlas, p->font.srcRects[glyph], 1, 1, 1, 1, HudRect(r),
+                              tint);
+}
+
+static void HudDraw(Project *p)
+{
+    TrenchCanvas *c = p->canvas;
+    CanvasRect panel = CanvasGetRect(c, CanvasHashStr("panel"));
+    CoreFontDrawRect(&p->font, HudRect(panel), (Color){32, 38, 52, 235});
+    HudBorder(p, panel, (Color){120, 140, 170, 255});
+    CanvasRect title = CanvasGetRect(c, CanvasHashStr("title"));
+    CoreFontDrawText(&p->font, "Core UI \xE2\x80\x94 GL 2.1", (Vector2){title.x, title.y}, 16, 1, WHITE);
+    HudButton(p, "play", "Play move");
+    HudButton(p, "pause", p->uiPaused ? "Resume" : "Pause");
+    HudButton(p, "depth", p->showDepth ? "Depth: on" : "Depth: off");
+    CanvasRect status = CanvasGetRect(c, CanvasHashStr("status"));
+    CoreFontDrawRect(&p->font, HudRect(status), (Color){32, 38, 52, 235});
+    HudBorder(p, status, (Color){120, 140, 170, 255});
+    CoreFontDrawText(&p->font, "GL 2.1", (Vector2){status.x + 6, status.y + 4}, 14, 1, WHITE);
+    Rectangle bar = {status.x + 6, status.y + status.height - 15, status.width - 12, 9};
+    CoreFontDrawRect(&p->font, bar, (Color){20, 24, 32, 255});
+    CoreFontDrawRect(&p->font, (Rectangle){bar.x, bar.y, bar.width * p->uiSlider, bar.height},
+                     (Color){90, 160, 220, 255});
+    CanvasRect transport = CanvasGetRect(c, CanvasHashStr("transport"));
+    CoreFontDrawRect(&p->font, HudRect(transport), (Color){32, 38, 52, 235});
+    HudBorder(p, transport, (Color){120, 140, 170, 255});
+    HudButton(p, "prev", "<");
+    HudButton(p, "pause2", "||");
+    HudButton(p, "next", ">");
 }
 
 static bool Resize(Project *p)
@@ -532,12 +531,10 @@ static bool Init(void *context)
     p->activeClip = 2;
     ActorPlay(&p->actor, 2, true);
     p->uiSlider = 0.65f;
-    p->uiCheckbox = p->showDepth;
-    p->panel = (UiPanel){{24, 64, 260, 145}, true};
-    p->dockTiles[0] = (UiDockTile){{0}, DrawStatusTile, p};
-    p->dockTiles[1] = (UiDockTile){{0}, DrawTransportTile, p};
-    p->dock = (UiDock){0, 232, 72, p->dockTiles, 2};
-    if (!UiInit(&p->ui, UiThemeDefault()))
+    if (!CoreFontLoadDefault(&p->font))
+        return false;
+    p->canvas = CanvasCreate(64 * 1024);
+    if (!p->canvas)
         return false;
     p->vertexBytes = (size_t)p->character.meshes[0].vertexCount * 3 * sizeof(float);
     p->originalVertices = malloc(p->vertexBytes);
@@ -779,30 +776,45 @@ static void Draw(void *context, float alpha)
     DrawText("1 clip | 2 one-shot | 3 blend to frame 0 | L aim | H hide | F fix", 16, GetScreenHeight() - 54,
              16, WHITE);
     DrawText("V viewmodel | N ground/noclip | F1 depth", 16, GetScreenHeight() - 32, 16, WHITE);
-    UiRect uiScreen = {0, 0, GetScreenWidth(), GetScreenHeight()};
-    EngineInput uiInput = p->uiInput;
+    CanvasInput canvasInput = {0};
+    canvasInput.mouseX = p->uiInput.mousePosition.x;
+    canvasInput.mouseY = p->uiInput.mousePosition.y;
+    canvasInput.wheelY = p->uiInput.wheel;
+    canvasInput.mouseDown = p->uiInput.mouseDown[MOUSE_BUTTON_LEFT];
+    canvasInput.mousePressed = p->uiInput.mousePressed[MOUSE_BUTTON_LEFT];
+    canvasInput.mouseReleased = p->uiInput.mouseReleased[MOUSE_BUTTON_LEFT];
     if (p->smoke)
     {
+        /* Deterministic pointer choreography over the laid-out HUD: press and release the play
+           button, then the depth toggle, so the screenshots catch hover, active and clicked. */
         if (p->draws == 4)
         {
-            uiInput.mousePosition = (Vector2){(float)(uiScreen.width - 1), (float)(uiScreen.height - 1)};
-            uiInput.mousePressed[MOUSE_BUTTON_RIGHT] = true;
+            canvasInput.mouseX = 92;
+            canvasInput.mouseY = 118;
+            canvasInput.mouseDown = canvasInput.mousePressed = true;
         }
         else if (p->draws == 5)
-            uiInput.mousePosition =
-                (Vector2){(float)(uiScreen.width - 160), (float)(uiScreen.height - 62)};
+        {
+            canvasInput.mouseX = 92;
+            canvasInput.mouseY = 118;
+            canvasInput.mouseReleased = true;
+        }
         else if (p->draws == 20)
-            uiInput.mousePosition =
-                (Vector2){(float)(uiScreen.width - 160), (float)(uiScreen.height - 38)};
+        {
+            canvasInput.mouseX = 154;
+            canvasInput.mouseY = 156;
+            canvasInput.mouseDown = canvasInput.mousePressed = true;
+        }
+        else if (p->draws == 21)
+        {
+            canvasInput.mouseX = 154;
+            canvasInput.mouseY = 156;
+            canvasInput.mouseReleased = true;
+        }
     }
-    UiBeginFrame(&p->ui, &uiInput, uiScreen);
-    if (!p->capture)
-        UiContextMenu(&p->ui, uiScreen, "Core test", &rootMenu, p);
-    UiDrawPanel(&p->ui, &p->panel, "Core UI", DrawPanelContents, p);
-    p->dock.x = GetScreenWidth() - p->dock.tileSize - 16;
-    UiDrawDock(&p->ui, &p->dock);
-    UiDrawMenus(&p->ui);
-    UiEndFrame(&p->ui);
+    HudLayout(p, canvasInput);
+    HudAct(p);
+    HudDraw(p);
     if (p->smoke && (p->draws == 3 || p->draws == 6 || p->draws == 35))
     {
         Image uiCapture = LoadImageFromScreen();
@@ -831,7 +843,8 @@ static void Shutdown(void *context)
     free(p->firstImage);
     free(p->originalVertices);
     free(p->clips);
-    UiFree(&p->ui);
+    CanvasDestroy(p->canvas);
+    CoreFontFree(&p->font);
     FrameUniformsFree(&p->uniforms);
     CoreUnloadRT(&p->scene);
     CoreUnloadRT(&p->depthView);

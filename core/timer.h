@@ -4,13 +4,15 @@
 #ifndef CORE_TIMER_H
 #define CORE_TIMER_H
 
-#include "object.h"
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdbool.h>
 
 /* Something that happens after a while, as an event rather than a countdown a game keeps itself.
-   A "timer" engine type counts down as its pool steps and emits "timeout" when it runs out, then
-   starts again unless it is one-shot -- the same order Godot's Timer uses (scene/main/timer.cpp).
-   Created with an optional wait in seconds and an optional one-shot flag; it starts running. */
+   A timer counts down as its owner steps it and reports a timeout when it runs out, then starts
+   again unless it is one-shot -- the same order Godot's Timer uses (scene/main/timer.cpp).
+   Set wait in seconds and the one-shot flag, then start it running with left = wait. */
 typedef struct CoreTimer
 {
     float wait;     /* seconds from start to timeout */
@@ -19,6 +21,9 @@ typedef struct CoreTimer
     bool running;
 } CoreTimer;
 
-extern const EngineType CoreTimerType;
+/* Advances a running timer by dt seconds and reports whether it timed out on this step. A
+   repeating timer is rescheduled before the timeout is reported, so a caller that restarts or
+   stops it in response wins; a one-shot stops. NULL or stopped timers answer false. */
+bool CoreTimerUpdate(CoreTimer *timer, float dt);
 
 #endif

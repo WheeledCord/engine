@@ -16,8 +16,7 @@ root = pathlib.Path(__file__).resolve().parent.parent
 # Authoring tools (importers, dialogs, browsers, bakers) and their vendored backends. Only these
 # files may reach them: the runtime must link and run without any of it, headless.
 AUTHORING_FILES = {'model_import.c', 'model_import.h', 'file_dialog.c', 'file_dialog.h',
-                   'ui_browser.c', 'ui_browser.h', 'sprite_bake.c', 'sprite_bake.h',
-                   'uv_bake.c', 'uv_bake.h'}
+                   'sprite_bake.c', 'sprite_bake.h', 'uv_bake.c', 'uv_bake.h'}
 parser = argparse.ArgumentParser()
 parser.add_argument('--cc', default='cc')
 parser.add_argument('--cflags', default='-std=c99 -DGRAPHICS_API_OPENGL_21',

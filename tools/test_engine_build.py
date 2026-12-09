@@ -43,9 +43,9 @@ def module_lines_select_packages(root):
     project = engine_build.read_manifest(manifest)
     check(engine_build.pc_packages(project) == ['engine', 'engine-authoring'],
           'authoring alone gets the umbrella plus the authoring tools')
-    manifest.write_text('name demo\nmodule gameplay\nmodule script\nsource src/*.c\n')
+    manifest.write_text('name demo\nmodule iso\nmodule script\nsource src/*.c\n')
     project = engine_build.read_manifest(manifest)
-    check(engine_build.pc_packages(project) == ['engine-gameplay', 'engine-script'],
+    check(engine_build.pc_packages(project) == ['engine-iso', 'engine-script'],
           'explicit modules are queried in the order they were named')
     manifest.write_text('name demo\nmodule nonsense\nsource src/*.c\n')
     try:
@@ -97,10 +97,11 @@ def compiles_only_what_changed(root):
 
 def build_sdk():
     """A current SDK to build real projects against: the modular archives and their .pc files."""
-    result = subprocess.run(['make', '-f', 'Makefile.core', 'sdk'], cwd=ROOT,
+    build = os.environ.get('BUILD', 'build/core')
+    result = subprocess.run(['make', '-f', 'Makefile.core', f'BUILD={build}', 'sdk'], cwd=ROOT,
                             capture_output=True, text=True)
     check(result.returncode == 0, f'make sdk failed: {result.stderr[-2000:]}')
-    return ROOT / 'build' / 'core' / 'sdk'
+    return ROOT / build / 'sdk'
 
 
 def run_engine_build(project, sdk, *extra):
@@ -120,14 +121,25 @@ def sim_project_builds_and_runs_headless(root):
     (project / 'src').mkdir(parents=True)
     (project / 'engine.project').write_text('name sim_demo\nmodule sim\nsource src/*.c\n')
     (project / 'src' / 'main.c').write_text(
+        '#include "core/canvas.h"\n'
         '#include "core/iso_grid.h"\n'
-        '#include "core/object.h"\n'
+        '#include "core/mealy_tick.h"\n'
         '#include <stdio.h>\n'
         'int main(void)\n'
         '{\n'
-        '    EngineObjects objects;\n'
-        '    if (!EngineObjectsInit(&objects)) return 1;\n'
-        '    EngineObjectsFree(&objects);\n'
+        '    TrenchWorld world;\n'
+        '    trench_world_init(&world);\n'
+        '    trench_world_step(&world, NULL, 0, 17);\n'
+        '    TrenchCanvas *canvas = CanvasCreate(0);\n'
+        '    if (!canvas) return 1;\n'
+        '    CanvasId panel = CanvasHashStr("panel");\n'
+        '    CanvasBegin(canvas, 640, 480, (CanvasInput){0});\n'
+        '    CanvasBoxBegin(canvas, panel, (CanvasStyle){.width = 100, .height = 40});\n'
+        '    CanvasBoxEnd(canvas);\n'
+        '    CanvasEnd(canvas);\n'
+        '    CanvasRect rect = CanvasGetRect(canvas, panel);\n'
+        '    CanvasDestroy(canvas);\n'
+        '    if (rect.width != 100.0f || rect.height != 40.0f) return 1;\n'
         '    IsoHex origin = {0, 0};\n'
         '    if (IsoHexDistance(origin, IsoHexNeighbour(origin, ISO_E)) != 1) return 1;\n'
         '    printf("sim project ran headlessly\\n");\n'
@@ -157,7 +169,6 @@ def authoring_module_gates_authoring_headers(root):
         '#include "core/file_dialog.h"\n'
         '#include "core/model_import.h"\n'
         '#include "core/sprite_bake.h"\n'
-        '#include "core/ui_browser.h"\n'
         '#include "core/uv_bake.h"\n'
         'int main(void)\n'
         '{\n'

@@ -8,6 +8,7 @@
 #include "core/mealy_tick.h"
 #include "core/trench_schema_gen.h"
 #include "s7.h"
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +32,8 @@ typedef struct MealyKindSchema {
 struct TrenchScriptMealy {
     s7_scheme *sc;
     TrenchWorld *world;
+    /* Optional skinless canvas for HUD/menu layout and pointer queries; NULL until bound. */
+    TrenchCanvas *canvas;
     /* Non-NULL only while a Stratum 2 body handler runs: set! is then row-isolated. */
     TrenchRowCtx *active_ctx;
     /* Instance-scoped error state: a caught raise sets this, and the caller that began the
@@ -193,14 +196,23 @@ static void InitSchema(s7_scheme *sc, MealyKindSchema *ks, const TrenchFieldMeta
     }
 }
 
-/* A field name as a symbol (a string is interned to the same cell). Matching below is pointer
-   equality against the cached symbols: zero strcmp calls on the access path. */
-static s7_pointer FieldSym(s7_scheme *sc, s7_pointer p)
+/* A field name as a symbol, matched by pointer equality against the cached symbols: zero
+   strcmp calls on the hot path for symbols. Strings are compared against the schema's field
+   name C-strings and resolve to the cached symbol WITHOUT interning -- s7 never frees symbols,
+   so interning arbitrary script strings (e.g. generated names in a loop) would leak. */
+static s7_pointer FieldSym(TrenchScriptMealy *sm, s7_pointer p)
 {
     if (s7_is_symbol(p))
         return p;
     if (s7_is_string(p))
-        return s7_make_symbol(sc, s7_string(p));
+    {
+        const char *name = s7_string(p);
+        const MealyKindSchema *schemas[3] = {&sm->bodySchema, &sm->renderableSchema, &sm->isoActorSchema};
+        for (int k = 0; k < 3; k++)
+            for (uint32_t i = 0u; i < schemas[k]->count; ++i)
+                if (strcmp(schemas[k]->fields[i].name, name) == 0)
+                    return schemas[k]->syms[i];
+    }
     return NULL;
 }
 
@@ -230,6 +242,8 @@ static bool ToI32(s7_scheme *sc, s7_pointer p, int32_t *out)
     if (s7_is_real(p))
     {
         double d = s7_real(p);
+        if (d != d) /* NaN has no integer meaning; reject rather than pick an arbitrary cast. */
+            return false;
         if (d >= 2147483647.0)
             *out = INT32_MAX;
         else if (d <= -2147483648.0)
@@ -252,6 +266,8 @@ static bool ToU32(s7_scheme *sc, s7_pointer p, uint32_t *out)
     if (s7_is_real(p))
     {
         double d = s7_real(p);
+        if (d != d) /* NaN */
+            return false;
         if (d <= 0.0)
             *out = 0u;
         else if (d >= 4294967295.0)
@@ -273,7 +289,10 @@ static bool ToF32(s7_scheme *sc, s7_pointer p, float *out)
     }
     if (s7_is_real(p))
     {
-        *out = (float)s7_real(p);
+        double d = s7_real(p);
+        if (!isfinite(d)) /* NaN/Inf would poison every downstream float consumer. */
+            return false;
+        *out = (float)d;
         return true;
     }
     return false;
@@ -351,7 +370,7 @@ static s7_pointer HandleRef(s7_scheme *sc, s7_pointer args)
         return MealyError(sc, sm, "handle: that handle no longer exists");
     if (s7_list_length(sc, args) != 2)
         return MealyError(sc, sm, "handle: say which field to read");
-    s7_pointer sym = FieldSym(sc, s7_cadr(args));
+    s7_pointer sym = FieldSym(sm, s7_cadr(args));
     if (!sym)
         return s7_wrong_type_arg_error(sc, "trench-handle", 2, s7_cadr(args), "a field name symbol");
     const MealyKindSchema *ks = SchemaOf(sm, kind);
@@ -415,7 +434,7 @@ static s7_pointer HandleSet(s7_scheme *sc, s7_pointer args)
         return s7_wrong_type_arg_error(sc, "set!", 1, s7_car(args), "a trench handle");
     if (!HandleAlive(sm->world, kind, handle))
         return MealyError(sc, sm, "set!: that handle no longer exists");
-    s7_pointer sym = FieldSym(sc, s7_cadr(args));
+    s7_pointer sym = FieldSym(sm, s7_cadr(args));
     if (!sym)
         return s7_wrong_type_arg_error(sc, "set!", 2, s7_cadr(args), "a field name symbol");
     const MealyKindSchema *ks = SchemaOf(sm, kind);
@@ -479,6 +498,10 @@ static s7_pointer HandleSet(s7_scheme *sc, s7_pointer args)
             int32_t v;
             if (!ToI32(sc, value, &v))
                 return s7_wrong_type_arg_error(sc, "set!", 3, value, "an integer");
+            /* Clamp at write time so every reachable state is in Q10 range by construction;
+               the step-end networked snap then has nothing left to clamp. */
+            if (meta->type == TRENCH_FIELD_Q10_COORD)
+                v = trench_q10_clamp24(v);
             memcpy(cell, &v, sizeof v);
             break;
         }
@@ -628,14 +651,13 @@ static s7_pointer BBodySpawn(s7_scheme *sc, s7_pointer args)
     return MakeHandle(sc, sm, TRENCH_BODY_KIND_ID, h);
 }
 
-/* (renderable-spawn! body-handle mesh-id tex-id shader-id): level setup only. */
+/* (renderable-spawn! body-handle mesh-id tex-id shader-id): direct outside Stratum 2,
+   a validated SPAWN_RENDERABLE command inside it. */
 static s7_pointer BRenderableSpawn(s7_scheme *sc, s7_pointer args)
 {
     TrenchScriptMealy *sm = MealyOf(sc);
     if (!sm)
         return NoInstance(sc);
-    if (sm->active_ctx != NULL)
-        return MealyError(sc, sm, "renderable-spawn!: only available outside stratum 2");
     uint32_t body_h = TRENCH_HANDLE_NIL;
     s7_pointer body_arg = s7_list_ref(sc, args, 0);
     if (body_arg != s7_f(sc))
@@ -653,6 +675,18 @@ static s7_pointer BRenderableSpawn(s7_scheme *sc, s7_pointer args)
         return s7_wrong_type_arg_error(sc, "renderable-spawn!", 3, s7_list_ref(sc, args, 2), "an integer");
     if (!ToU32(sc, s7_list_ref(sc, args, 3), &shader))
         return s7_wrong_type_arg_error(sc, "renderable-spawn!", 4, s7_list_ref(sc, args, 3), "an integer");
+    if (sm->active_ctx != NULL)
+    {
+        TrenchCmd cmd = {0};
+        cmd.type = TRENCH_CMD_SPAWN_RENDERABLE;
+        cmd.seq = *sm->active_ctx->cmd_count;
+        cmd.sender = sm->active_ctx->self_handle;
+        cmd.arg0 = body_h;
+        cmd.arg1 = (int32_t)mesh;
+        cmd.arg2 = (int32_t)tex;
+        cmd.arg3 = (int32_t)shader;
+        return s7_make_boolean(sc, trench_ctx_push_cmd(sm->active_ctx, cmd));
+    }
     uint32_t h = trench_renderable_spawn(&sm->world->renderables);
     if (h == TRENCH_HANDLE_NIL)
         return MealyError(sc, sm, "renderable-spawn!: the renderable table is full");
@@ -665,14 +699,13 @@ static s7_pointer BRenderableSpawn(s7_scheme *sc, s7_pointer args)
     return MakeHandle(sc, sm, TRENCH_RENDERABLE_KIND_ID, h);
 }
 
-/* (iso-actor-spawn! parent-handle hex-q hex-r elevation): level setup only. */
+/* (iso-actor-spawn! parent-handle hex-q hex-r elevation): direct outside Stratum 2,
+   a validated SPAWN_ISO_ACTOR command inside it. */
 static s7_pointer BIsoActorSpawn(s7_scheme *sc, s7_pointer args)
 {
     TrenchScriptMealy *sm = MealyOf(sc);
     if (!sm)
         return NoInstance(sc);
-    if (sm->active_ctx != NULL)
-        return MealyError(sc, sm, "iso-actor-spawn!: only available outside stratum 2");
     uint32_t parent_h = TRENCH_HANDLE_NIL;
     s7_pointer parent_arg = s7_list_ref(sc, args, 0);
     if (parent_arg != s7_f(sc))
@@ -690,6 +723,18 @@ static s7_pointer BIsoActorSpawn(s7_scheme *sc, s7_pointer args)
         return s7_wrong_type_arg_error(sc, "iso-actor-spawn!", 3, s7_list_ref(sc, args, 2), "an integer");
     if (!ToI32(sc, s7_list_ref(sc, args, 3), &elevation))
         return s7_wrong_type_arg_error(sc, "iso-actor-spawn!", 4, s7_list_ref(sc, args, 3), "an integer");
+    if (sm->active_ctx != NULL)
+    {
+        TrenchCmd cmd = {0};
+        cmd.type = TRENCH_CMD_SPAWN_ISO_ACTOR;
+        cmd.seq = *sm->active_ctx->cmd_count;
+        cmd.sender = sm->active_ctx->self_handle;
+        cmd.arg0 = parent_h;
+        cmd.arg1 = hex_q;
+        cmd.arg2 = hex_r;
+        cmd.arg3 = elevation;
+        return s7_make_boolean(sc, trench_ctx_push_cmd(sm->active_ctx, cmd));
+    }
     uint32_t h = trench_iso_actor_spawn(&sm->world->iso_actors);
     if (h == TRENCH_HANDLE_NIL)
         return MealyError(sc, sm, "iso-actor-spawn!: the iso actor table is full");
@@ -836,6 +881,9 @@ static s7_pointer BEmitFx(s7_scheme *sc, s7_pointer args)
     float param;
     if (!ToU32(sc, s7_list_ref(sc, args, 0), &fx_type))
         return s7_wrong_type_arg_error(sc, "emit-fx!", 1, s7_list_ref(sc, args, 0), "an integer");
+    if (fx_type > 0xFFFFu)
+        return s7_wrong_type_arg_error(sc, "emit-fx!", 1, s7_list_ref(sc, args, 0),
+                                       "an integer in [0, 65535]");
     if (!ToI32(sc, s7_list_ref(sc, args, 1), &x))
         return s7_wrong_type_arg_error(sc, "emit-fx!", 2, s7_list_ref(sc, args, 1), "an integer");
     if (!ToI32(sc, s7_list_ref(sc, args, 2), &y))
@@ -845,7 +893,7 @@ static s7_pointer BEmitFx(s7_scheme *sc, s7_pointer args)
     if (!ToF32(sc, s7_list_ref(sc, args, 4), &param))
         return s7_wrong_type_arg_error(sc, "emit-fx!", 5, s7_list_ref(sc, args, 4), "a real");
     TrenchFxEvent fx = {0};
-    fx.fx_type = (uint16_t)(fx_type & 0xFFFFu);
+    fx.fx_type = (uint16_t)fx_type;
     fx.pos_x_q10 = x;
     fx.pos_y_q10 = y;
     fx.pos_z_q10 = z;
@@ -887,6 +935,370 @@ static s7_pointer BMarkTeleported(s7_scheme *sc, s7_pointer args)
         return s7_f(sc);
     trench_ctx_mark_teleported(sm->active_ctx);
     return s7_t(sc);
+}
+
+/* ---- stratum-2 context accessors and world queries ------------------------------------------ */
+/* The ctx-* bindings expose the row context the C handler already receives; outside Stratum 2
+   there is no row, so they answer #f. world-bodies is a read-only enumeration for setup code. */
+static s7_pointer BCtxDtQ10(s7_scheme *sc, s7_pointer args)
+{
+    (void)args;
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    if (sm->active_ctx == NULL)
+        return s7_f(sc);
+    return s7_make_integer(sc, (s7_int)sm->active_ctx->dt_q10);
+}
+
+static s7_pointer BCtxInboxTag(s7_scheme *sc, s7_pointer args)
+{
+    (void)args;
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    if (sm->active_ctx == NULL)
+        return s7_f(sc);
+    return s7_make_integer(sc, (s7_int)sm->active_ctx->inbox_tag);
+}
+
+static s7_pointer BCtxInputCount(s7_scheme *sc, s7_pointer args)
+{
+    (void)args;
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    if (sm->active_ctx == NULL)
+        return s7_f(sc);
+    return s7_make_integer(sc, (s7_int)sm->active_ctx->input_count);
+}
+
+/* (ctx-input i): (list tick player-id buttons move-x move-y yaw pitch) of this tick's i'th input. */
+static s7_pointer BCtxInput(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    if (sm->active_ctx == NULL)
+        return s7_f(sc);
+    uint32_t idx;
+    if (!ToU32(sc, s7_car(args), &idx))
+        return s7_wrong_type_arg_error(sc, "ctx-input", 1, s7_car(args), "an integer");
+    const TrenchRowCtx *ctx = sm->active_ctx;
+    if (ctx->inputs == NULL || idx >= ctx->input_count)
+        return MealyError(sc, sm, "ctx-input: index out of range");
+    const TrenchInputCmd *in = &ctx->inputs[idx];
+    return s7_list(sc, 7, s7_make_integer(sc, (s7_int)in->tick),
+                   s7_make_integer(sc, (s7_int)in->player_id),
+                   s7_make_integer(sc, (s7_int)in->buttons),
+                   s7_make_integer(sc, (s7_int)in->move_x_q10),
+                   s7_make_integer(sc, (s7_int)in->move_y_q10),
+                   s7_make_real(sc, in->yaw),
+                   s7_make_real(sc, in->pitch));
+}
+
+/* (world-bodies): every live body handle, ascending slot order. Read-only: handles are values,
+   and mutation still goes through the row-isolated set! / command path. */
+static s7_pointer BWorldBodies(s7_scheme *sc, s7_pointer args)
+{
+    (void)args;
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    const TrenchBodyTable *b = &sm->world->bodies;
+    s7_pointer list = s7_nil(sc);
+    s7_int listLoc = s7_gc_protect(sc, list);
+    /* Cons from the highest slot down so the result reads in ascending slot order. */
+    for (uint32_t slot = TRENCH_BODY_CAPACITY; slot > 0u; --slot)
+    {
+        uint32_t s = slot - 1u;
+        if ((b->live[s >> 6] & (UINT64_C(1) << (s & 63u))) != UINT64_C(0))
+        {
+            list = s7_cons(sc, MakeHandle(sc, sm, TRENCH_BODY_KIND_ID, trench_handle_pack(b->gen[s], s)), list);
+            s7_gc_protect_via_location(sc, list, listLoc);
+        }
+    }
+    s7_gc_unprotect_at(sc, listLoc);
+    return list;
+}
+
+/* ---- canvas: skinless layout and pointer state ------------------------------------------------ */
+/* The canvas builtins mirror core/canvas.h one-for-one and stay 100% headless: no raylib here,
+   only rectangles and pointer answers. Mutating calls error when no canvas is bound; queries
+   answer neutral values ({0,0,0,0} / #f) so a script can ask before anything is attached. */
+
+/* An id is an integer from canvas-id, or a string/symbol hashed the same way for convenience. */
+static bool ToCanvasId(s7_scheme *sc, s7_pointer p, CanvasId *out)
+{
+    (void)sc;
+    if (s7_is_integer(p))
+    {
+        *out = (CanvasId)(uint32_t)(uint64_t)s7_integer(p);
+        return true;
+    }
+    if (s7_is_string(p))
+    {
+        *out = CanvasHashStr(s7_string(p));
+        return true;
+    }
+    if (s7_is_symbol(p))
+    {
+        *out = CanvasHashStr(s7_symbol_name(p));
+        return true;
+    }
+    return false;
+}
+
+/* (canvas-id name): the stable non-zero integer id of a string or symbol name. */
+static s7_pointer BCanvasId(s7_scheme *sc, s7_pointer args)
+{
+    s7_pointer p = s7_car(args);
+    const char *name = NULL;
+    if (s7_is_string(p))
+        name = s7_string(p);
+    else if (s7_is_symbol(p))
+        name = s7_symbol_name(p);
+    else
+        return s7_wrong_type_arg_error(sc, "canvas-id", 1, p, "a string or symbol");
+    return s7_make_integer(sc, (s7_int)CanvasHashStr(name));
+}
+
+static s7_pointer CanvasUnbound(s7_scheme *sc, TrenchScriptMealy *sm, const char *who)
+{
+    char msg[96];
+    snprintf(msg, sizeof msg, "%s: no canvas is bound", who);
+    return MealyError(sc, sm, msg);
+}
+
+/* (canvas-begin! width height mouse-x mouse-y mouse-down? mouse-pressed? mouse-released?) */
+static s7_pointer BCanvasBegin(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    if (!sm->canvas)
+        return CanvasUnbound(sc, sm, "canvas-begin!");
+    float nums[4];
+    for (int i = 0; i < 4; i++)
+        if (!ToF32(sc, s7_list_ref(sc, args, i), &nums[i]))
+            return s7_wrong_type_arg_error(sc, "canvas-begin!", i + 1, s7_list_ref(sc, args, i),
+                                           "a real");
+    CanvasInput input = {0};
+    input.mouseX = nums[2];
+    input.mouseY = nums[3];
+    input.mouseDown = s7_boolean(sc, s7_list_ref(sc, args, 4));
+    input.mousePressed = s7_boolean(sc, s7_list_ref(sc, args, 5));
+    input.mouseReleased = s7_boolean(sc, s7_list_ref(sc, args, 6));
+    CanvasBegin(sm->canvas, nums[0], nums[1], input);
+    return s7_t(sc);
+}
+
+static s7_pointer StyleFloat(s7_scheme *sc, TrenchScriptMealy *sm, s7_pointer value, float *out)
+{
+    if (!ToF32(sc, value, out))
+        return MealyError(sc, sm, "canvas-box-begin!: that style option needs a real number");
+    return NULL;
+}
+
+/* (canvas-box-begin! id . plist): style pairs as keywords (width: 10) or quoted symbols
+   ('width 10). Returns #t when the box opened, #f when the frame arena overflowed. */
+static s7_pointer BCanvasBoxBegin(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    if (!sm->canvas)
+        return CanvasUnbound(sc, sm, "canvas-box-begin!");
+    CanvasId id;
+    if (!ToCanvasId(sc, s7_car(args), &id))
+        return s7_wrong_type_arg_error(sc, "canvas-box-begin!", 1, s7_car(args),
+                                       "an integer, string or symbol");
+    CanvasStyle style = {0};
+    s7_pointer rest = s7_cdr(args);
+    while (!s7_is_null(sc, rest))
+    {
+        if (!s7_is_pair(rest))
+            return MealyError(sc, sm, "canvas-box-begin!: style options must be a proper list");
+        s7_pointer key = s7_car(rest);
+        const char *name = NULL;
+        if (s7_is_keyword(key))
+            name = s7_symbol_name(s7_keyword_to_symbol(sc, key));
+        else if (s7_is_symbol(key))
+            name = s7_symbol_name(key);
+        else if (s7_is_pair(key) && s7_is_symbol(s7_car(key)) &&
+                 strcmp(s7_symbol_name(s7_car(key)), "quote") == 0 &&
+                 s7_is_pair(s7_cdr(key)) && s7_is_symbol(s7_cadr(key)) &&
+                 s7_is_null(sc, s7_cddr(key)))
+            name = s7_symbol_name(s7_cadr(key));
+        else
+            return MealyError(sc, sm, "canvas-box-begin!: expected a style keyword such as 'width");
+        s7_pointer tail = s7_cdr(rest);
+        if (s7_is_null(sc, tail))
+            return MealyError(sc, sm, "canvas-box-begin!: a style keyword needs a value");
+        s7_pointer value = s7_car(tail);
+        rest = s7_cdr(tail);
+        s7_pointer err = NULL;
+        if (strcmp(name, "axis") == 0)
+        {
+            const char *axis = s7_is_symbol(value) ? s7_symbol_name(value)
+                               : s7_is_string(value) ? s7_string(value)
+                                                     : NULL;
+            if (axis && strcmp(axis, "column") == 0)
+                style.axis = CANVAS_AXIS_COLUMN;
+            else if (axis && strcmp(axis, "row") == 0)
+                style.axis = CANVAS_AXIS_ROW;
+            else
+                err = MealyError(sc, sm, "canvas-box-begin!: 'axis takes 'column or 'row");
+        }
+        else if (strcmp(name, "width") == 0)
+            err = StyleFloat(sc, sm, value, &style.width);
+        else if (strcmp(name, "height") == 0)
+            err = StyleFloat(sc, sm, value, &style.height);
+        else if (strcmp(name, "grow") == 0)
+            err = StyleFloat(sc, sm, value, &style.grow);
+        else if (strcmp(name, "pad") == 0)
+        {
+            float pad;
+            err = StyleFloat(sc, sm, value, &pad);
+            if (!err)
+                style.padLeft = style.padTop = style.padRight = style.padBottom = pad;
+        }
+        else if (strcmp(name, "pad-left") == 0)
+            err = StyleFloat(sc, sm, value, &style.padLeft);
+        else if (strcmp(name, "pad-top") == 0)
+            err = StyleFloat(sc, sm, value, &style.padTop);
+        else if (strcmp(name, "pad-right") == 0)
+            err = StyleFloat(sc, sm, value, &style.padRight);
+        else if (strcmp(name, "pad-bottom") == 0)
+            err = StyleFloat(sc, sm, value, &style.padBottom);
+        else if (strcmp(name, "gap") == 0)
+            err = StyleFloat(sc, sm, value, &style.gap);
+        else if (strcmp(name, "scroll-x") == 0)
+            err = StyleFloat(sc, sm, value, &style.scrollX);
+        else if (strcmp(name, "scroll-y") == 0)
+            err = StyleFloat(sc, sm, value, &style.scrollY);
+        else if (strcmp(name, "z") == 0)
+        {
+            int32_t z;
+            if (!ToI32(sc, value, &z))
+                err = MealyError(sc, sm, "canvas-box-begin!: 'z takes an integer");
+            else
+                style.zLayer = (int16_t)(z > 32767 ? 32767 : z < -32768 ? -32768 : z);
+        }
+        else if (strcmp(name, "clip") == 0)
+            style.clip = s7_boolean(sc, value);
+        else if (strcmp(name, "interactive") == 0)
+            style.interactive = s7_boolean(sc, value);
+        else
+            err = MealyError(sc, sm, "canvas-box-begin!: unknown style option");
+        if (err)
+            return err;
+    }
+    return s7_make_boolean(sc, CanvasBoxBegin(sm->canvas, id, style));
+}
+
+/* (canvas-box-end!) */
+static s7_pointer BCanvasBoxEnd(s7_scheme *sc, s7_pointer args)
+{
+    (void)args;
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    if (!sm->canvas)
+        return CanvasUnbound(sc, sm, "canvas-box-end!");
+    CanvasBoxEnd(sm->canvas);
+    return s7_t(sc);
+}
+
+/* (canvas-end!) */
+static s7_pointer BCanvasEnd(s7_scheme *sc, s7_pointer args)
+{
+    (void)args;
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    if (!sm->canvas)
+        return CanvasUnbound(sc, sm, "canvas-end!");
+    CanvasEnd(sm->canvas);
+    return s7_t(sc);
+}
+
+static s7_pointer CanvasRectList(s7_scheme *sc, CanvasRect r)
+{
+    return s7_list(sc, 4, s7_make_real(sc, r.x), s7_make_real(sc, r.y),
+                   s7_make_real(sc, r.width), s7_make_real(sc, r.height));
+}
+
+/* (canvas-rect id) and (canvas-clip id): (list x y width height), zeros for an unknown id. */
+static s7_pointer BCanvasRect(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    CanvasId id;
+    if (!ToCanvasId(sc, s7_car(args), &id))
+        return s7_wrong_type_arg_error(sc, "canvas-rect", 1, s7_car(args),
+                                       "an integer, string or symbol");
+    return CanvasRectList(sc, CanvasGetRect(sm->canvas, id));
+}
+
+static s7_pointer BCanvasClip(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    CanvasId id;
+    if (!ToCanvasId(sc, s7_car(args), &id))
+        return s7_wrong_type_arg_error(sc, "canvas-clip", 1, s7_car(args),
+                                       "an integer, string or symbol");
+    return CanvasRectList(sc, CanvasGetClip(sm->canvas, id));
+}
+
+/* (canvas-hovered? id), (canvas-active? id), (canvas-clicked? id) */
+static s7_pointer BCanvasHovered(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    CanvasId id;
+    if (!ToCanvasId(sc, s7_car(args), &id))
+        return s7_wrong_type_arg_error(sc, "canvas-hovered?", 1, s7_car(args),
+                                       "an integer, string or symbol");
+    return s7_make_boolean(sc, CanvasHovered(sm->canvas, id));
+}
+
+static s7_pointer BCanvasActive(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    CanvasId id;
+    if (!ToCanvasId(sc, s7_car(args), &id))
+        return s7_wrong_type_arg_error(sc, "canvas-active?", 1, s7_car(args),
+                                       "an integer, string or symbol");
+    return s7_make_boolean(sc, CanvasActive(sm->canvas, id));
+}
+
+static s7_pointer BCanvasClicked(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    CanvasId id;
+    if (!ToCanvasId(sc, s7_car(args), &id))
+        return s7_wrong_type_arg_error(sc, "canvas-clicked?", 1, s7_car(args),
+                                       "an integer, string or symbol");
+    return s7_make_boolean(sc, CanvasClicked(sm->canvas, id));
+}
+
+/* (canvas-captures-mouse?) */
+static s7_pointer BCanvasCapturesMouse(s7_scheme *sc, s7_pointer args)
+{
+    (void)args;
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    return s7_make_boolean(sc, CanvasCapturesMouse(sm->canvas));
 }
 
 /* ---- caught evaluation ---------------------------------------------------------------------- */
@@ -954,7 +1366,12 @@ static void MealyBodyHandler(TrenchRowCtx *ctx, uint32_t self_handle, uint32_t s
     TrenchRowCtx *prev_ctx = sm->active_ctx;
     sm->active_ctx = ctx;
     sm->raised = false;
-    s7_call(sc, sm->invokeProc, s7_list(sc, 2, fn, call_args));
+    /* Protect the whole call (fn + self handle) across the s7_call: a GC inside the script
+       must not collect the argument list we are still holding in C locals. */
+    s7_pointer call = s7_list(sc, 2, fn, call_args);
+    s7_int callLoc = s7_gc_protect(sc, call);
+    s7_call(sc, sm->invokeProc, call);
+    s7_gc_unprotect_at(sc, callLoc);
     sm->active_ctx = prev_ctx;
 }
 
@@ -1021,17 +1438,18 @@ TrenchScriptMealy *TrenchScriptMealyOpen(TrenchWorld *world)
         cache[n++] = sm->isoActorSchema.syms[i];
     sm->cacheLoc = s7_gc_protect(sc, ListOf(sc, cache, n));
 
-    /* The instance binding: a rootlet c-pointer every trampoline recovers its instance from. */
-    s7_define(sc, s7_rootlet(sc), sm->instanceSym, s7_make_c_pointer(sc, sm));
+    /* The instance binding: a rootlet c-pointer every trampoline recovers its instance from.
+       A constant: scripts must not be able to rebind (or lose) the instance pointer. */
+    s7_define_constant(sc, "*trench-mealy-instance*", s7_make_c_pointer(sc, sm));
 
     s7_define_function(sc, "world-tick", BWorldTick, 0, 0, false,
                        "(world-tick) the current tick of the world");
     s7_define_function(sc, "body-spawn!", BBodySpawn, 4, 0, false,
                        "(body-spawn! x y z flags) a new body handle, or #t inside stratum 2 (a command)");
     s7_define_function(sc, "renderable-spawn!", BRenderableSpawn, 4, 0, false,
-                       "(renderable-spawn! body-handle mesh-id tex-id shader-id) a new renderable handle");
+                       "(renderable-spawn! body-handle mesh-id tex-id shader-id) a new renderable handle, or #t inside stratum 2 (a command)");
     s7_define_function(sc, "iso-actor-spawn!", BIsoActorSpawn, 4, 0, false,
-                       "(iso-actor-spawn! parent-handle hex-q hex-r elevation) a new iso actor handle");
+                       "(iso-actor-spawn! parent-handle hex-q hex-r elevation) a new iso actor handle, or #t inside stratum 2 (a command)");
     s7_define_function(sc, "handle-alive?", BHandleAlive, 1, 0, false,
                        "(handle-alive? h) whether the handle still names a live row");
     s7_define_function(sc, "handle-kind", BHandleKind, 1, 0, false,
@@ -1050,6 +1468,38 @@ TrenchScriptMealy *TrenchScriptMealyOpen(TrenchWorld *world)
                        "(set-awake! bool) keep this row awake or let it sleep (stratum 2)");
     s7_define_function(sc, "mark-teleported!", BMarkTeleported, 0, 0, false,
                        "(mark-teleported!) mark this row as teleported (stratum 2)");
+    s7_define_function(sc, "ctx-dt-q10", BCtxDtQ10, 0, 0, false,
+                       "(ctx-dt-q10) this tick's dt in Q10, or #f outside stratum 2");
+    s7_define_function(sc, "ctx-inbox-tag", BCtxInboxTag, 0, 0, false,
+                       "(ctx-inbox-tag) the tag of the SEND that woke this row, or #f outside stratum 2");
+    s7_define_function(sc, "ctx-input-count", BCtxInputCount, 0, 0, false,
+                       "(ctx-input-count) number of inputs this tick, or #f outside stratum 2");
+    s7_define_function(sc, "ctx-input", BCtxInput, 1, 0, false,
+                       "(ctx-input i) (list tick player-id buttons move-x move-y yaw pitch), or #f outside stratum 2");
+    s7_define_function(sc, "world-bodies", BWorldBodies, 0, 0, false,
+                       "(world-bodies) list of every live body handle, ascending slot order");
+    s7_define_function(sc, "canvas-id", BCanvasId, 1, 0, false,
+                       "(canvas-id name) the stable integer canvas id of a string or symbol");
+    s7_define_function(sc, "canvas-begin!", BCanvasBegin, 7, 0, false,
+                       "(canvas-begin! width height mouse-x mouse-y mouse-down? mouse-pressed? mouse-released?) start a layout frame");
+    s7_define_function(sc, "canvas-box-begin!", BCanvasBoxBegin, 1, 0, true,
+                       "(canvas-box-begin! id . plist) open a box; style pairs: 'axis 'width 'height 'grow 'pad 'pad-left 'pad-top 'pad-right 'pad-bottom 'gap 'scroll-x 'scroll-y 'z 'clip 'interactive");
+    s7_define_function(sc, "canvas-box-end!", BCanvasBoxEnd, 0, 0, false,
+                       "(canvas-box-end!) close the innermost open box");
+    s7_define_function(sc, "canvas-end!", BCanvasEnd, 0, 0, false,
+                       "(canvas-end!) resolve layout, clips and pointer state for the frame");
+    s7_define_function(sc, "canvas-rect", BCanvasRect, 1, 0, false,
+                       "(canvas-rect id) (list x y width height) of a box, zeros when unknown");
+    s7_define_function(sc, "canvas-clip", BCanvasClip, 1, 0, false,
+                       "(canvas-clip id) (list x y width height) of a box's scissor clip");
+    s7_define_function(sc, "canvas-hovered?", BCanvasHovered, 1, 0, false,
+                       "(canvas-hovered? id) whether the pointer is over this box");
+    s7_define_function(sc, "canvas-active?", BCanvasActive, 1, 0, false,
+                       "(canvas-active? id) whether this box holds the pressed pointer");
+    s7_define_function(sc, "canvas-clicked?", BCanvasClicked, 1, 0, false,
+                       "(canvas-clicked? id) whether this box was pressed and released on this frame");
+    s7_define_function(sc, "canvas-captures-mouse?", BCanvasCapturesMouse, 0, 0, false,
+                       "(canvas-captures-mouse?) whether any box is hovered or active");
     s7_define_function(sc, "trench-on-error", OnError, 0, 0, true,
                        "reports a script error and lets the engine carry on");
     s7_define_function(sc, "trench-load-file", LoadFile, 2, 0, false,
@@ -1074,7 +1524,10 @@ TrenchScriptMealy *TrenchScriptMealyOpen(TrenchWorld *world)
     if (schema_path)
     {
         sm->raised = false;
-        s7_call(sc, sm->loadProc, s7_list(sc, 2, s7_make_string(sc, schema_path), s7_rootlet(sc)));
+        s7_pointer schema_args = s7_list(sc, 2, s7_make_string(sc, schema_path), s7_rootlet(sc));
+        s7_int schemaLoc = s7_gc_protect(sc, schema_args);
+        s7_call(sc, sm->loadProc, schema_args);
+        s7_gc_unprotect_at(sc, schemaLoc);
         schema_ok = !sm->raised;
     }
     if (!schema_ok)
@@ -1104,6 +1557,12 @@ TrenchScriptMealy *TrenchScriptMealyOpen(TrenchWorld *world)
     return sm;
 }
 
+void TrenchScriptMealyBindCanvas(TrenchScriptMealy *sm, TrenchCanvas *canvas)
+{
+    if (sm)
+        sm->canvas = canvas;
+}
+
 bool TrenchScriptMealyLoad(TrenchScriptMealy *sm, const char *path)
 {
     if (!sm || !sm->sc || !path)
@@ -1113,7 +1572,10 @@ bool TrenchScriptMealyLoad(TrenchScriptMealy *sm, const char *path)
     if (!actual)
         return false;
     sm->raised = false;
-    s7_call(sm->sc, sm->loadProc, s7_list(sm->sc, 2, s7_make_string(sm->sc, actual), sm->gameEnv));
+    s7_pointer load_args = s7_list(sm->sc, 2, s7_make_string(sm->sc, actual), sm->gameEnv);
+    s7_int loadLoc = s7_gc_protect(sm->sc, load_args);
+    s7_call(sm->sc, sm->loadProc, load_args);
+    s7_gc_unprotect_at(sm->sc, loadLoc);
     return !sm->raised;
 }
 
@@ -1131,7 +1593,10 @@ bool TrenchScriptMealyReload(TrenchScriptMealy *sm, const char *path)
     s7_pointer fresh = s7_sublet(sc, s7_rootlet(sc), s7_nil(sc));
     s7_int freshLoc = s7_gc_protect(sc, fresh);
     sm->raised = false;
-    s7_call(sc, sm->loadProc, s7_list(sc, 2, s7_make_string(sc, actual), fresh));
+    s7_pointer reload_args = s7_list(sc, 2, s7_make_string(sc, actual), fresh);
+    s7_int reloadLoc = s7_gc_protect(sc, reload_args);
+    s7_call(sc, sm->loadProc, reload_args);
+    s7_gc_unprotect_at(sc, reloadLoc);
     if (sm->raised)
     {
         s7_gc_unprotect_at(sc, freshLoc);

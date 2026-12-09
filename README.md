@@ -17,14 +17,14 @@ project of its own:
     trenchengine/
       engine/        this repository
       references/    other engines' source, kept to read
-      Games/         trenchfoot, isometric, skyrift, authoring-demo
-      Tools/         ui-editor, sprite-baker, texture-baker
+      Games/         trenchfoot, isometric, nana
+      Tools/         map-editor, sprite-baker, sprite-maker
 
 `core/` is the engine: window and main loop, input, shaders, render targets, mesh building,
-skeletons and animation, sprite sheets, isometric grids, an FPS camera, audio, networking, saving
-and an immediate-mode UI. A project declares the GPU capabilities it needs and core checks those
-and nothing else. `gameplay/` holds entities, scenes and Scheme scripting on top of core. `tests/`
-holds the engine's own checks.
+skeletons and animation, sprite sheets, isometric grids, an FPS camera, audio, networking, saving,
+the fixed-tick simulation world, skinless canvas layout and compiled fonts. A project declares the
+GPU capabilities it needs and core checks those and nothing else. `gameplay/` holds isometric
+movement and the Scheme frontend over the simulation world. `tests/` holds the engine's own checks.
 
 ## Building
 
@@ -52,9 +52,7 @@ directory.
 `make smoke` runs the fast gameplay and regression suites plus documentation checks; `make integration`
 runs the graphical/runner integration checks, and `make full-check` runs both. One of the suites,
 `regression_test`, holds a check for every bug that has been found and fixed here, so they stay
-fixed. The UI editor carries its own suite, run from the editor: `ui-editor --smoke`. They check
-behaviour rather than pixels. The UI tool's suite drives itself with scripted mouse, keyboard and
-clipboard input, and exports screenshots to `build/core/`.
+fixed. They check behaviour rather than pixels.
 
 There is no test framework and no CI.
 
@@ -69,17 +67,17 @@ to change with public behaviour and public APIs.
 
 `EngineApplicationDefault()` provides the application defaults; implement only the callbacks needed.
 The optional standard entry point calls a project-defined `EngineApplicationMain`. Core-only projects
-can use this directly. `GameplayApplication` additionally handles the world, class registration, scene
-loading, systems and cleanup. Entity callbacks receive their payload, input, timing and project context;
-field declarations provide keyvalue parsing before Spawn.
+can use this directly. A simulation game owns a `TrenchWorld`, steps it with `trench_world_step`
+from Update, and optionally attaches `TrenchScriptMealy` so game rules live in Scheme; drawing reads
+the world's columns directly.
 
-See the complete authoring example in the sibling workspace at `../Games/authoring-demo`,
+See [the project game-state guide](docs/user/project-game-state.md),
 [core application/input APIs](core/README.md#application-authoring), and
-[gameplay authoring and migration](gameplay/README.md).
+[gameplay authoring](gameplay/README.md).
 
 ## Building a game with it
 
-The engine builds an SDK: headers, nine modular static libraries, its runtime data, and a pkg-config
+The engine builds an SDK: headers, seven modular static libraries, its runtime data, and a pkg-config
 package per module describing them.
 
     make sdk                  # build/core/sdk
@@ -92,13 +90,12 @@ game calls, and a game that defines no `main` of its own gets the standard one:
     name authoring_demo
 
     source src/*.c
-    scenes scenes
 
-`module` lines name the parts a project uses instead: `sim`, `ui`, `audio`, `render`, `core`, `fps`,
-`iso`, `gameplay`, `script`, `authoring`. A `module sim` project links no raylib, GL or X11 at all and
-runs headlessly; the authoring tools (model import, file dialogs, sprite and UV bakes) stay out of
-every build unless `module authoring` asks for them, and their headers live apart in
-`include-authoring/`:
+`module` lines name the parts a project uses instead: `sim`, `audio`, `render`, `core`, `fps`,
+`iso`, `script`, `authoring`. A `module sim` project links no raylib, GL or X11 at all and
+runs headlessly; `module script` is headless too (s7 over the sim world). The authoring tools
+(model import, file dialogs, sprite and UV bakes) stay out of every build unless `module authoring`
+asks for them, and their headers live apart in `include-authoring/`:
 
     name dedicated_server
     module sim
@@ -132,19 +129,21 @@ would be.
 
 ## Scripting
 
-Scheme, through s7. The script-facing API is described once as data in
-`gameplay/script/script_api.def`, and the Scheme frontend is a loop over that table rather than a
-set of hand-written bindings. `gameplay/script/README.md` explains the arrangement; `../Games/skyrift`
-and `../Games/isometric` are scripted games.
+Scheme, through s7, directly over the fixed-tick `TrenchWorld`: every row is a packed handle,
+`(h 'field)` reads a column and `(set! (h 'field) v)` writes one, with row isolation enforced while
+a body handler runs. The script-facing API is the `s7_define_function` registrations in
+`gameplay/script/script_mealy.c` themselves; `make script-api` generates the Markdown and JSON
+reference from them. `gameplay/script/README.md` explains the arrangement.
 
-## UI
+## Layout and text
 
-Layouts are authored in the editor (`run-ui-tool`) and saved as plain text. A game loads one and
-draws it through the same call the editor uses. Elements carry anchors, minimum and maximum sizes,
-and containers divide space among their contents, so a layout resolves to any window size without
-scaling: the 16px text and the controls keep their size and the space between them changes instead.
-
-The UI editor lives in the sibling workspace at `../Tools/ui-editor`; `core/README.md` covers the engine modules.
+`core/canvas.h` is a skinless, headless auto-layout: a tree of styled boxes resolves to exact
+rectangles, nested scissor clips and reverse-Z pointer state (hovered/active/clicked per stable id)
+in a fixed arena with zero per-frame allocation. Games draw their own art over it — there is no
+built-in widget chrome. `core/font.h` loads compiled `.font_c` fonts (GNU Unifont ships bundled)
+and draws UTF-8 text, solid rects and nine-slices from one point-filtered atlas, so text and
+rectangles batch into a single draw call. Both are reachable from Scheme through the canvas
+builtins. `core/README.md` covers the engine modules.
 
 ## License
 
@@ -153,6 +152,6 @@ terms, but changes to these files stay under the MPL.
 
 ## Third-party
 
-raylib is under zlib/libpng (`raylib/LICENSE`). The UI font is GNU Unifont under the SIL Open Font
+raylib is under zlib/libpng (`raylib/LICENSE`). The bundled font is GNU Unifont under the SIL Open Font
 License (`core/fonts/`). The test character in `tests/integration/core` is CC0. raylib's source is
 unmodified; the build only passes it different flags.

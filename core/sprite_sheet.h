@@ -28,8 +28,18 @@ typedef struct SpriteSheet
        hand, which then draws whole cells; SpriteSheetUnload frees it. */
     Rectangle *opaque;
 } SpriteSheet;
-/* sheetPath is the plain-text sidecar; imagePath the atlas texture it describes. */
+/* sheetPath is the plain-text sidecar; imagePath the atlas texture it describes.
+   A sheetPath ending in ".spr_c" loads that compiled atlas (core/bin_assets.h) directly, and a
+   ".sheet"/".sprite" sidecar with a sibling "<stem>.spr_c" on disk loads the compiled file
+   transparently -- embedded RGBA8 pixels, grid metadata and opaque rectangles, no text parsing
+   and no image decode -- falling back to the sidecar + image only when it is missing or invalid. */
 bool SpriteSheetLoad(SpriteSheet *out, const char *imagePath, const char *sheetPath);
+/* Writes a compiled .spr_c: the atlas pixels (converted to RGBA8 first when atlasImage is in
+   another format, without touching atlasImage itself), the grid/playback metadata and every
+   frame's opaque rectangle, validated before the file reaches disk. The sheet's meta must describe
+   a grid that fits the atlas; opaque rectangles come from sheet->opaque, or whole cells when the
+   sheet was built by hand. Overwrites only after the whole file reaches disk. */
+bool SpriteSheetSaveCompiled(const char *path, const SpriteSheet *sheet, Image atlasImage);
 void SpriteSheetUnload(SpriteSheet *sheet);
 /* Frame's source rectangle within the atlas, in raster order; frame is clamped to [0, frameCount). */
 Rectangle SpriteSheetFrameRect(const SpriteSheet *sheet, int frame);
@@ -83,4 +93,9 @@ int SpriteDrawItemCompare(const void *left, const void *right);
 /* Writes the sidecar text file describing an atlas a producer has already exported. Overwrites only
    after the whole file reaches disk. */
 bool SpriteSheetWriteMeta(const char *sheetPath, const SpriteSheetMeta *meta);
+/* Each frame's bounding box of pixels with any alpha, in atlas coordinates: the scan SpriteSheetLoad
+   runs on a decoded image. NULL when the grid does not fit the image or allocation fails; the caller
+   frees the array with free(). Producers compiling an atlas use this so the .spr_c carries exactly
+   the rects the text path would have found. */
+Rectangle *SpriteSheetOpaqueRects(Image image, const SpriteSheetMeta *meta);
 #endif

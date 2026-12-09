@@ -30,7 +30,9 @@ typedef enum TrenchCmdType {
     TRENCH_CMD_SEND = 0,
     TRENCH_CMD_SPAWN_BODY = 1,
     TRENCH_CMD_DESTROY_BODY = 2,
-    TRENCH_CMD_REPARENT_BODY = 3
+    TRENCH_CMD_REPARENT_BODY = 3,
+    TRENCH_CMD_SPAWN_RENDERABLE = 4,
+    TRENCH_CMD_SPAWN_ISO_ACTOR = 5
 } TrenchCmdType;
 
 typedef struct TrenchCmd {
@@ -63,13 +65,15 @@ typedef void (*TrenchBodyHandlerFn)(TrenchRowCtx *ctx, uint32_t self_handle, uin
  * Exposes ONLY row `slot` and append-only command/FX output queues. */
 struct TrenchRowCtx {
     uint32_t tick;
-    uint32_t dt_q10;
+    int32_t dt_q10;
     uint32_t self_handle;
     uint32_t slot;
     uint32_t parent;
     uint8_t depth;
     bool has_inbox;
     bool timer_fired;
+    /* Tag of the SEND that woke this row (arg0 of the command); 0 when timer-only. */
+    uint32_t inbox_tag;
     const TrenchInputCmd *inputs;
     uint32_t input_count;
     void *user;
@@ -109,6 +113,7 @@ struct TrenchWorld {
     TrenchIsoActorTable iso_actors;
     uint64_t inbox_mask[TRENCH_BODY_WORDS];
     uint64_t fired_mask[TRENCH_BODY_WORDS];
+    uint32_t inbox_tag[TRENCH_BODY_CAPACITY];
     uint8_t depth[TRENCH_BODY_CAPACITY];
     int32_t world_x[TRENCH_BODY_CAPACITY];
     int32_t world_y[TRENCH_BODY_CAPACITY];

@@ -96,14 +96,14 @@
       </param>
       <description>The render point runs forward on the client's own clock between snapshots. When it drifts from where it should be, playback is retimed -- run a little fast or a little slow until it lines up -- rather than the point being moved, because moving it makes the whole world jump by the correction. It is snapped only when a long way out, which is a join or a stall, not jitter.</description>
     </method>
-    <method name="CoreNetInterpolatorRenderTick" brief="The server tick to sample replicated objects at.">
+    <method name="CoreNetInterpolatorRenderTick" brief="The server tick to sample the replicated world at.">
       <return type="double">
-        <description>A fractional server tick, for CoreNetObjectSampleAt. Zero before the first snapshot.</description>
+        <description>A fractional server tick, for interpolating between world snapshots. Zero before the first snapshot.</description>
       </return>
       <param name="interp" type="const CoreNetInterpolator *">
         <description>Borrowed clock.</description>
       </param>
-      <description>The server tick to sample replicated objects at.</description>
+      <description>The server tick to sample the replicated world at.</description>
     </method>
   </methods>
 </class>

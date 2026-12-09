@@ -8,6 +8,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 enum
 {
@@ -20,12 +21,31 @@ typedef struct CachedLocalSphere
     unsigned int vbo0;
     int vertexCount;
     uintptr_t verticesPtr;
+    uint32_t coordHash;
     Vector3 center;
     float radius;
     bool valid;
 } CachedLocalSphere;
 
 static CachedLocalSphere s_sphereCache[SPHERE_CACHE_SLOTS];
+
+/* FNV-1a over the first and last vertex positions: an in-place edit of the vertex buffer keeps
+   the pointer/count/vbo identity but changes the bounds, so the coords must be part of the key. */
+static uint32_t MeshCoordHash(const float *v, int vertexCount)
+{
+    uint32_t h = 2166136261u;
+    const int bases[2] = {0, (vertexCount - 1) * 3};
+    for (int k = 0; k < 2; k++)
+        for (int c = 0; c < 3; c++)
+        {
+            float f = v[bases[k] + c];
+            uint32_t bits;
+            memcpy(&bits, &f, sizeof bits);
+            h ^= bits;
+            h *= 16777619u;
+        }
+    return h;
+}
 
 static bool MeshLocalSphere(const Mesh *mesh, Vector3 *center_out, float *radius_out)
 {
@@ -34,11 +54,13 @@ static bool MeshLocalSphere(const Mesh *mesh, Vector3 *center_out, float *radius
 
     unsigned int vbo0 = (mesh->vboId != NULL) ? mesh->vboId[0] : 0u;
     uintptr_t vptr = (uintptr_t)mesh->vertices;
+    uint32_t coordHash = MeshCoordHash(mesh->vertices, mesh->vertexCount);
     uint32_t h = (uint32_t)(vbo0 * 2654435761u) ^ (uint32_t)mesh->vertexCount ^
-                 (uint32_t)((vptr >> 4) * 2246822519u);
+                 (uint32_t)((vptr >> 4) * 2246822519u) ^ coordHash;
     CachedLocalSphere *slot = &s_sphereCache[h & (SPHERE_CACHE_SLOTS - 1u)];
     if (slot->valid && vbo0 != 0u && slot->vbo0 == vbo0 &&
-        slot->vertexCount == mesh->vertexCount && slot->verticesPtr == vptr)
+        slot->vertexCount == mesh->vertexCount && slot->verticesPtr == vptr &&
+        slot->coordHash == coordHash)
     {
         *center_out = slot->center;
         *radius_out = slot->radius;
@@ -79,6 +101,7 @@ static bool MeshLocalSphere(const Mesh *mesh, Vector3 *center_out, float *radius
         slot->vbo0 = vbo0;
         slot->vertexCount = mesh->vertexCount;
         slot->verticesPtr = vptr;
+        slot->coordHash = coordHash;
         slot->center = local_center;
         slot->radius = local_radius;
         slot->valid = true;
@@ -202,4 +225,9 @@ void DrawWorldSurfacesCulled(const WorldSurf *s, int count, const Shader *overri
 void DrawWorldSurfaces(const WorldSurf *s, int count, const Shader *override)
 {
     DrawWorldSurfacesCulled(s, count, override, NULL);
+}
+
+void WorldDrawInvalidateMeshCache(void)
+{
+    memset(s_sphereCache, 0, sizeof s_sphereCache);
 }

@@ -22,7 +22,7 @@ MANIFEST = 'engine.project'
 KEYS = {'name', 'engine', 'source', 'script', 'assets', 'scenes', 'shaders', 'module'}
 # The engine's module archives, each a pkg-config package. A project names the parts it uses;
 # without a module line it gets the whole runtime (authoring tools stay out unless asked for).
-VALID_MODULES = {'sim', 'ui', 'audio', 'render', 'core', 'fps', 'iso', 'gameplay', 'script', 'authoring'}
+VALID_MODULES = {'sim', 'audio', 'render', 'core', 'fps', 'iso', 'script', 'authoring'}
 
 
 def fail(message):

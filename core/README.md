@@ -1,31 +1,33 @@
 # Core
 
-Modules are ordinary C translation units, built into nine modular archives in `build/core/`
-(`libtrench_sim.a`, `libtrench_ui.a`, `libtrench_audio.a`, `libtrench_render_gl21.a`,
-`libtrench_fps.a`, `libtrench_iso.a`, `libtrench_gameplay.a`, `libtrench_script.a`,
+Modules are ordinary C translation units, built into seven modular archives in `build/core/`
+(`libtrench_sim.a`, `libtrench_audio.a`, `libtrench_render_gl21.a`,
+`libtrench_fps.a`, `libtrench_iso.a`, `libtrench_script.a`,
 `libtrench_authoring.a`). Public headers expose raylib-native types. Core includes only its own
 files, raylib and system headers; only the authoring tools (`model_import`, `file_dialog`,
-`ui_browser`, `sprite_bake`, `uv_bake`) may reach each other or vendor/ufbx and
+`sprite_bake`, `uv_bake`) may reach each other or vendor/ufbx and
 vendor/tinyfiledialogs, and `libtrench_sim` links with no raylib, GL or X11 at all.
 
 - `engine`: window lifetime, accumulator loop, project callback signatures and input buffering.
-- `object`: engine types described once — properties, methods and signals in a table beside the
-  type — and a caller-owned pool of objects named by generational handles, with signal connections.
-  Camera, audio, collision world, network clocks, texture and timer each declare their type in
-  their own file.
-- `timer`: a countdown object that emits `timeout`, then starts again unless it is one-shot.
-- `node`: a `node3d` object with a local position, rotation and scale and an optional parent, whose
-  world transform is its parent's world transform times its own, as in Godot's Node3D.
-- `network`, `net_clock`, `net_sync`, `net_session`: multiplayer. `network` is the ENet transport;
-  `net_clock` the server tick and the client's interpolation clock; `net_sync` the registry of
-  replicated objects, whose schemas mark which fields are shared, with delta snapshots and ownership;
-  `net_session` hosting and joining around it — the host is the server, with one registry, and its own
-  player's commands run in place; a joiner is checked for engine protocol, game and version, welcomed
-  with what it needs to build the world, and sent snapshots once ready. Commands go up to the
-  server, events come down to players. See `docs/user/networking.md`.
+- `timer`: a countdown that reports a timeout, then starts again unless it is one-shot.
+- `mealy_tick`, `mealy_net`: the fixed-tick simulation world. `mealy_tick` holds the generational
+  body/renderable/iso-actor tables, integrates velocity and timers in bulk C99 kernels, then wakes
+  rows whose inbox or think-tick came due through a row-isolated handler that may only touch its
+  own row and append commands; `mealy_net` snapshots the world into a ring and writes/reads
+  bit-exact deltas between ticks. `trench_schema_gen` and `trench_verified` carry the generated
+  column metadata and the checked slice/quantization algebra underneath.
+- `canvas`: skinless 2D auto-layout and reverse-Z pointer hit-testing, 100% headless. A fixed
+  arena holds a tree of styled boxes (fixed, percentage, fit-children and grow sizes, padding,
+  gaps, scroll offsets, nested scissor clips); a nonzero `zLayer` lifts a box out of the flow as
+  an overlay at its parent's padded origin. `CanvasEnd` resolves exact rectangles and answers
+  hovered/active/clicked per stable id — highest z wins, ties go to the latest submission — so
+  games render any custom art over the layout.
+- `network`, `net_clock`: multiplayer transport and clocks. `network` is the ENet transport;
+  `net_clock` the fixed server tick, a separate snapshot rate, and the client's interpolation
+  clock that draws the world in the past. See `docs/user/networking.md`.
 - `waypoints`: a fixed-capacity point graph -- up to 256 points, 8 links each -- with shortest-path
   queries by summed straight-line edge distance (A*, as Godot's AStar3D). A project builds its own
-  graph over it; `next-hop` and `path` answer the route between two of its points.
+  graph over it and asks for the next hop or the whole route between two of its points.
 - `capabilities`: enforces exactly what the project declared in `CoreRequirements` and nothing else.
   A project that declares nothing boots with no probe and no shader compiled; declaring
   `gpuSkinning`, `renderTargets` or `sampleableDepth` is what makes core demand and test them.
@@ -58,9 +60,7 @@ vendor/tinyfiledialogs, and `libtrench_sim` links with no raylib, GL or X11 at a
   curl-noise turbulence, an optional pull toward an anchor and a rotation spin-up -- with a `step`
   hook run after each particle moves and a `look` hook that can replace a particle's drawn size,
   colour, up vector or rotation. A game owns what a `kind` means, its textures and its presets; the
-  pool only ages, pushes and draws them. As the `"particles"` engine type, a script sets a
-  template's life/size/gravity/drag and calls `emit!`/`clear!`; drawing is not reachable from
-  scripts.
+  pool only ages, pushes and draws them.
 - `iso_grid`: the two grids Fallout 1/2 lay over the same ground -- a square tile grid for the floor
   and a hex grid twice as fine for everything that moves -- in their own trimetric projection, which
   leans rather than mirroring. Screen conversion both ways, hex neighbours, distance and facing,
@@ -103,37 +103,17 @@ vendor/tinyfiledialogs, and `libtrench_sim` links with no raylib, GL or X11 at a
   +Y, right -X, matching FpsCamera, ActorLookAt and glTF models. [Usage](TRANSFORMS.md).
 - `collision3d`: a fixed-capacity set of Models with layers and a caller tag, and a closest-hit ray
   query over their meshes -- the 3D counterpart to `collision2d`'s shape queries. It stores each
-  Model pointer, so a query always sees that model's current transform and meshes. Not a Scheme
-  engine type yet: scripts cannot add models to it.
-- `ui`: integer-pixel bevel primitives, immediate widgets, single-line text editing with caret,
-  selection and system clipboard, nested clipped indent regions
-  and an externally loaded bitmap font. Widgets only answer to the pointer where they are visible:
-  a control clipped away by a panel takes no clicks. A button that stops accepting input mid-press
-  reports nothing, and the keyboard is released as soon as a focused field stops being drawn.
-  `UiNextId` gives a widget an identity of the caller's choosing, so a press survives relabelling. A normal button creates its compact indent automatically;
-  `UiButtonBare` is the explicit escape hatch for flush button stacks already inside one indent.
-- `ui_layout`: standard-gap row and column cursors, equal cells and conventional grouped indents.
-- `ui_menu`: right-click menus with screen-clamped cascading submenus and visible chain movement when
-  space is made at a screen edge.
-- `ui_browser`: a folder as a grid to pick from, images as thumbnails loaded a few a frame, with a
-  name filter, Up, and Folder for the system dialog -- Hammer's texture browser, for any tool.
-- `ui_containers`: retained draggable panels, fixed dock columns, and `UiDockBoard` floating apps.
-  Body click activates on release; body drag detaches one app; grip drag moves its attached bar.
-  Apps snap to neighbours and viewport edges, retain edge pins across resizes, and capture the
-  entire pointer gesture including release outside. Rectangles/groups are caller-owned data;
-  the engine supplies interaction, not application icons, game rules or a persistence format.
-  Optional `groupHandle` makes an app a clickable root that drags the entire group. `edgeOnly`
-  uses caller-owned `dragBackup` storage to restore all apps after an invalid drop; `verticalStack`
-  keeps the root first and docks to left/right sides and corners. Removing a child preserves the
-  root position. Existing unconstrained floating boards retain their behavior.
+  Model pointer, so a query always sees that model's current transform and meshes.
+- `font`: the compiled `.font_c` runtime font. The container is verified headlessly, the glyph
+  arrays are copied out, and the RGBA8 atlas uploads as one point-filtered texture. Glyph lookup
+  is a binary search over ascending codepoints; UTF-8 text draws and measures with a `?` fallback,
+  `\n` line breaks and fontSize/baseSize scaling. A solid white texel inside the same atlas
+  (`whiteRec`) is what `CoreFontDrawRect` and `CoreFontDrawNineSlice` stretch, so text and solid
+  rectangles batch into a single rlgl draw call. `CoreFontLoadDefault` finds the bundled GNU
+  Unifont beside the binary or in an installed SDK.
 - `pixel_draw`: integer-world-pixel lines and paths. Pixels are 1×1 world quads, so a camera's
   zoom scales their stair steps and width exactly like point-filtered sprite texels. Closed paths
   blend each shared corner once. This is opt-in; ordinary smooth line rendering is unchanged.
-
-Panels and menus both use `UiDrawWindow`, so the 2px frame, title bar, clipping and content origin
-cannot drift. Menu roots use an explicit menu title or the clicked context name. Submenus use the
-label of the button that opened them. Menu button stacks use one grouped indent with no gaps between
-buttons; submenu buttons are click toggles and draw their new state on the release frame.
 
 The project owns its config and defines `Init`, `FrameInput`, `Update`, `Draw`, `Shutdown` callbacks. `EngineRun` owns the loop. `Draw` runs inside `BeginDrawing`/`EndDrawing`; it receives interpolation alpha, never simulation time advancement. Shutdown also handles partially completed initialization.
 
@@ -144,23 +124,23 @@ With `fixed_dt>0`, Update runs zero or more times and alpha is the remaining acc
 
 Input is sampled once per rendered frame. Mouse deltas/wheel accumulate until an update consumes them. Press/release edges are OR-latched through frames with no update, delivered on the first subsequent Update, then cleared; later updates see held states with no repeated edges or deltas. Multiple presses before any update coalesce into one edge. `FrameInput` sees raw frame input for window/cursor controls, not simulation events.
 
-UI receives the raw `FrameInput` snapshot once during drawing, so interaction is independent of the
-number of fixed updates. Nested UI regions intersect their integer clip rectangles and explicitly restore
-the parent scissor because raylib's `EndScissorMode` disables clipping rather than stacking it.
-The default theme reads GNU Unifont's BDF from `core/fonts/`, starts with ASCII and Latin-1, and loads
-additional glyphs on demand. Printable ASCII is added to whatever list a project supplies, because a
-rebuild triggered by ordinary text would be a visible hitch; Latin-1 rides along because the ~35 ms
-cost is parsing the BDF rather than the glyph count. `UiTextWidth` ensures glyphs are loaded before measuring UI text.
-The raylib build enables its existing BDF loader with a compiler flag; vendored source is unchanged.
-The font is not embedded or copied into project output. Projects can set `UiTheme.fontPath`, request a
-different codepoint list, or pass a loaded `Font` whose lifetime they own.
+A project that wants pointer routing supplies `CaptureInput`: it sees the raw frame input during
+drawing and returns an `EngineInputCapture` saying what the interface consumed, which the runner
+filters out of gameplay input. A skinless `TrenchCanvas` (see `canvas` above) is the headless way
+to decide that: lay out the HUD, ask `CanvasCapturesMouse`, and report the capture. There is no
+built-in widget chrome; games draw their own art over the computed rectangles.
+
+Fonts ship compiled: `core/fonts/unifont-17.0.04.bdf.font_c` is a verified container of glyph
+rects and an RGBA8 atlas, loaded by `core/font.h` with no BDF parsing at runtime. Projects can
+compile their own `.font_c` or load any compiled font by path; the default candidates resolve
+through the data root, beside the binary and inside an installed SDK.
 
 `EngineRun` sets the data root from `EngineConfig.engine_path`, or the executable's directory when
 that is null, walking up until the engine's own `core/` data is in reach — an executable in a build
 directory sits several levels below it. Shader and font loads resolve through it; writes
 never redirect, since the caller is naming where the file should go.
 
-Ownership: shader tables own loaded shaders; the uniform registry copies names but borrows shaders. MB transfers buffers to raylib when uploaded. Actor borrows its model, clips and aim-joint list, and owns its pose state. Call `ActorUploadPose` immediately before drawing each instance when models are shared. Models load through raylib's loaders; the engine's own formats are the sprite-sheet sidecar, scenes and script save files.
+Ownership: shader tables own loaded shaders; the uniform registry copies names but borrows shaders. MB transfers buffers to raylib when uploaded. Actor borrows its model, clips and aim-joint list, and owns its pose state. Call `ActorUploadPose` immediately before drawing each instance when models are shared. Models load through raylib's loaders; the engine's own formats are the sprite-sheet sidecar and the compiled binary asset containers (`.spr_c`, `.font_c`, `.rig`).
 
 `make` always runs `tools/check_core_dependencies.py` on compiler-produced dependency lists for core sources and headers before compilation/linking. Relative, absolute and transitive includes escaping the allowed roots fail the build. The executable project includes only core headers and system C headers. This is build enforcement, not a sandbox against deliberately disabling the build rules.
 
@@ -170,7 +150,7 @@ Run instructions and verification live in `tests/integration/core/README.md`.
 
 `EngineConfigDefault()` supplies a 960×540 window, 60 FPS, a 1/60 fixed step and a 0.25 second catch-up
 clamp. These are explicit defaults: overriding fixed_dt with zero still means variable-only, targetFps
-zero means uncapped, and max_frame_dt zero means no clamp. No camera, UI or GPU feature is assumed.
+zero means uncapped, and max_frame_dt zero means no clamp. No camera or GPU feature is assumed.
 All EngineProject callbacks are now optional; absent Update keeps running, absent Draw leaves the
 application clear colour. Invalid configuration logs a reason before returning failure.
 
@@ -197,7 +177,7 @@ no `main` of its own. Returning a descriptor
 does not extend the lifetime of its pointers: use static state or otherwise retain it for the run.
 Games are built with `engine-build` from an `engine.project` manifest; see the root README.
 
-A complete core-only moving rectangle needs no entity registration or initialization callback:
+A complete core-only moving rectangle needs no initialization callback:
 
 ```c
 #include "core/engine.h"
@@ -224,7 +204,7 @@ EngineApplication EngineApplicationMain(int argc, char **argv)
 }
 ```
 
-## Input actions and UI routing
+## Input actions and capture routing
 
 `core/input.h` retains EngineInput's raw keys, mouse and text. InputAction borrows a binding array;
 InputActionRead supplies held/pressed/released state, InputAxis combines two actions, and InputVector
@@ -239,28 +219,13 @@ once per rendered frame with whether gameplay currently wants the pointer; use o
 delta. It releases capture while the window is unfocused and suppresses cursor rebasing after focus,
 fullscreen, or size transitions. Call `CoreMouseCaptureRelease` before destroying the window.
 
-For UI-aware applications, supply `app.ui` and `app.BuildUi`. The runner starts a deferred UI frame,
-calls BuildUi exactly once, finishes interaction, filters gameplay input, performs updates and world
-drawing, then renders the recorded UI. A zero-initialized UI gets the default theme automatically; the
-runner frees only a UI it initialized itself, after project Shutdown. A project may initialize its own
-UI in Init and then owns its cleanup. FrameInput receives raw input; Update receives routed input.
-Additional modal routing can be supplied by CaptureInput, combined with the UI's capture flags.
-
-The UI consumes keyboard input when a text field owned focus during this frame or a menu is open,
-and mouse input according to the existing UI hit/capture rules. The focus-release frame remains
-captured, so a click used to dismiss a field does not also activate gameplay. The engine filters both
-current and accumulated input. Captured edges/deltas are discarded, not replayed after dismissal.
-Held keys resume after capture ends. With zero updates, uncaptured edges/deltas accumulate; with
-multiple updates, they drain after the first update while held state remains available to all updates.
-
-Existing immediate UI calls still work inside Draw. That path does not automatically route input before
-simulation; use BuildUi for same-frame routing. Widgets and container callbacks retain their APIs.
-Drawing commands copy text and reuse buffer capacity; glyphs resolve before layout and playback uses
-the current atlas, so font expansion cannot leave stale texture references. Keep the theme/font stable
-between building and rendering a deferred frame. Clip rectangles are stored per command and nested
-indents retain the existing intersection semantics. No offscreen texture, shader or new GPU requirement
-is introduced. For custom images/rendered views, use UiDrawCustom with a draw-only callback and data
-that survives until rendering; direct raylib drawing inside BuildUi would execute too early.
+Applications that route input to an interface supply `CaptureInput`. The runner calls it once per
+rendered frame with the raw input snapshot and combines its returned capture flags with the frame:
+captured keys, buttons, edges and deltas are filtered out of what Update sees, so a click used to
+dismiss an interface element does not also activate gameplay. Captured edges/deltas are discarded,
+not replayed after dismissal; held keys resume after capture ends. With zero updates, uncaptured
+edges/deltas accumulate; with multiple updates, they drain after the first update while held state
+remains available to all updates. `FrameInput` always receives the raw snapshot.
 
 ## Model import texture overrides
 

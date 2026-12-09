@@ -2,7 +2,7 @@
 
 Documentation serves two audiences:
 
-- A **user guide** answers a task such as “create a scene” with prerequisites, a complete minimal example, variations, and pitfalls.
+- A **user guide** answers a task such as “lay out a HUD” with prerequisites, a complete minimal example, variations, and pitfalls.
 - An **API reference** states the exact public contract in XML. It is for lookup, not a tutorial.
 
 Use one XML file per coherent C-facing service, modeled after Godot class-reference XML. The XML is generated, not hand-written: add a service to `docs/api/manifest.json`, then write a `/** ... */` block immediately above each exported declaration. Every block needs `@brief`, one `@param name` for every parameter, and `@return`; prose after a blank line becomes the detailed description. `tools/generate_api_docs.py` extracts the declarations and comments, while `tools/check_api_docs.py` validates the generated XML.

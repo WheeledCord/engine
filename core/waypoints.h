@@ -4,7 +4,9 @@
 #ifndef CORE_WAYPOINTS_H
 #define CORE_WAYPOINTS_H
 
-#include "object.h"
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include "raylib.h"
 #include <stdbool.h>
 
@@ -71,6 +73,5 @@ int CoreWaypointsPath(const CoreWaypoints *waypoints, int from, int to, int *out
 
 /* As an engine type, "waypoints": count (read-only); add!(vector3) -> int, link!(int,int) -> bool,
    nearest(vector3) -> int, next-hop(int,int) -> int, position(int) -> vector3. */
-extern const EngineType CoreWaypointsType;
 
 #endif

@@ -1,150 +1,117 @@
 # Scripting
 
-Games are scripted in Scheme, through the s7 interpreter. A script reaches the engine two ways, and
-both are declared once, as data:
-
-- **Engine objects** — scripted entities, cameras, timers, audio, collision worlds, pathfinders,
-  movers, network clocks, textures, and anything a game adds. Each type is a table of properties,
-  methods and signals written beside the type itself (`core/object.h`). A script makes one by name,
-  reads and writes its properties, calls its methods and listens to its signals, all the same way.
-- **Free-standing calls** — drawing, input, time, the hex grid, small math, saving, debug drawing.
-  These are rows of `script_api.def`: name, argument types, result type and the C function behind it.
-
-The Scheme frontend is a loop over both. It names no engine function of its own.
+Games are scripted in Scheme, through the s7 interpreter, directly over the fixed-tick simulation
+world (`core/mealy_tick.h`). `TrenchScriptMealy` is the frontend: one interpreter instance per
+world, zero process-global state, and no raylib, GL or X11 dependency — `libtrench_script` links
+against `libtrench_sim` alone and runs headlessly.
 
 ```
-script_api.def   the free-standing calls, one row each
-script_api.c     their implementations, and the table built from the same rows
-script.c         scripted entity classes, the entity type, and the host that owns every object
-script_s7.c      Scheme: objects as Scheme values, trampolines for the rows, and a REPL
+script_mealy.c        the frontend: handles, column access, builtins, loading and reload
+script_mealy.h        the C embedding contract
+trench_schema_gen.scm generated kind-id constants and the *trench-schema* alist (do not edit)
 ```
 
-The reference for every object type is written from the type tables by `make script-api` into
-`build/core/script-objects.md`; the rows' reference goes beside it in `script-api.md`.
+The script-facing API is the `s7_define_function` registrations in `script_mealy.c` themselves.
+`make script-api` parses them, together with the generated schema constants, into
+`build/<BUILD>/script-api.md` and `script-api.json` (via `tools/write_script_api.py`); the SDK
+ships both beside the headers. There is no separate binding table to keep in sync.
 
-## Objects
+## Rows as handles
+
+Every engine row — a body, renderable, iso actor, or one of the generated `tf_*` kinds — is a
+packed `trench-handle` c-object. The handle's generation and slot live in the c-object's value
+pointer, so wrapping a row allocates nothing and collecting one frees nothing.
 
 ```scheme
-(define cam (make 'camera2d))        ; make one by name
-(set! (cam 'zoom) 2)                 ; write a property
-(cam 'zoom)                          ; read it: 2.0
-(cam 'follow! (vec 10 20) (dt))      ; call a method
-(define t (make 'timer 0.5))         ; creation arguments, checked like any others
-(connect! t 'timeout (lambda () (log "tick")))  ; listen to a signal
-(free! cam)                          ; end it; the wrapper Scheme holds is refused afterwards
+(define me (body-spawn! 0 0 0 0))   ; x y z flags, in Q10 world units
+(handle-alive? me)                  ; #t until the row is destroyed and its slot reused
+(handle-kind me)                    ; 'body, 'renderable, 'iso_actor, or #f
+(me 'pos_x)                         ; read a column
+(set! (me 'pos_x) 1024)             ; write one
+(body-world-pos me)                 ; (list world_x world_y world_z), hierarchy resolved
 ```
 
-Arguments and values are checked against what the type declared, and a mistake is a Scheme error
-that says what was wrong: an unknown property, a read-only one, a value of the wrong type, an object
-that has already ended. Nothing quietly answers zero. `(properties obj)` and `(methods obj)` list
-what an object has, its parents' members included; `(object-type obj)` names its type;
-`(alive? obj)` asks whether it still exists.
+Field names are interned once at open, so a read or write matches a column by symbol pointer
+equality, never by string comparison. HANDLE-typed fields (`parent`, `body`) come back as handles
+of the kind the schema says they point at.
 
-The host owns every object's life. Scheme holds only a handle, so letting go of a value in Scheme
-frees nothing, and a value kept past its object's end is refused rather than reaching whatever took
-its place. `ScriptHostStep(host, dt)`, called once per fixed update, advances the objects that move
-on their own — timers count down, movers walk, audio streams are fed — and their signals fire from
-there.
+## Thinking: stratum 2
 
-## Scripted entities
-
-A scripted class is an ordinary `EntityClass` whose Spawn, Think, Draw and Destroy call functions the
-script named, so the world cannot tell it from a class written in C. Each callback is handed its
-entity, as an engine object:
+`trench_world_step` integrates velocity and timers in bulk C99 kernels (stratum 1), then wakes the
+rows whose inbox or `next_think_tick` came due (stratum 2). For each woken row the frontend calls
+the game's `on-body-tick`, looked up in the game environment:
 
 ```scheme
-(define (mover-think self)
-  (self 'move-world! (vec* (input-vector) (* (self 'speed) (dt))))
-  (self 'think-next!))
-
-(define-entity "mover" '(("speed" "float"))
-  '(("spawn" "mover-spawn") ("think" "mover-think")))
+(define (on-body-tick self inbox? timer?)
+  ; self is the woken row's handle; inbox? says a send! arrived, timer? a think-tick came due.
+  (set! (self 'pos_x) (+ (self 'pos_x) 1024))
+  (set! (self 'next_think_tick) (+ (world-tick) 1)))
 ```
 
-Every entity has what the `entity` type gives it — `position`, `rotation`, `classname`,
-`drawn-position` and `drawn-rotation` for drawing between steps, and `destroy!`, `think-next!`,
-`think-after!`, `rotate!`, `move-world!`, `move-local!`, `look-at!` and `to-local` — and its class adds
-the fields it declared as properties of its own. Those fields are `EntityField` metadata too, which is
-what lets a scene file place and configure a scripted entity without the script being involved:
+A one-argument `(define (on-body-tick self) ...)` works too. While a handler runs, the row is
+isolated: `set!` may only touch the row's own columns, and `body-spawn!`, `destroy-body!`,
+`reparent-body!`, `send!` and `emit-fx!` become commands applied after the tick, never mutations
+of another row mid-handler. `ctx-dt-q10`, `ctx-inbox-tag`, `ctx-input-count` and `ctx-input`
+describe the tick; outside stratum 2 they answer `#f`. `set-awake!` and `mark-teleported!` are
+stratum-2 only.
 
-```
-entity "mover" {
-    "position" "360 260"
-    "speed" "220"
-}
-```
+## Builtins
 
-`spawn` answers the new entity, so a script sets it up directly; `find-first` and `find-next` walk a
-class. A class cannot declare a field that would hide one every entity has, or the same field twice.
-`(dt)` is one simulation step; `(elapsed)` is how long it has really been since this entity last
-thought, for a class that thinks less often than every step.
+World and rows:
 
-`define-entity`, `vec` and the other conveniences are Scheme written in the prelude, on top of the
-`class-*` rows.
+| Call | Meaning |
+| --- | --- |
+| `(world-tick)` | the current tick |
+| `(body-spawn! x y z flags)` | a new body handle, or `#t` inside stratum 2 (a command) |
+| `(renderable-spawn! body mesh-id tex-id shader-id)` | a renderable attached to a body |
+| `(iso-actor-spawn! parent hex-q hex-r elevation)` | an iso actor on the hex grid |
+| `(handle-alive? h)` / `(handle-kind h)` | liveness and kind of a handle |
+| `(body-world-pos h)` | `(list x y z)` with the parent hierarchy resolved |
+| `(send! target tag)` | wake the target with a message tag |
+| `(destroy-body! target)` / `(reparent-body! target parent-or-#f)` | queued structural changes |
+| `(emit-fx! type x y z param)` | queue an effect event for the presentation layer |
+| `(set-awake! bool)` | keep this row awake or let it sleep (stratum 2) |
+| `(mark-teleported!)` | mark this row as teleported (stratum 2) |
+| `(ctx-dt-q10)` / `(ctx-inbox-tag)` / `(ctx-input-count)` / `(ctx-input i)` | this tick's context |
+| `(world-bodies)` | every live body handle, ascending slot order |
 
-## A game's own objects
+Canvas (requires `TrenchScriptMealyBindCanvas`; every call errors cleanly when unbound):
 
-A game hands scripts something of its own the same way the engine does: it describes the type, adopts
-its own storage into the host, and names it.
+| Call | Meaning |
+| --- | --- |
+| `(canvas-id name)` | the stable FNV-1a id of a string or symbol |
+| `(canvas-begin! w h mx my down? pressed? released?)` | start a layout frame |
+| `(canvas-box-begin! id . plist)` | open a box; style pairs `'axis 'width 'height 'grow 'pad 'pad-left 'pad-top 'pad-right 'pad-bottom 'gap 'scroll-x 'scroll-y 'z 'clip 'interactive` |
+| `(canvas-box-end!)` | close the innermost open box |
+| `(canvas-end!)` | resolve layout, clips and pointer state |
+| `(canvas-rect id)` / `(canvas-clip id)` | `(list x y w h)` of a box / its scissor clip; zeros when unknown |
+| `(canvas-hovered? id)` / `(canvas-active? id)` / `(canvas-clicked? id)` | reverse-Z pointer state |
+| `(canvas-captures-mouse?)` | whether any box is hovered or active |
+
+Loading and errors: `trench-load`, `trench-read`, `trench-eval` and `trench-invoke` are prelude
+procedures; `trench-on-error` reports a caught script error and lets the engine carry on.
+
+## Schema constants
+
+`trench_schema_gen.scm` is generated beside the C schema (`core/trench_schema_gen.h`) and loaded
+at open: the `TRENCH_*_KIND_ID` constants and `*trench-schema*`, an alist of every kind's id,
+capacity and networked fields. When the file does not resolve (a minimal install), the kind-id
+constants are defined directly from the C headers instead.
+
+## Embedding from C
 
 ```c
-static const EngineType playerType = {.name = "player", .size = sizeof(Game),
-                                      .properties = playerProperties, .propertyCount = 3,
-                                      .methods = playerMethods, .methodCount = 3};
-ScriptHostRegisterType(&host, &playerType);                  // (make 'player) would work too
-ScriptS7DefineObject("player", EngineObjectAdopt(&host.objects, &playerType, &game));
+TrenchWorld world;
+trench_world_init(&world);
+TrenchScriptMealy *script = TrenchScriptMealyOpen(&world);   /* installs world.body_handler */
+TrenchScriptMealyBindCanvas(script, canvas);                 /* optional, any time */
+TrenchScriptMealyLoad(script, "scripts/main.scm");
+/* ... trench_world_step(&world, inputs, count, dt_q10) each fixed update ... */
+TrenchScriptMealyClose(script);
 ```
 
-`(player 'health)` and `(player 'hurt! 10 x z)` then read and change the game's own struct. The host
-never frees adopted storage.
-
-## A game's own calls
-
-A game can also add free-standing calls at runtime, indistinguishable from the engine's rows and
-checked against their declaration like any other:
-
-```c
-SCRIPT_CALL(grapple, "grapple!", SCRIPT_FLOAT, "fire a grapple at a point",
-            (SCRIPT_NONE, SCRIPT_VECTOR2))
-{
-    return ScriptFloat(Grapple(host, a[0].as.vector2));
-}
-...
-ScriptAddBinding(&host, &grapple_binding);   // before opening the frontend
-```
-
-One macro writes the function and the row together, so the two cannot drift. The frontend keeps a
-small pool of trampolines for calls that did not exist when it was compiled, because an s7 function
-registered from C carries nothing of its own to say which row it is.
-
-## Saving, and what a script sees while it runs
-
-`save-set-number!`/`save-set-string!` remember values under keys, `save-get-number`/`save-get-string`
-read them back, and `save-write`/`save-read` round-trip them through a file with the engine's own
-atomic save: a failed or interrupted write leaves the old file intact. `debug-line`,
-`debug-circle`, `debug-rect` and `debug-text` queue primitives that stay on screen for as many
-seconds as asked; `ScriptHostUpdate`, called from Draw, draws and ages them. Mouse state joins the
-keyboard through `mouse-position`, `mouse-delta`, `mouse-wheel`, `mouse-down?` and `mouse-pressed?`.
-
-## Adding to the engine
-
-- A thing a script makes, holds and changes is an engine type: describe its properties, methods and
-  signals in a table beside it and register it in `ScriptHostInit`. Scheme has it at once, and
-  `make script-api` documents it.
-- A free-standing call is a row in `script_api.def` with its implementation in `script_api.c`.
-
-Exercise either from the regression checks, with a success and an expected-failure case.
-
-## Not reachable from scripts
-
-`CoreNetSyncObserve` and `CoreNetSyncSerialize` take a C function pointer that the engine calls in
-both directions, and replicated objects are not engine types yet, so networking beyond the clocks is
-C-only for now.
-
-`CoreFillUVBackground` and the rest of `core/uv_bake.h` are offline tooling: they run in the texture
-baker, before a game exists, and have no meaning at runtime.
-
-`iso_wall_internal.h` is internal map-rendering and collision plumbing. Its cache, borrowed
-atlas surfaces and batched polygon helpers have no independently owned script object or useful
-standalone script operation. Wall styles are authored in `.tileset` files and consumed through
-the existing map pipeline.
+`TrenchScriptMealyLoad` loads into the game environment, a sublet of the rootlet, so the prelude
+and builtins stay reachable. `TrenchScriptMealyReload` loads into a fresh environment and swaps it
+in only on a clean load — a failed reload leaves the running game untouched, and the world itself
+is never touched by either, so authoritative state persists through success and failure. Paths
+resolve through the data root (`core/file.h`), beside the binary, or absolutely.

@@ -2,32 +2,21 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-#include "gameplay/entity.h"
+#include "core/canvas.h"
 #include "core/transform.h"
 #include "core/camera2d.h"
 #include "core/collision2d.h"
-#include "gameplay/scene.h"
-#include "gameplay/systems.h"
-#include "gameplay/script/script.h"
+#include "core/input.h"
 #include "gameplay/script/script_mealy.h"
-#include "gameplay/script/script_s7.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct Counter
-{
-    int thinks;
-    float period;
-    char name[64];
-} Counter;
-
 typedef struct Test
 {
     int failures;
-    int systemUpdates;
 } Test;
 
 static void Check(Test *test, bool condition, const char *message)
@@ -37,152 +26,8 @@ static void Check(Test *test, bool condition, const char *message)
         test->failures++;
 }
 
-static const Counter counterDefaults = {.period = 1.0f};
-static const EntityField counterFields[] = {
-    ENTITY_FIELD(Counter, name, ENTITY_STRING),
-    {.name = "period", .type = ENTITY_FLOAT, .offset = offsetof(Counter, period),
-     .size = sizeof(float), .ranged = true, .minimum = 0.01, .maximum = 60}
-};
-
-static bool Spawn(EntityContext *entity)
+static void InputChecks(Test *test)
 {
-    Counter *counter = entity->data;
-    EntityThinkAfter(entity, counter->period);
-    return true;
-}
-
-static void Think(EntityContext *entity)
-{
-    Counter *counter = entity->data;
-    counter->thinks++;
-    EntityThinkAfter(entity, counter->period);
-}
-
-static void SystemUpdate(void *context, GameplayWorld *world, double dt)
-{
-    Test *test = context;
-    (void)dt;
-    test->systemUpdates++;
-    GameplayWorldStep(world);
-}
-
-static EntityHandle FindCounter(const GameplayWorld *world)
-{
-    for (size_t i = 0; i < world->maxEntities; i++)
-    {
-        EntityHandle entity = {(uint32_t)i, world->entities[i].generation};
-        if (EntityAlive(world, entity) && !strcmp(EntityClassname(world, entity), "demo_counter"))
-            return entity;
-    }
-    return ENTITY_NULL;
-}
-
-typedef struct Probe
-{
-    int value;
-    Vector2 position;
-    void *resource;
-    double step, elapsed;
-    bool sawKey;
-} Probe;
-static int destroyed;
-static bool ProbeSpawn(EntityContext *e)
-{
-    Probe *p = e->data;
-    p->resource = malloc(1);
-    EntityThinkAfter(e, 0.3);
-    return p->resource && p->value != 9;
-}
-static void ProbeDestroy(EntityContext *e)
-{
-    Probe *p = e->data;
-    free(p->resource);
-    destroyed++;
-    EntityDestroy(e->world, e->entity); // Recursive destruction must not invoke us twice.
-}
-static void ProbeThink(EntityContext *e)
-{
-    Probe *p = e->data;
-    p->step = e->dt;
-    p->elapsed = e->elapsed;
-    p->sawKey = e->input->down[KEY_W] && e->app != NULL;
-    EntityThinkNext(e);
-}
-static void AuthoringChecks(Test *test)
-{
-    const Probe defaults = {.value = 1};
-    const EntityField fields[] = {
-        {.name = "value", .type = ENTITY_INT, .offset = offsetof(Probe, value),
-         .size = sizeof(int), .ranged = true, .minimum = 0, .maximum = 9},
-        ENTITY_FIELD(Probe, position, ENTITY_VECTOR2)
-    };
-    EntityClass type = {.classname = "probe", .size = sizeof(Probe), .defaults = &defaults,
-        .fields = fields, .fieldCount = 2, .Spawn = ProbeSpawn, .Destroy = ProbeDestroy, .Think = ProbeThink};
-    GameplayWorld world = {0};
-    bool ok = GameplayWorldInit(&world, (GameplayWorldConfig){8, 0.1}) &&
-              EntityRegister(&world, type);
-    Check(test, ok, "authoring world setup");
-    if (!ok) { GameplayWorldFree(&world); return; }
-    world.context = test;
-    EntityProperty props[] = {{"value", "7"}, {"position", "12 24"}};
-    EntityHandle handle = EntitySpawnWith(&world, "probe", props, 2);
-    Probe *p = EntityData(&world, handle);
-    Check(test, p && p->value == 7 && p->position.y == 24, "properties override defaults before Spawn");
-    if (p)
-    {
-        Check(test, !EntityKeyValue(&world, handle, "value", "10") && p->value == 7 &&
-                    !EntityKeyValue(&world, handle, "position", "1 nan") && p->position.x == 12 &&
-                    !EntityKeyValue(&world, handle, "unknown", "1"), "invalid properties reject without partial writes");
-        Check(test, EntityKeyValue(&world, handle, "value", "5") && EntityKeyValueCount(&world, handle) == 2 &&
-                    !strcmp(EntityKeyValueAt(&world, handle, 0)->value, "5"), "property edits update saved source values");
-        GameplayWorldStep(&world);
-        GameplayWorldStep(&world);
-        EngineInput input = {0}; input.down[KEY_W] = true;
-        GameplayWorldStepInput(&world, &input);
-        Check(test, fabs(p->step - 0.1) < 1e-9 && fabs(p->elapsed - 0.3) < 1e-9 && p->sawKey,
-              "Think receives step time, elapsed time, input and project context");
-        GameplayWorldStep(&world);
-        Check(test, fabs(p->elapsed - 0.1) < 1e-9 && !p->sawKey, "next-step scheduling and scoped input");
-    }
-    int before = destroyed;
-    EntityProperty fail = {"value", "9"};
-    EntityHandle failed = EntitySpawnWith(&world, "probe", &fail, 1);
-    Check(test, !EntityAlive(&world, failed) && destroyed == before + 1, "failed Spawn cleans partial resources exactly once");
-    Check(test, !EntityRegister(&world, (EntityClass){.classname = "late", .size = 1}),
-          "registration cannot invalidate live class pointers");
-    // Walking the world. Nothing could ask what was in it before, which is where an AI choosing a
-    // target or a sweep over an area has to begin.
-    {
-        int seen = 0, probes = 0;
-        for (EntityHandle at = EntityFirst(&world, NULL); EntityAlive(&world, at);
-             at = EntityNext(&world, at, NULL))
-            seen++;
-        for (EntityHandle at = EntityFirst(&world, "probe"); EntityAlive(&world, at);
-             at = EntityNext(&world, at, "probe"))
-        {
-            probes++;
-            Check(test, !strcmp(EntityClassname(&world, at), "probe"), "a walk of one class finds only that class");
-            break; // one report is enough; the count below is what proves the rest
-        }
-        Check(test, seen > 0 && probes > 0, "a walk of the world reaches what is living in it");
-        Check(test, !EntityAlive(&world, EntityFirst(&world, "nothing-of-the-kind")),
-              "a walk of a class nobody is stops at once");
-        // Destroying as it goes: the walk carries on from where it was, not from a dead handle.
-        int walked = 0;
-        for (EntityHandle at = EntityFirst(&world, NULL); EntityAlive(&world, at);)
-        {
-            EntityHandle next = EntityNext(&world, at, NULL);
-            EntityDestroy(&world, at);
-            walked++;
-            at = next;
-        }
-        Check(test, walked == seen, "a walk that destroys as it goes still reaches every one");
-        Check(test, !EntityAlive(&world, EntityFirst(&world, NULL)), "a walk of an empty world finds nothing");
-    }
-    GameplayWorldClear(&world);
-    Check(test, !EntityAlive(&world, handle), "world clear destroys remaining entities");
-    GameplayWorldFree(&world);
-
     EngineInput frame = {0}, pending = {0};
     frame.down[KEY_W] = frame.pressed[KEY_W] = true;
     frame.mouseDelta = (Vector2){2, 3};
@@ -309,18 +154,11 @@ static void QueryAndCameraChecks(Test *test)
           "camera follow smoothing keeps interpolation opt-in and deterministic");
 }
 
-// ---- scripting: packed handles, a robust eval, hot reload, deterministic symbol hashing --------
-// A game call of its own, added before the frontend opens, to prove a wide integer reaches a
-// SCRIPT_INT row without overflow.
-SCRIPT_CALL(int_echo, "int-echo", SCRIPT_INT, "echo an integer back", (SCRIPT_NONE, SCRIPT_INT))
-{
-    return a[0];
-}
-
-static bool ScriptEvalIs(const char *expression, const char *expected)
+// ---- canvas scripting: auto-layout and pointer state from s7 over a bound TrenchCanvas ---------
+static bool MealyCanvasIs(TrenchScriptMealy *sm, const char *expression, const char *expected)
 {
     char *answer = NULL;
-    bool ok = ScriptS7Eval(expression, &answer);
+    bool ok = TrenchScriptMealyEval(sm, expression, &answer);
     bool same = ok && answer && !strcmp(answer, expected);
     if (!same)
         printf("  %s => %s (wanted %s)\n", expression, answer ? answer : "(error)", expected);
@@ -328,157 +166,204 @@ static bool ScriptEvalIs(const char *expression, const char *expected)
     return same;
 }
 
-static bool WriteFile(const char *path, const char *text)
+/* One full canvas frame: begin with the pointer at (120, 40), a padded column panel and an
+   interactive button inside it, then the matching ends. */
+static bool MealyCanvasFrame(TrenchScriptMealy *sm, bool down, bool pressed, bool released)
 {
-    FILE *f = fopen(path, "w");
-    if (!f)
-        return false;
-    fputs(text, f);
-    fclose(f);
-    return true;
+    char code[600];
+    snprintf(code, sizeof code,
+             "(canvas-begin! 640 480 120 40 %s %s %s)\n"
+             "(canvas-box-begin! (canvas-id 'panel) 'axis 'column 'width 300 'height 200 'pad 10 'gap 8)\n"
+             "(canvas-box-begin! (canvas-id 'hud-btn) 'width 200 'height 40 'z 5 'interactive #t)\n"
+             "(canvas-box-end!)\n"
+             "(canvas-box-end!)\n"
+             "(canvas-end!)\n",
+             down ? "#t" : "#f", pressed ? "#t" : "#f", released ? "#t" : "#f");
+    return TrenchScriptMealyEval(sm, code, NULL);
 }
 
-static void ScriptChecks(Test *test)
+static void MealyCanvasScriptChecks(Test *test)
 {
-    GameplayWorld world = {0};
-    ScriptHost host;
-    bool ok = GameplayWorldInit(&world, (GameplayWorldConfig){16, 0.1}) &&
-              ScriptHostInit(&host, &world) &&
-              ScriptAddBinding(&host, &int_echo_binding) && ScriptS7Open(&host);
-    Check(test, ok, "the Scheme frontend opens with the binding table and a game call");
-    if (!ok)
+    TrenchWorld *mw = calloc(1, sizeof *mw);
+    Check(test, mw != NULL, "canvas script world alloc");
+    if (!mw)
+        return;
+    trench_world_init(mw);
+    TrenchScriptMealy *sm = TrenchScriptMealyOpen(mw);
+    TrenchCanvas *canvas = CanvasCreate(64 * 1024);
+    Check(test, sm != NULL && canvas != NULL, "canvas script open and canvas alloc");
+    if (!sm || !canvas)
     {
-        ScriptS7Close();
-        ScriptHostFree(&host);
-        GameplayWorldFree(&world);
+        if (sm)
+            TrenchScriptMealyClose(sm);
+        if (canvas)
+            CanvasDestroy(canvas);
+        free(mw);
         return;
     }
+    TrenchScriptMealyBindCanvas(sm, canvas);
 
-    // Zero-malloc handles: identity, equal?, and stale rejection by generation.
-    Check(test, ScriptS7Eval("(define t1 (make 'timer 1.0))", NULL) &&
-                ScriptEvalIs("(object? t1)", "#t") && ScriptEvalIs("(object-type t1)", "timer") &&
-                ScriptEvalIs("(alive? t1)", "#t"),
-          "a packed handle is an engine object, alive and of its type");
-    Check(test, ScriptS7Eval("(define t2 t1)", NULL) && ScriptEvalIs("(equal? t1 t2)", "#t") &&
-                ScriptS7Eval("(define t3 (make 'timer 2.0))", NULL) &&
-                ScriptEvalIs("(equal? t1 t3)", "#f"),
-          "the same handle is equal? to its alias, a different object is not");
-    Check(test, ScriptEvalIs("(free! t1)", "#t") && ScriptEvalIs("(alive? t1)", "#f") &&
-                ScriptEvalIs("(object? t1)", "#t") && !ScriptS7Eval("(t1 'wait)", NULL) &&
-                ScriptEvalIs("(free! t1)", "#f"),
-          "a freed handle is stale: refused by name, still a wrapper, and free! twice is #f");
-    Check(test, ScriptS7Eval("(define t4 (make 'timer 3.0))", NULL) &&
-                ScriptEvalIs("(equal? t1 t4)", "#f") && ScriptEvalIs("(alive? t1)", "#f") &&
-                ScriptEvalIs("(alive? t4)", "#t"),
-          "a reused slot is a new generation, not the old handle");
+    /* Press frame: the pointer at (120, 40) lands inside the button the script laid out. */
+    Check(test, MealyCanvasFrame(sm, true, true, false), "canvas script press frame builds");
+    CanvasRect panel = CanvasGetRect(canvas, CanvasHashStr("panel"));
+    CanvasRect btn = CanvasGetRect(canvas, CanvasHashStr("hud-btn"));
+    Check(test, panel.x == 0 && panel.y == 0 && panel.width == 300 && panel.height == 200 &&
+                fabsf(btn.x - 10) < 0.01f && fabsf(btn.y - 10) < 0.01f &&
+                fabsf(btn.width - 200) < 0.01f && fabsf(btn.height - 40) < 0.01f,
+          "canvas script lays the button inside the padded panel");
+    char *answer = NULL;
+    bool ok = TrenchScriptMealyEval(sm, "(canvas-rect (canvas-id 'hud-btn))", &answer);
+    Check(test, ok && answer && answer[0] != '\0', "canvas-rect answers for the button id");
+    free(answer);
+    Check(test, MealyCanvasIs(sm, "(canvas-hovered? (canvas-id 'hud-btn))", "#t"),
+          "the script pointer hovers the button");
+    Check(test, MealyCanvasIs(sm, "(canvas-active? (canvas-id 'hud-btn))", "#t"),
+          "the script press activates the button");
+    Check(test, MealyCanvasIs(sm, "(canvas-clicked? (canvas-id 'hud-btn))", "#f"),
+          "no click before the release");
 
-    // A robust eval: a trailing comment, several forms, and input longer than the old splice.
-    Check(test, ScriptEvalIs("(+ 40 2) ; trailing comment", "42"),
-          "a trailing comment with no newline reads");
-    Check(test, ScriptEvalIs("(define zz 5) (+ zz 37)", "42"),
-          "several forms evaluate in order in the game environment");
+    /* Release frame at the same spot: clicked for exactly this frame. */
+    Check(test, MealyCanvasFrame(sm, false, false, true), "canvas script release frame builds");
+    Check(test, MealyCanvasIs(sm, "(canvas-clicked? (canvas-id 'hud-btn))", "#t"),
+          "release inside clicks the button");
+    Check(test, MealyCanvasIs(sm, "(canvas-active? (canvas-id 'hud-btn))", "#f"),
+          "the release clears the active state");
+
+    TrenchScriptMealyClose(sm);
+    CanvasDestroy(canvas);
+    free(mw);
+}
+
+/* Pass-2 script_mealy hardening: F1-F6, F8, F9 against a fresh world. */
+static void ScriptMealyHardeningChecks(Test *test)
+{
+    TrenchWorld *mw = calloc(1, sizeof *mw);
+    Check(test, mw != NULL, "mealy hardening world alloc");
+    if (!mw)
+        return;
+    trench_world_init(mw);
+    TrenchScriptMealy *sm = TrenchScriptMealyOpen(mw);
+    Check(test, sm != NULL, "mealy hardening open");
+    if (!sm)
     {
-        char longExpr[4096];
-        int n = snprintf(longExpr, sizeof longExpr, "(+ 40 2) ; ");
-        for (int i = n; i < 3000; i++)
-            longExpr[i] = 'x';
-        longExpr[3000] = '\0';
-        Check(test, ScriptEvalIs(longExpr, "42"),
-              "input longer than the old 1024-byte splice reads");
+        free(mw);
+        return;
     }
-
-    // An integer larger than INT32_MAX reaches a SCRIPT_INT call without overflow UB.
-    Check(test, ScriptEvalIs("(int-echo 42)", "42") &&
-                ScriptEvalIs("(int-echo #xff0000ff)", "-16776961"),
-          "a wide hex integer reinterprets to its two's-complement int, not undefined overflow");
-
-    // Hot reload: a redefined handler takes over while the entity's C state carries on.
-    const char *reloadPath = "build/core/s7-reload.scm";
-    bool declared = ScriptS7Eval(
-        "(begin"
-        " (define (r-spawn self) (self 'think-next!))"
-        " (define (r-think self) (set! (self 'n) (+ (self 'n) 1)) (self 'think-next!))"
-        " (define-entity \"reloader\" '((\"n\" \"int\"))"
-        "   '((\"spawn\" \"r-spawn\") (\"think\" \"r-think\"))))",
+    bool ok = TrenchScriptMealyEval(
+        sm,
+        "(varlet (rootlet) 'a (body-spawn! 1024 0 0 1))\n"
+        "(varlet (rootlet) 'b (body-spawn! 2048 0 0 2))\n"
+        "(varlet (rootlet) 'tag-seen #f)\n"
+        "(varlet (rootlet) 'dt-seen #f)\n"
+        "(varlet (rootlet) 'input-seen #f)\n",
         NULL);
-    EntityHandle ent = EntitySpawn(&world, "reloader");
-    ScriptEntity *body = EntityData(&world, ent);
-    GameplayWorldStep(&world);
-    Check(test, declared && body && body->slots[0].as.integer == 1,
-          "reload setup: a scripted entity thinks once");
-    bool wroteV2 = WriteFile(reloadPath,
-        "(define (r-think self) (set! (self 'n) (+ (self 'n) 10)) (self 'think-next!))\n");
-    bool reloaded = ScriptS7Reload(&host, reloadPath);
-    GameplayWorldStep(&world);
-    Check(test, wroteV2 && reloaded && body && body->slots[0].as.integer == 11,
-          "a reload redefines the handler and the entity's state carries on");
-    bool wroteBroken = WriteFile(reloadPath, "(+ 1 \"not-a-number\")\n");
-    bool brokenReload = ScriptS7Reload(&host, reloadPath);
-    GameplayWorldStep(&world);
-    Check(test, wroteBroken && !brokenReload && body && body->slots[0].as.integer == 21,
-          "a broken reload fails and keeps the previous handler and environment");
-    remove(reloadPath);
+    Check(test, ok, "hardening setup eval");
 
-    // Deterministic symbol hashing: a symbol-keyed table iterates in a fixed, name-derived order.
-    Check(test, ScriptEvalIs(
-        "(let ((h (make-hash-table 8)))"
-        "  (for-each (lambda (k) (hash-table-set! h k 0)) '(alpha beta gamma delta epsilon zeta))"
-        "  (let ((acc '()))"
-        "    (for-each (lambda (e) (set! acc (cons (car e) acc))) h)"
-        "    (reverse acc)))",
-        "(zeta gamma epsilon beta delta alpha)"),
-        "symbol hash tables iterate in a fixed, name-derived order");
+    /* F1: NaN and Inf never reach a column. */
+    ok = TrenchScriptMealyEval(sm, "(set! (a 'flags) (/ 0.0 0.0))", NULL);
+    Check(test, !ok, "F1: NaN refused for a u32 field");
+    ok = TrenchScriptMealyEval(sm, "(set! (a 'vel_x) (/ 0.0 0.0))", NULL);
+    Check(test, !ok, "F1: NaN refused for an i32 field");
+    ok = TrenchScriptMealyEval(sm, "(set! (a 'yaw) (/ 1.0 0.0))", NULL);
+    Check(test, !ok, "F1: infinity refused for an f32 field");
 
-    ScriptS7Close();
-    ScriptHostFree(&host);
-    GameplayWorldFree(&world);
+    /* F2: Q10 coordinates clamp at write time, not at step end. */
+    ok = TrenchScriptMealyEval(sm, "(set! (a 'pos_x) 2147483647)", NULL);
+    Check(test, ok && mw->bodies.col_pos_x[0] == 8388607,
+          "F2: Q10 write clamps at the coordinate ceiling");
+
+    /* F3: the instance pointer is an immutable constant. */
+    ok = TrenchScriptMealyEval(sm, "(set! *trench-mealy-instance* #f)", NULL);
+    Check(test, !ok, "F3: the instance binding is immutable");
+    ok = TrenchScriptMealyEval(sm, "(world-tick)", NULL);
+    Check(test, ok, "F3: the instance survives the rebinding attempt");
+
+    /* F5: string field names resolve against the schema; unknowns are refused, not interned. */
+    ok = TrenchScriptMealyEval(sm, "(set! (a \"pos_y\") 2048)", NULL);
+    Check(test, ok && mw->bodies.col_pos_y[0] == 2048, "F5: a string field name writes the column");
+    ok = TrenchScriptMealyEval(sm, "(a \"no_such_field_xyz\")", NULL);
+    Check(test, !ok, "F5: an unknown string field is refused");
+
+    /* F6: fx_type must fit the wire's 16 bits. */
+    ok = TrenchScriptMealyEval(sm, "(emit-fx! 70000 0 0 0 1.0)", NULL);
+    Check(test, !ok && mw->fx_count == 0, "F6: an out-of-range fx_type is refused");
+
+    /* F8/F9: context accessors and spawn commands inside stratum 2. */
+    ok = TrenchScriptMealyEval(
+        sm,
+        "(define (on-body-tick self inbox fired)\n"
+        "  (varlet (rootlet) 'dt-seen (ctx-dt-q10))\n"
+        "  (varlet (rootlet) 'tag-seen (ctx-inbox-tag))\n"
+        "  (varlet (rootlet) 'input-seen (if (> (ctx-input-count) 0) (ctx-input 0) #f))\n"
+        "  (when inbox\n"
+        "    (renderable-spawn! self 5 6 7)\n"
+        "    (iso-actor-spawn! self -3 4 900)))\n",
+        NULL);
+    Check(test, ok, "F8/F9 handler defined");
+    ok = TrenchScriptMealyEval(sm, "(send! b 777)", NULL);
+    Check(test, ok, "send with tag queued");
+    trench_world_step(mw, NULL, 0, 1024); /* commits the SEND */
+    TrenchInputCmd in = {0};
+    in.tick = 2u;
+    in.player_id = 0u;
+    in.buttons = 5u;
+    in.move_x_q10 = 100;
+    in.move_y_q10 = -100;
+    in.yaw = 0.5f;
+    trench_world_step(mw, &in, 1, 1024); /* b wakes with tag 777 and one input */
+    char *answer = NULL;
+    ok = TrenchScriptMealyEval(
+        sm,
+        "(and (eq? dt-seen 1024) (eq? tag-seen 777)\n"
+        "     (list? input-seen) (eq? (list-ref input-seen 2) 5)\n"
+        "     (eq? (list-ref input-seen 3) 100))\n",
+        &answer);
+    Check(test, ok && answer && strcmp(answer, "#t") == 0,
+          "F8: ctx-dt-q10, ctx-inbox-tag and ctx-input reach the handler");
+    free(answer);
+    answer = NULL;
+    Check(test, mw->renderables.count == 1 && mw->iso_actors.count == 1,
+          "F9: stratum-2 renderable/iso-actor spawn commands commit");
+    Check(test, mw->renderables.col_mesh_id[0] == 5u && mw->renderables.col_texture_id[0] == 6u &&
+              mw->renderables.col_shader_id[0] == 7u &&
+              mw->renderables.col_body[0] == trench_handle_pack(1u, 1u) &&
+              mw->iso_actors.col_hex_q[0] == -3 && mw->iso_actors.col_hex_r[0] == 4 &&
+              mw->iso_actors.col_elevation[0] == 900,
+          "F9: spawned rows carry the command arguments");
+    ok = TrenchScriptMealyEval(sm, "(eq? (length (world-bodies)) 2)", &answer);
+    Check(test, ok && answer && strcmp(answer, "#t") == 0, "F9: world-bodies enumerates live bodies");
+    free(answer);
+    answer = NULL;
+    ok = TrenchScriptMealyEval(
+        sm, "(and (not (ctx-dt-q10)) (not (ctx-inbox-tag)) (not (ctx-input-count)))", &answer);
+    Check(test, ok && answer && strcmp(answer, "#t") == 0,
+          "F8: ctx accessors answer #f outside stratum 2");
+    free(answer);
+    answer = NULL;
+
+    /* F4: a GC inside the handler call must not collect the protected arguments. */
+    ok = TrenchScriptMealyEval(
+        sm,
+        "(define (on-body-tick self inbox fired)\n"
+        "  (gc)\n"
+        "  (set! (self 'flags) 42))\n"
+        "(set! (a 'next_think_tick) (+ (world-tick) 1))\n",
+        NULL);
+    trench_world_step(mw, NULL, 0, 1024);
+    Check(test, ok && mw->bodies.col_flags[0] == 42u,
+          "F4: the handler survives a GC during the call");
+
+    TrenchScriptMealyClose(sm);
+    free(mw);
 }
 
 int main(void)
 {
     Test test = {0};
-    GameplayWorld world = {0};
-    GameplaySystems systems = {0};
-    bool started = GameplayWorldInit(&world, (GameplayWorldConfig){8, 0.1}) &&
-                   EntityRegister(&world, (EntityClass){.classname = "demo_counter", .size = sizeof(Counter),
-                       .defaults = &counterDefaults, .fields = counterFields,
-                       .fieldCount = sizeof counterFields / sizeof counterFields[0], .Spawn = Spawn, .Think = Think}) &&
-                   GameplaySystemsAdd(&systems, (GameplaySystem){"world", &test, SystemUpdate, NULL, NULL}) &&
-                   GameplaySceneLoad(&world, "tests/integration/gameplay/assets/demo.scene", true);
-    Check(&test, started, "gameplay setup and scene load");
-    if (started)
-    {
-        EntityHandle first = FindCounter(&world);
-        Counter *counter = EntityData(&world, first);
-        Check(&test,
-              counter && !strcmp(counter->name, "scene counter") && fabsf(counter->period - 0.2f) < 0.001f,
-              "classname KeyValue configures flat entity payload");
-
-        EntityHandle stale = EntitySpawn(&world, "demo_counter");
-        Check(&test, EntityDestroy(&world, stale) && !EntityAlive(&world, stale),
-              "destroy invalidates generational handle");
-        EntityHandle reused = EntitySpawn(&world, "demo_counter");
-        Check(&test, reused.index == stale.index && reused.generation != stale.generation,
-              "reused slot receives a new generation");
-        EntityDestroy(&world, reused);
-
-        for (int i = 0; i < 10; i++)
-            GameplaySystemsUpdate(&systems, &world, 0.1);
-        counter = EntityData(&world, first);
-        Check(&test, test.systemUpdates == 10 && counter && counter->thinks == 5,
-              "system registry advances due Think only when scheduled");
-
-        Check(&test, GameplaySceneWrite(&world, "build/core/gameplay-roundtrip.scene"),
-              "scene writer preserves source keyvalues");
-        Check(&test, GameplaySceneLoad(&world, "build/core/gameplay-roundtrip.scene", true),
-              "written scene reloads through classname registry");
-    }
-    GameplaySystemsFree(&systems);
-    GameplayWorldFree(&world);
-    AuthoringChecks(&test);
+    InputChecks(&test);
     TransformChecks(&test);
     QueryAndCameraChecks(&test);
-    ScriptChecks(&test);
+    MealyCanvasScriptChecks(&test);
     {
         TrenchWorld *mw = calloc(1, sizeof *mw);
         Check(&test, mw != NULL, "mealy world alloc");
@@ -518,6 +403,7 @@ int main(void)
             free(mw);
         }
     }
+    ScriptMealyHardeningChecks(&test);
     printf("GAMEPLAY TEST failures=%d\n", test.failures);
     return test.failures ? 1 : 0;
 }

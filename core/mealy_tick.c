@@ -70,6 +70,31 @@ bool trench_world_push_cmd(TrenchWorld *w, TrenchCmd cmd) {
     return true;
 }
 
+/* Portable signed delta: division truncates toward zero identically on every compiler
+ * (unlike >> on a negative int64, which is implementation-defined). The delta is clamped to
+ * the Q10 range before the add, and the accumulation saturates there too, so an INT32_MAX
+ * velocity can neither overflow the add nor convert out of int32 range. */
+static inline int32_t trench_sat_q10(int64_t v) {
+    if (v > 8388607) {
+        return 8388607;
+    }
+    if (v < -8388608) {
+        return -8388608;
+    }
+    return (int32_t)v;
+}
+
+static inline int32_t trench_sat_add_i32(int32_t a, int32_t b) {
+    int64_t s = (int64_t)a + (int64_t)b;
+    if (s > INT32_MAX) {
+        return INT32_MAX;
+    }
+    if (s < INT32_MIN) {
+        return INT32_MIN;
+    }
+    return (int32_t)s;
+}
+
 static void integrate_velocity(TrenchBodyTable *b, uint32_t dt_q10) {
     int64_t dt64 = (int64_t)dt_q10;
     for (uint32_t word = 0u; word < TRENCH_BODY_WORDS; ++word) {
@@ -82,9 +107,12 @@ static void integrate_velocity(TrenchBodyTable *b, uint32_t dt_q10) {
             b->col_prev_x[slot] = b->col_pos_x[slot];
             b->col_prev_y[slot] = b->col_pos_y[slot];
             b->col_prev_z[slot] = b->col_pos_z[slot];
-            b->col_pos_x[slot] += (int32_t)(((int64_t)b->col_vel_x[slot] * dt64) >> 10);
-            b->col_pos_y[slot] += (int32_t)(((int64_t)b->col_vel_y[slot] * dt64) >> 10);
-            b->col_pos_z[slot] += (int32_t)(((int64_t)b->col_vel_z[slot] * dt64) >> 10);
+            int64_t dx = ((int64_t)b->col_vel_x[slot] * dt64) / 1024;
+            int64_t dy = ((int64_t)b->col_vel_y[slot] * dt64) / 1024;
+            int64_t dz = ((int64_t)b->col_vel_z[slot] * dt64) / 1024;
+            b->col_pos_x[slot] = trench_sat_q10((int64_t)b->col_pos_x[slot] + trench_sat_q10(dx));
+            b->col_pos_y[slot] = trench_sat_q10((int64_t)b->col_pos_y[slot] + trench_sat_q10(dy));
+            b->col_pos_z[slot] = trench_sat_q10((int64_t)b->col_pos_z[slot] + trench_sat_q10(dz));
         }
     }
 }
@@ -99,7 +127,8 @@ static void advance_timers(TrenchBodyTable *b, uint64_t *fired_mask, uint32_t ta
             live &= (live - UINT64_C(1));
             uint32_t slot = base + bit_idx;
             uint32_t ntt = b->col_next_think_tick[slot];
-            if (ntt != 0u && ntt <= target_tick) {
+            /* Wrap-safe: a signed difference fires overdue timers across the uint32 wrap. */
+            if (ntt != 0u && (int32_t)(ntt - target_tick) <= 0) {
                 fired_mask[word] |= bit;
                 b->col_next_think_tick[slot] = 0u;
             }
@@ -269,9 +298,9 @@ static void rebuild_hierarchy_and_propagate(TrenchWorld *w) {
             uint32_t p_handle = w->bodies.col_parent[child];
             if (p_handle != TRENCH_HANDLE_NIL && trench_body_alive(&w->bodies, p_handle)) {
                 uint32_t pslot = trench_handle_slot(p_handle);
-                w->world_x[child] = w->world_x[pslot] + w->bodies.col_pos_x[child];
-                w->world_y[child] = w->world_y[pslot] + w->bodies.col_pos_y[child];
-                w->world_z[child] = w->world_z[pslot] + w->bodies.col_pos_z[child];
+                w->world_x[child] = trench_sat_add_i32(w->world_x[pslot], w->bodies.col_pos_x[child]);
+                w->world_y[child] = trench_sat_add_i32(w->world_y[pslot], w->bodies.col_pos_y[child]);
+                w->world_z[child] = trench_sat_add_i32(w->world_z[pslot], w->bodies.col_pos_z[child]);
             } else {
                 w->world_x[child] = w->bodies.col_pos_x[child];
                 w->world_y[child] = w->bodies.col_pos_y[child];
@@ -328,13 +357,14 @@ void trench_world_step(TrenchWorld *w, const TrenchInputCmd *inputs, uint32_t in
 
             TrenchRowCtx ctx;
             ctx.tick = w->tick;
-            ctx.dt_q10 = dt_q10;
+            ctx.dt_q10 = (int32_t)dt_q10;
             ctx.self_handle = self_handle;
             ctx.slot = slot;
             ctx.parent = w->bodies.col_parent[slot];
             ctx.depth = w->depth[slot];
             ctx.has_inbox = (inbox_w & bit) != UINT64_C(0);
             ctx.timer_fired = (fired_w & bit) != UINT64_C(0);
+            ctx.inbox_tag = w->inbox_tag[slot];
             ctx.inputs = inputs;
             ctx.input_count = input_count;
             ctx.user = w->handler_user;
@@ -366,6 +396,8 @@ void trench_world_step(TrenchWorld *w, const TrenchInputCmd *inputs, uint32_t in
             w->body_handler(&ctx, self_handle, slot);
         }
     }
+    /* Inbox tags are one-shot: they describe the SEND that woke this tick's row. */
+    memset(w->inbox_tag, 0, sizeof(w->inbox_tag));
 
     /* Stratum 3: Canonical command sort, commit, Q10 snap, and flat hierarchy propagation. */
     if (w->cmd_count > 1u) {
@@ -379,6 +411,7 @@ void trench_world_step(TrenchWorld *w, const TrenchInputCmd *inputs, uint32_t in
                 if (trench_body_alive(&w->bodies, cmd->target)) {
                     uint32_t slot = trench_handle_slot(cmd->target);
                     w->inbox_mask[slot >> 6] |= (UINT64_C(1) << (slot & 63u));
+                    w->inbox_tag[slot] = cmd->arg0;
                 }
                 break;
             }
@@ -425,6 +458,35 @@ void trench_world_step(TrenchWorld *w, const TrenchInputCmd *inputs, uint32_t in
             }
             case TRENCH_CMD_REPARENT_BODY: {
                 (void)try_reparent_body(&w->bodies, cmd->target, cmd->arg0);
+                break;
+            }
+            case TRENCH_CMD_SPAWN_RENDERABLE: {
+                /* arg0 is the owning body (0 = unattached); reject stale/dead handles. */
+                if (cmd->arg0 != 0u && !trench_body_alive(&w->bodies, cmd->arg0)) {
+                    break;
+                }
+                uint32_t h = trench_renderable_spawn(&w->renderables);
+                if (h != TRENCH_HANDLE_NIL) {
+                    uint32_t rslot = trench_handle_slot(h);
+                    w->renderables.col_body[rslot] = cmd->arg0;
+                    w->renderables.col_mesh_id[rslot] = (uint32_t)cmd->arg1;
+                    w->renderables.col_texture_id[rslot] = (uint32_t)cmd->arg2;
+                    w->renderables.col_shader_id[rslot] = (uint32_t)cmd->arg3;
+                }
+                break;
+            }
+            case TRENCH_CMD_SPAWN_ISO_ACTOR: {
+                if (cmd->arg0 != 0u && !trench_body_alive(&w->bodies, cmd->arg0)) {
+                    break;
+                }
+                uint32_t h = trench_iso_actor_spawn(&w->iso_actors);
+                if (h != TRENCH_HANDLE_NIL) {
+                    uint32_t aslot = trench_handle_slot(h);
+                    w->iso_actors.col_parent[aslot] = cmd->arg0;
+                    w->iso_actors.col_hex_q[aslot] = cmd->arg1;
+                    w->iso_actors.col_hex_r[aslot] = cmd->arg2;
+                    w->iso_actors.col_elevation[aslot] = cmd->arg3;
+                }
                 break;
             }
             default:
@@ -507,6 +569,10 @@ bool trench_world_ring_read_delta(const TrenchWorldRing *ring, uint32_t base_tic
     trench_br_init(&br, buf, bytes * 8u);
     uint32_t new_tick = (uint32_t)trench_br_get_bits(&br, 32u);
     if (br.overflow) {
+        return false;
+    }
+    /* Wrap-safe monotonicity: deltas must move strictly forward from the base snapshot. */
+    if ((int32_t)(new_tick - base_tick) <= 0) {
         return false;
     }
     if (!trench_body_read_delta(&base->bodies, &target->bodies, &br)) {

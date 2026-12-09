@@ -355,6 +355,9 @@ bool trench_body_read_delta(const TrenchBodyTable *baseline, TrenchBodyTable *ta
                     uint32_t raw_sp_yaw = (uint32_t)trench_br_get_bits(br, 32u);
                     memcpy(&(target->col_yaw[slot]), &raw_sp_yaw, sizeof(uint32_t));
                     target->col_flags[slot] = (uint32_t)trench_br_get_bits(br, 32u);
+                    target->col_prev_x[slot] = target->col_pos_x[slot];
+                    target->col_prev_y[slot] = target->col_pos_y[slot];
+                    target->col_prev_z[slot] = target->col_pos_z[slot];
                     target->awake[w] |= bit;
                     target->teleported[w] |= bit;
                 }
@@ -419,9 +422,12 @@ bool trench_body_read_delta(const TrenchBodyTable *baseline, TrenchBodyTable *ta
         }
     }
     target->count = new_count;
-    target->high_water = new_high_water;
+    if (new_high_water > target->high_water) {
+        target->high_water = new_high_water;
+    }
     target->free_count = 0u;
-    for (uint32_t slot = 0u; slot < new_high_water; ++slot) {
+    for (uint32_t s = target->high_water; s > 0u; --s) {
+        uint32_t slot = s - 1u;
         if (((target->live[slot >> 6] >> (slot & 63u)) & UINT64_C(1)) == UINT64_C(0)) {
             target->free_slots[target->free_count++] = slot;
         }
@@ -752,9 +758,12 @@ bool trench_renderable_read_delta(const TrenchRenderableTable *baseline, TrenchR
         }
     }
     target->count = new_count;
-    target->high_water = new_high_water;
+    if (new_high_water > target->high_water) {
+        target->high_water = new_high_water;
+    }
     target->free_count = 0u;
-    for (uint32_t slot = 0u; slot < new_high_water; ++slot) {
+    for (uint32_t s = target->high_water; s > 0u; --s) {
+        uint32_t slot = s - 1u;
         if (((target->live[slot >> 6] >> (slot & 63u)) & UINT64_C(1)) == UINT64_C(0)) {
             target->free_slots[target->free_count++] = slot;
         }
@@ -1122,9 +1131,12 @@ bool trench_iso_actor_read_delta(const TrenchIsoActorTable *baseline, TrenchIsoA
         }
     }
     target->count = new_count;
-    target->high_water = new_high_water;
+    if (new_high_water > target->high_water) {
+        target->high_water = new_high_water;
+    }
     target->free_count = 0u;
-    for (uint32_t slot = 0u; slot < new_high_water; ++slot) {
+    for (uint32_t s = target->high_water; s > 0u; --s) {
+        uint32_t slot = s - 1u;
         if (((target->live[slot >> 6] >> (slot & 63u)) & UINT64_C(1)) == UINT64_C(0)) {
             target->free_slots[target->free_count++] = slot;
         }
@@ -1563,9 +1575,12 @@ bool trench_tf_game_read_delta(const TrenchTfGameTable *baseline, TrenchTfGameTa
         }
     }
     target->count = new_count;
-    target->high_water = new_high_water;
+    if (new_high_water > target->high_water) {
+        target->high_water = new_high_water;
+    }
     target->free_count = 0u;
-    for (uint32_t slot = 0u; slot < new_high_water; ++slot) {
+    for (uint32_t s = target->high_water; s > 0u; --s) {
+        uint32_t slot = s - 1u;
         if (((target->live[slot >> 6] >> (slot & 63u)) & UINT64_C(1)) == UINT64_C(0)) {
             target->free_slots[target->free_count++] = slot;
         }
@@ -2138,9 +2153,12 @@ bool trench_tf_soldier_read_delta(const TrenchTfSoldierTable *baseline, TrenchTf
         }
     }
     target->count = new_count;
-    target->high_water = new_high_water;
+    if (new_high_water > target->high_water) {
+        target->high_water = new_high_water;
+    }
     target->free_count = 0u;
-    for (uint32_t slot = 0u; slot < new_high_water; ++slot) {
+    for (uint32_t s = target->high_water; s > 0u; --s) {
+        uint32_t slot = s - 1u;
         if (((target->live[slot >> 6] >> (slot & 63u)) & UINT64_C(1)) == UINT64_C(0)) {
             target->free_slots[target->free_count++] = slot;
         }
@@ -2522,9 +2540,12 @@ bool trench_tf_enemy_read_delta(const TrenchTfEnemyTable *baseline, TrenchTfEnem
         }
     }
     target->count = new_count;
-    target->high_water = new_high_water;
+    if (new_high_water > target->high_water) {
+        target->high_water = new_high_water;
+    }
     target->free_count = 0u;
-    for (uint32_t slot = 0u; slot < new_high_water; ++slot) {
+    for (uint32_t s = target->high_water; s > 0u; --s) {
+        uint32_t slot = s - 1u;
         if (((target->live[slot >> 6] >> (slot & 63u)) & UINT64_C(1)) == UINT64_C(0)) {
             target->free_slots[target->free_count++] = slot;
         }
@@ -2912,9 +2933,12 @@ bool trench_tf_shell_read_delta(const TrenchTfShellTable *baseline, TrenchTfShel
         }
     }
     target->count = new_count;
-    target->high_water = new_high_water;
+    if (new_high_water > target->high_water) {
+        target->high_water = new_high_water;
+    }
     target->free_count = 0u;
-    for (uint32_t slot = 0u; slot < new_high_water; ++slot) {
+    for (uint32_t s = target->high_water; s > 0u; --s) {
+        uint32_t slot = s - 1u;
         if (((target->live[slot >> 6] >> (slot & 63u)) & UINT64_C(1)) == UINT64_C(0)) {
             target->free_slots[target->free_count++] = slot;
         }
@@ -3284,9 +3308,12 @@ bool trench_tf_prop_read_delta(const TrenchTfPropTable *baseline, TrenchTfPropTa
         }
     }
     target->count = new_count;
-    target->high_water = new_high_water;
+    if (new_high_water > target->high_water) {
+        target->high_water = new_high_water;
+    }
     target->free_count = 0u;
-    for (uint32_t slot = 0u; slot < new_high_water; ++slot) {
+    for (uint32_t s = target->high_water; s > 0u; --s) {
+        uint32_t slot = s - 1u;
         if (((target->live[slot >> 6] >> (slot & 63u)) & UINT64_C(1)) == UINT64_C(0)) {
             target->free_slots[target->free_count++] = slot;
         }

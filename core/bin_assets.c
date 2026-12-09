@@ -111,18 +111,21 @@ bool TrenchBinBuilderFinish(TrenchBinBuilder *b, unsigned char **outBytes, uint3
         return false;
     uint64_t tableBytes = (uint64_t)b->sectionCount * BIN_SECTION_SIZE;
     uint64_t total = BIN_HEADER_SIZE + tableBytes + (uint64_t)b->payloadSize;
-    if (total > UINT32_MAX)
+    /* The container contract: the total is a multiple of 16, so concatenated assets and any
+       following section start aligned. The pad bytes are zeroed, never left uninitialized. */
+    uint64_t padded = (total + (BIN_ALIGN - 1u)) & ~UINT64_C(15);
+    if (padded > UINT32_MAX)
     {
         b->failed = true;
         return false;
     }
-    unsigned char *out = malloc((size_t)total);
+    unsigned char *out = malloc((size_t)padded);
     if (!out)
     {
         b->failed = true;
         return false;
     }
-    TrenchBinHeader header = {b->magic, TRENCH_BIN_VERSION, b->sectionCount, (uint32_t)total};
+    TrenchBinHeader header = {b->magic, TRENCH_BIN_VERSION, b->sectionCount, (uint32_t)padded};
     memcpy(out, &header, sizeof header);
     uint32_t base = BIN_HEADER_SIZE + (uint32_t)tableBytes;
     for (uint32_t i = 0; i < b->sectionCount; i++)
@@ -133,8 +136,10 @@ bool TrenchBinBuilderFinish(TrenchBinBuilder *b, unsigned char **outBytes, uint3
     }
     if (b->payloadSize)
         memcpy(out + base, b->payload, (size_t)b->payloadSize);
+    if (padded > total)
+        memset(out + total, 0, (size_t)(padded - total));
     *outBytes = out;
-    *outSize = (uint32_t)total;
+    *outSize = (uint32_t)padded;
     TrenchBinBuilderFree(b);
     return true;
 }
@@ -149,6 +154,28 @@ void TrenchBinBuilderFree(TrenchBinBuilder *b)
 }
 
 /* ---- view ------------------------------------------------------------------------------------- */
+
+/* Scratch record for the disjointness/uniqueness pass: sorting keeps the check O(n log n) even
+   for a hostile table claiming thousands of sections. */
+typedef struct BinSectionRange {
+    uint32_t offset;
+    uint32_t end;
+    uint32_t tag;
+} BinSectionRange;
+
+static int BinSectionRangeByTag(const void *a, const void *b)
+{
+    const BinSectionRange *ra = (const BinSectionRange *)a;
+    const BinSectionRange *rb = (const BinSectionRange *)b;
+    return (ra->tag > rb->tag) - (ra->tag < rb->tag);
+}
+
+static int BinSectionRangeByOffset(const void *a, const void *b)
+{
+    const BinSectionRange *ra = (const BinSectionRange *)a;
+    const BinSectionRange *rb = (const BinSectionRange *)b;
+    return (ra->offset > rb->offset) - (ra->offset < rb->offset);
+}
 
 bool TrenchBinViewOpen(TrenchBinView *view, const void *bytes, uint32_t size, uint32_t expectedMagic)
 {
@@ -167,15 +194,53 @@ bool TrenchBinViewOpen(TrenchBinView *view, const void *bytes, uint32_t size, ui
         return false;
     const unsigned char *table = (const unsigned char *)bytes + BIN_HEADER_SIZE;
     uint64_t tableEnd = BIN_HEADER_SIZE + (uint64_t)header.section_count * BIN_SECTION_SIZE;
+    BinSectionRange *ranges = NULL;
+    if (header.section_count)
+    {
+        ranges = (BinSectionRange *)malloc((size_t)header.section_count * sizeof *ranges);
+        if (!ranges)
+            return false;
+    }
     for (uint32_t i = 0; i < header.section_count; i++)
     {
         TrenchBinSection section;
         memcpy(&section, table + (size_t)i * BIN_SECTION_SIZE, sizeof section);
+        /* Offsets are 16-aligned (hence 4-aligned) via the slice check below; a section may
+           not reach back into the header or the section table itself. */
         if (section.stride == 0u || (uint64_t)section.offset < tableEnd)
+        {
+            free(ranges);
             return false;
+        }
         if (!trench_check_aligned_slice(size, section.offset, section.count, section.stride))
+        {
+            free(ranges);
             return false;
+        }
+        ranges[i].offset = section.offset;
+        ranges[i].end = section.offset + section.count * section.stride;
+        ranges[i].tag = section.tag;
     }
+    /* Tags must be unique (lookup returns the first match) and ranges disjoint (overlapping
+       sections would alias the same bytes). */
+    if (header.section_count > 1u)
+    {
+        qsort(ranges, header.section_count, sizeof *ranges, BinSectionRangeByTag);
+        for (uint32_t i = 1; i < header.section_count; i++)
+            if (ranges[i].tag == ranges[i - 1u].tag)
+            {
+                free(ranges);
+                return false;
+            }
+        qsort(ranges, header.section_count, sizeof *ranges, BinSectionRangeByOffset);
+        for (uint32_t i = 1; i < header.section_count; i++)
+            if (ranges[i].offset < ranges[i - 1u].end)
+            {
+                free(ranges);
+                return false;
+            }
+    }
+    free(ranges);
     view->bytes = (const unsigned char *)bytes;
     view->size = size;
     view->header = header;
@@ -592,6 +657,9 @@ static bool FontDataCheck(const TrenchFontCData *d)
     for (uint32_t i = 0; i < d->glyphCount; i++)
     {
         const TrenchFontCGlyph *g = &d->glyphs[i];
+        /* Codepoints strictly ascending: readers may binary-search, and duplicates are ambiguous. */
+        if (i > 0u && g->codepoint <= d->glyphs[i - 1u].codepoint)
+            return false;
         if (!trench_check_image_subrect_rgba(bufLen, d->header.atlas_width, d->header.atlas_height,
                                              g->x, g->y, g->w, g->h))
             return false;

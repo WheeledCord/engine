@@ -4,7 +4,9 @@
 #ifndef CORE_COLLISION2D_H
 #define CORE_COLLISION2D_H
 
-#include "object.h"
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include "raylib.h"
 #include <stdbool.h>
 #include <stdint.h>
@@ -119,6 +121,5 @@ bool Collision2DSweepCircle(Collision2DWorld *world, Vector2 center, float radiu
 /* A query world as an engine type, "collision-world", created with a shape capacity and a cell
    size: add-circle!, add-aabb!, move-circle!, move-aabb!, remove!, query-circle, query-aabb and
    sweep-circle. Shapes inside it are named by integers, zero for none. */
-extern const EngineType Collision2DWorldType;
 
 #endif

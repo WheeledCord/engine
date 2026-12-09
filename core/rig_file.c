@@ -17,7 +17,9 @@
    fourth row is filled in a plain memcpy produces the right Matrix.
 
    A "RIGC" magic loads the compiled .rig_c container (core/bin_assets.h) instead: the same rig in
-   float32 with verified slices rather than halves, decoded through TrenchRigCRead. */
+   float32 with verified slices rather than halves, decoded through TrenchRigCRead. A ".rig" path
+   with a sibling "<stem>.rig_c" on disk loads that compiled file transparently, falling back to
+   this parser only when the sibling is missing or invalid. CoreRigFileSaveCompiled writes one. */
 #include "rig_file.h"
 #include "config.h"
 #include "core/bin_assets.h"
@@ -202,6 +204,29 @@ static bool RigFileLoadCompiled(CoreRigFile *rig, const unsigned char *data, siz
 bool CoreRigFileLoad(CoreRigFile *rig, const char *path)
 {
     *rig = (CoreRigFile){0};
+    if (!path)
+        return false;
+    /* Transparent fast path: a ".rig" beside a baked "<stem>.rig_c" loads the compiled container
+       (".rig" + "_c" is exactly ".rig_c") and only falls back to the half-float parser when the
+       sibling is missing or fails validation. CoreReadData answers NULL for a missing file, so
+       this stays disk-only and headless. */
+    size_t pathLen = strlen(path);
+    if (pathLen >= 4 && !strcmp(path + pathLen - 4, ".rig") && pathLen + 3 <= 1024)
+    {
+        char sibling[1024];
+        memcpy(sibling, path, pathLen);
+        memcpy(sibling + pathLen, "_c", 3);
+        size_t compiledSize = 0;
+        unsigned char *compiled = CoreReadData(sibling, &compiledSize);
+        if (compiled)
+        {
+            bool ok = RigFileLoadCompiled(rig, compiled, compiledSize);
+            CoreFreeData(compiled);
+            if (ok)
+                return true;
+            CoreRigFileFree(rig); /* a failed attempt may have allocated; fall back pristine */
+        }
+    }
     size_t dataSize = 0;
     unsigned char *data = CoreReadData(path, &dataSize);
     if (!data)
@@ -377,4 +402,104 @@ bool CoreRigFileLoad(CoreRigFile *rig, const char *path)
         return false;
     }
     return true;
+}
+
+/* Recomposes a Transform into the top three rows of its affine matrix, row-major: the exact layout
+   RigFileMatrixFromRows reads back, and what TrenchRigCBone.rest and the POSE section store. */
+static void RigFileRowsFromTransform(Transform t, float *rows)
+{
+    /* Same composition as TransformMatrix (core/transform.c), inlined so this file stays on
+       raymath alone: scale, then rotation, then translation. */
+    Matrix m = MatrixMultiply(
+        MatrixMultiply(MatrixScale(t.scale.x, t.scale.y, t.scale.z), QuaternionToMatrix(t.rotation)),
+        MatrixTranslate(t.translation.x, t.translation.y, t.translation.z));
+    float a[16];
+    memcpy(a, &m, sizeof a);
+    memcpy(rows, a, 12 * sizeof(float));
+}
+
+bool CoreRigFileSaveCompiled(const char *path, const CoreRigFile *rig)
+{
+    if (!path || !rig || rig->boneCount < 1 || rig->boneCount > CORE_BONE_CAPACITY ||
+        rig->vertexCount < 0 || rig->clipCount < 0 || !rig->bones || !rig->bindPose)
+        return false;
+    uint32_t nb = (uint32_t)rig->boneCount, nv = (uint32_t)rig->vertexCount,
+             na = (uint32_t)rig->clipCount;
+    if ((nv && (!rig->boneIds || !rig->boneWeights)) || (na && !rig->clips))
+        return false;
+    for (uint32_t i = 0; i < nb; i++)
+        if (rig->bones[i].parent < -1 || rig->bones[i].parent > INT16_MAX)
+            return false;
+    uint64_t frameCount = 0;
+    for (uint32_t c = 0; c < na; c++)
+    {
+        const ModelAnimation *anim = &rig->clips[c].animation;
+        if (anim->boneCount != rig->boneCount || anim->frameCount < 0 || !anim->framePoses)
+            return false;
+        for (int f = 0; f < anim->frameCount; f++)
+            if (!anim->framePoses[f])
+                return false;
+        frameCount += (uint64_t)anim->frameCount;
+    }
+    /* The pose section must stay addressable by the 32-bit slice validators (RigDataCheck). */
+    if (frameCount * nb * 48ULL > UINT32_MAX)
+        return false;
+    for (uint32_t v = 0; v < nv; v++)
+        for (int k = 0; k < CORE_RIG_WEIGHTS; k++)
+            if (rig->boneIds[v * CORE_RIG_WEIGHTS + k] >= nb)
+                return false;
+
+    TrenchRigCBone *bones = calloc(nb, sizeof *bones);
+    TrenchRigCVertex *vertices = nv ? calloc(nv, sizeof *vertices) : NULL;
+    TrenchRigCClip *clips = na ? calloc(na, sizeof *clips) : NULL;
+    float *poses = frameCount ? malloc((size_t)(frameCount * nb * 12ULL) * sizeof(float)) : NULL;
+    unsigned char *bytes = NULL;
+    uint32_t size = 0;
+    bool ok = bones && (!nv || vertices) && (!na || clips) && (!frameCount || poses);
+    if (ok)
+    {
+        for (uint32_t i = 0; i < nb; i++)
+        {
+            memcpy(bones[i].name, rig->bones[i].name, sizeof bones[i].name);
+            bones[i].parent = (int16_t)rig->bones[i].parent;
+            bones[i].pad = 0;
+            RigFileRowsFromTransform(rig->bindPose[i], bones[i].rest);
+        }
+        for (uint32_t v = 0; v < nv; v++)
+            for (int k = 0; k < CORE_RIG_WEIGHTS; k++)
+            {
+                vertices[v].bone[k] = rig->boneIds[v * CORE_RIG_WEIGHTS + k];
+                vertices[v].weight[k] = rig->boneWeights[v * CORE_RIG_WEIGHTS + k];
+            }
+        uint32_t first = 0;
+        for (uint32_t c = 0; c < na; c++)
+        {
+            const ModelAnimation *anim = &rig->clips[c].animation;
+            memcpy(clips[c].name, rig->clips[c].name, sizeof clips[c].name);
+            clips[c].firstFrame = first;
+            clips[c].frameCount = (uint32_t)anim->frameCount;
+            for (int f = 0; f < anim->frameCount; f++)
+                for (uint32_t b = 0; b < nb; b++)
+                    RigFileRowsFromTransform(
+                        anim->framePoses[f][b],
+                        poses + ((uint64_t)first + (uint64_t)f) * nb * 12 + (uint64_t)b * 12);
+            first += (uint32_t)anim->frameCount;
+        }
+        TrenchRigCData data = {rig->fps, nb, nv, na, (uint32_t)frameCount,
+                               bones,    vertices, clips, poses};
+        ok = TrenchRigCWrite(&data, &bytes, &size);
+    }
+    if (ok)
+    {
+        CoreAtomicFile atomic;
+        FILE *f = CoreAtomicBegin(&atomic, path);
+        ok = f != NULL && fwrite(bytes, 1, size, f) == size;
+        ok = CoreAtomicCommit(&atomic, ok);
+    }
+    free(bytes);
+    free(poses);
+    free(clips);
+    free(vertices);
+    free(bones);
+    return ok;
 }

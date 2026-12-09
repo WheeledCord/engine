@@ -16,4 +16,6 @@ typedef struct WorldSurf
 void DrawWorldSurfaces(const WorldSurf *surfaces, int count, const Shader *override);
 void DrawWorldSurfacesCulled(const WorldSurf *surfaces, int count, const Shader *override,
                              const TrenchFrustum *frustum);
+/* Drop every cached local bounding sphere; call after unloading or rebuilding mesh vertex data. */
+void WorldDrawInvalidateMeshCache(void);
 #endif

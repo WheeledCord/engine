@@ -163,13 +163,18 @@ bool TrenchRenderQueueSubmit(TrenchRenderQueue *q, uint8_t pass, uint8_t layer, 
     if (depth20 > 0xFFFFFu)
         depth20 = 0xFFFFFu;
 
+    /* Fold the full 32-bit GL object ids before masking: raylib ids grow past the mask width,
+       and truncation alone would alias distinct shaders/textures/meshes onto one sort bucket. */
+    uint32_t shader_id = material.shader.id;
+    uint32_t tex_id = material.maps ? material.maps[MATERIAL_MAP_DIFFUSE].texture.id : 0u;
+    uint32_t mesh_id = (mesh && mesh->vboId) ? mesh->vboId[0] : 0u;
     uint64_t sort_key = trench_draw_key_encode((TrenchDrawKeyFields){
         .pass = pass,
         .layer = layer,
         .translucent = translucent,
-        .shader = (uint16_t)(material.shader.id & 0x07FFu),
-        .texture = (uint16_t)((material.maps ? material.maps[MATERIAL_MAP_DIFFUSE].texture.id : 0u) & 0x0FFFu),
-        .mesh = (uint16_t)((mesh && mesh->vboId ? mesh->vboId[0] : 0u) & 0x0FFFu),
+        .shader = (uint16_t)((shader_id ^ (shader_id >> 12)) & 0x07FFu),
+        .texture = (uint16_t)((tex_id ^ (tex_id >> 12)) & 0x0FFFu),
+        .mesh = (uint16_t)((mesh_id ^ (mesh_id >> 12)) & 0x0FFFu),
         .depth = depth20
     });
 
@@ -248,11 +253,18 @@ void TrenchRenderQueueFlush(TrenchRenderQueue *q, const TrenchRenderPassTable *p
     TrenchRenderQueueSort(q);
     rlDrawRenderBatchActive();
 
+    /* The flush borrows GL state; snapshot it so the caller's depth/blend setup survives. */
+    GLboolean prev_depth_test = GL_FALSE;
+    GLboolean prev_depth_write = GL_FALSE;
+    GLboolean prev_blend = GL_FALSE;
+    glGetBooleanv(GL_DEPTH_TEST, &prev_depth_test);
+    glGetBooleanv(GL_DEPTH_WRITEMASK, &prev_depth_write);
+    glGetBooleanv(GL_BLEND, &prev_blend);
+
     int last_pass = -1;
     int last_translucent = -1;
     unsigned int last_shader_id = 0u;
     unsigned int last_tex_id = 0u;
-    bool depth_test_disabled = false;
 
     for (size_t i = 0; i < q->count; i++)
     {
@@ -286,15 +298,9 @@ void TrenchRenderQueueFlush(TrenchRenderQueue *q, const TrenchRenderPassTable *p
                 if (passes->passes[key.pass].clear_depth)
                     glClear(GL_DEPTH_BUFFER_BIT);
                 if (passes->passes[key.pass].depth_test)
-                {
                     glEnable(GL_DEPTH_TEST);
-                    depth_test_disabled = false;
-                }
                 else
-                {
                     glDisable(GL_DEPTH_TEST);
-                    depth_test_disabled = true;
-                }
             }
 
             bool want_depth_write = (!key.translucent) &&
@@ -332,7 +338,15 @@ void TrenchRenderQueueFlush(TrenchRenderQueue *q, const TrenchRenderPassTable *p
         q->stats.drawn++;
     }
 
-    if (depth_test_disabled)
+    if (prev_depth_test)
         glEnable(GL_DEPTH_TEST);
-    glDepthMask(GL_TRUE);
+    else
+        glDisable(GL_DEPTH_TEST);
+    glDepthMask(prev_depth_write);
+    if (prev_blend)
+        glEnable(GL_BLEND);
+    else
+        glDisable(GL_BLEND);
+    /* Leave raylib's own blend bookkeeping consistent with the restored GL state. */
+    rlSetBlendMode(RL_BLEND_ALPHA);
 }

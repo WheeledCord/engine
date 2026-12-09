@@ -1,7 +1,7 @@
 # Tools
 
 `check_core_dependencies.py` keeps core's includes inside core, raylib and the system, and keeps the
-runtime out of the authoring tools: only `model_import`, `file_dialog`, `ui_browser`, `sprite_bake`
+runtime out of the authoring tools: only `model_import`, `file_dialog`, `sprite_bake`
 and `uv_bake` may include each other or vendor/ufbx and vendor/tinyfiledialogs. The build runs it
 before compiling anything.
 
@@ -15,7 +15,7 @@ They are the whole of a project's build: `engine-new` starts one, `engine-build`
 finds the SDK, and produces a static binary with the project's content and the engine's runtime data
 beside it.
 
-`write_script_api.py` writes Markdown and JSON from the script binding table. Run
-`make script-api` to create both in `build/core/`; `make sdk` packages them under
-`share/engine/docs/`. This keeps the runtime bindings, both script frontends, and their reference
-on one contract.
+`write_script_api.py` writes Markdown and JSON from the `s7_define_function` registrations in
+`gameplay/script/script_mealy.c` and the generated schema constants. Run `make script-api` to
+create both in the build directory; `make sdk` packages them under `share/engine/docs/`. The
+registrations are the one contract for the runtime bindings and their reference.

@@ -37,11 +37,26 @@ typedef struct CoreRigFile
  *
  * Rest and pose matrices are converted to raylib Transforms with MatrixDecompose, so bindPose and
  * every clip's framePoses are ready for RigInit and Actor without further conversion.
+ *
+ * A path ending in ".rig_c" loads the compiled container (core/bin_assets.h) directly. A path
+ * ending in ".rig" first tries its sibling "<stem>.rig_c" and only falls back to the .rig parser
+ * when that file is missing or fails validation, so a baked rig loads with zero text/half parsing.
  * @param rig Destination; overwritten. Zeroed when this returns false.
  * @param path Passed through CoreReadData: absolute, working-directory-relative, or data-root-relative.
- * @return True on success. False when the file is missing, truncated, not a RIGB file, or declares
- * more bones than CORE_BONE_CAPACITY. */
+ * @return True on success. False when the file is missing, truncated, not a RIGB/RIGC file, or
+ * declares more bones than CORE_BONE_CAPACITY. */
 bool CoreRigFileLoad(CoreRigFile *rig, const char *path);
+
+/** @brief Writes a rig as a compiled .rig_c container (TrenchRigCWrite), the float32 counterpart of
+ * the half-float .rig format, validated before a single byte reaches disk.
+ *
+ * Transforms are recomposed to matrices and stored as their top three rows; clips tile the pose
+ * section in array order. Headless: standard C stdio through CoreAtomicBegin/Commit only.
+ * @param path Destination file; overwritten atomically only after the whole file reaches disk.
+ * @param rig Rig to compile; borrowed, never modified.
+ * @return True on success. False on invalid data (no bones, more than CORE_BONE_CAPACITY, a clip
+ * whose frames or bone count disagree, out-of-range vertex bone indices) or a write failure. */
+bool CoreRigFileSaveCompiled(const char *path, const CoreRigFile *rig);
 
 /** @brief Releases everything a CoreRigFileLoad call allocated.
  * @param rig Rig to release; NULL and an already-zeroed rig are both accepted.

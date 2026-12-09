@@ -5,6 +5,7 @@
 #ifndef GAMEPLAY_SCRIPT_MEALY_H
 #define GAMEPLAY_SCRIPT_MEALY_H
 
+#include "core/canvas.h"
 #include "core/mealy_tick.h"
 
 #ifdef __cplusplus
@@ -22,6 +23,10 @@ typedef struct TrenchScriptMealy TrenchScriptMealy;
    constants (or defines them directly when the .scm cannot be resolved), and creates the game
    environment callbacks resolve against. Returns NULL only on allocation/interpreter failure. */
 TrenchScriptMealy *TrenchScriptMealyOpen(TrenchWorld *world);
+
+/* Optional: attaches a skinless TrenchCanvas so game scripts can build auto-layout HUD/menu
+   trees and query hover/active/click states headlessly from s7 Scheme. */
+void TrenchScriptMealyBindCanvas(TrenchScriptMealy *sm, TrenchCanvas *canvas);
 
 /* Detaches the world handler and frees the interpreter and the instance. */
 void TrenchScriptMealyClose(TrenchScriptMealy *sm);

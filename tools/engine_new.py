@@ -45,76 +45,91 @@ EngineApplication EngineApplicationMain(int argc, char **argv)
 }
 '''
 
-SCHEME_MAIN = '''#include "gameplay/script/script_s7.h"
+SCHEME_MAIN = '''#include "core/engine.h"
+#include "core/mealy_tick.h"
+#include "gameplay/script/script_mealy.h"
 
-static ScriptHost host;
-
-static bool Init(GameplayRuntime *runtime)
+typedef struct Game
 {
-    if (!ScriptHostInit(&host, &runtime->world) || !ScriptS7Open(&host))
+    TrenchWorld world;
+    TrenchScriptMealy *script;
+} Game;
+
+static bool Init(void *context)
+{
+    Game *game = context;
+    trench_world_init(&game->world);
+    game->script = TrenchScriptMealyOpen(&game->world);
+    if (!game->script)
         return false;
-    return ScriptS7Load(&host, "%(name)s.scm");
+    /* engine-build copies the declared script beside the binary, so it loads by its own name. */
+    return TrenchScriptMealyLoad(game->script, "main.scm");
 }
 
-static bool Update(GameplayRuntime *runtime, double dt, const EngineInput *input)
+static bool Update(void *context, double dt, const EngineInput *input)
 {
-    (void)runtime;
-    ScriptS7Repl(&host); // anything typed at the terminal, against the running world
-    ScriptHostStep(&host, (float)dt); // timers, movers and the rest of what scripts made
+    Game *game = context;
+    TrenchInputCmd cmd = {0};
+    cmd.tick = game->world.tick;
+    cmd.move_x_q10 = (input->down[KEY_D] ? 1024 : 0) - (input->down[KEY_A] ? 1024 : 0);
+    trench_world_step(&game->world, &cmd, 1, (uint32_t)(dt * 1024.0));
     return !input->pressed[KEY_ESCAPE];
 }
 
-static void BeforeDraw(GameplayRuntime *runtime, float alpha)
+static void Draw(void *context, float alpha)
 {
-    (void)runtime;
-    ScriptHostSetAlpha(&host, alpha);
+    Game *game = context;
+    (void)alpha;
+    const TrenchBodyTable *bodies = &game->world.bodies;
+    for (uint32_t slot = 0; slot < bodies->high_water; slot++)
+    {
+        if (!trench_body_alive(bodies, trench_handle_pack(bodies->gen[slot], slot)))
+            continue;
+        int x = 320 + bodies->col_pos_x[slot] / 1024;
+        int y = 240 + bodies->col_pos_y[slot] / 1024;
+        DrawRectangle(x, y, 16, 16, (Color){102, 191, 255, 255});
+    }
+    DrawText("A and D move. Escape quits.", 16, 16, 20, RAYWHITE);
 }
 
-static void Shutdown(GameplayRuntime *runtime)
+static void Shutdown(void *context)
 {
-    (void)runtime;
-    ScriptS7Close();
-    ScriptHostFree(&host);
+    Game *game = context;
+    if (game->script)
+        TrenchScriptMealyClose(game->script);
 }
 
 EngineApplication EngineApplicationMain(int argc, char **argv)
 {
     (void)argc;
     (void)argv;
-    SetTraceLogLevel(LOG_WARNING); // so the script REPL's prompt is not buried in raylib's startup
-    static GameplayRuntime runtime;
-    GameplayProject project = GameplayProjectDefault();
-    project.config.title = "%(name)s";
-    project.scene = "scenes/start.scene";
-    project.Init = Init;
-    project.Update = Update;
-    project.BeforeDraw = BeforeDraw;
-    project.Shutdown = Shutdown;
-    return GameplayApplication(&runtime, project);
+    static Game game;
+    EngineApplication application = EngineApplicationDefault();
+    application.config.title = "%(name)s";
+    application.config.fixed_dt = 1.0 / 60.0;
+    application.context = &game;
+    application.callbacks.Init = Init;
+    application.callbacks.Update = Update;
+    application.callbacks.Draw = Draw;
+    application.callbacks.Shutdown = Shutdown;
+    return application;
 }
 '''
 
-SCHEME_SCRIPT = '''; %(name)s. Each callback is handed its entity as `self`: (self 'position) reads a property,
-; (self 'think-next!) calls a method, and (set! (self 'position) (vec 0 0)) writes one.
+SCHEME_SCRIPT = '''; %(name)s. The world wakes a body when its next_think_tick comes due; on-body-tick
+; runs row-isolated: (self 'pos_x) reads a column, (set! (self 'pos_x) v) writes one, and
+; spawns/sends inside it become commands applied after the tick.
 
-(define (thing-spawn self)
-  (self 'think-next!))
+(define me (body-spawn! 0 0 0 0))
+(set! (me 'next_think_tick) 1)
 
-(define (thing-think self)
-  (self 'move-world! (vec* (input-vector) (* 200 (dt))))
-  (self 'think-next!))
-
-(define (thing-draw self)
-  (draw-rect (self 'drawn-position) (vec 32 32) (rgba 102 191 255 255)))
-
-(define-entity "thing"
-  '()
-  '(("spawn" "thing-spawn") ("think" "thing-think") ("draw" "thing-draw")))
-'''
-
-SCENE = '''entity "thing" {
-    "position" "320 240"
-}
+(define (on-body-tick self inbox? timer?)
+  ; Move with the player input that came with this tick, then think again next tick.
+  (let ((n (ctx-input-count)))
+    (if (and n (> n 0))
+        (let ((cmd (ctx-input 0)))
+          (set! (self 'pos_x) (+ (self 'pos_x) (list-ref cmd 3))))))
+  (set! (self 'next_think_tick) (+ (world-tick) 1)))
 '''
 
 
@@ -130,7 +145,7 @@ def main():
     if directory.exists() and any(directory.iterdir()):
         sys.exit(f'engine-new: {directory} is not empty')
     (directory / 'src').mkdir(parents=True, exist_ok=True)
-    for content in ('assets', 'scenes', 'shaders'):
+    for content in ('assets', 'shaders'):
         (directory / content).mkdir(exist_ok=True)
 
     manifest = [f'name {name}',
@@ -139,10 +154,12 @@ def main():
                 '#   engine >= 0.1.0        a floor',
                 '#   engine 0.1.0-ad0546a   exactly that build']
     if args.language == 'scheme':
+        (directory / 'scripts').mkdir(exist_ok=True)
         (directory / 'src' / 'main.c').write_text(SCHEME_MAIN % {'name': name})
-        (directory / f'{name}.scm').write_text(SCHEME_SCRIPT % {'name': name})
-        (directory / 'scenes' / 'start.scene').write_text(SCENE)
-        manifest += ['', 'source src/*.c', f'script {name}.scm', 'scenes scenes']
+        (directory / 'scripts' / 'main.scm').write_text(SCHEME_SCRIPT % {'name': name})
+        manifest += ['', '# The renderer runs the window; the script module is headless s7 over the sim.',
+                     'module render', 'module script',
+                     'source src/*.c', 'script scripts/main.scm']
     else:
         (directory / 'src' / 'main.c').write_text(C_MAIN % {'name': name})
         manifest += ['', 'source src/*.c']

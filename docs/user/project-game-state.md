@@ -1,64 +1,80 @@
 # Project game state and systems
 
-The engine owns the application loop. Your game owns its state: rules, score, current level, transient entities, and persistence. Put that state behind the `EngineApplication.context` pointer (or `GameplayProject.context` if using the gameplay adapter), rather than in a global or an engine singleton.
+The engine owns the application loop. Your game owns its state: rules, score, current level, transient simulation rows, and persistence. Put that state behind the `EngineApplication.context` pointer, rather than in a global or an engine singleton.
 
-This complete small arena pattern shows the intended boundary. It uses a collision-query world to find pickups, but the project decides what collection means.
+This complete small arena pattern shows the intended boundary. It steps the fixed-tick simulation world, uses a collision-query world to find pickups, and lays out its HUD headlessly — but the project decides what collection, pausing and drawing mean.
 
 ```c
 typedef struct ArenaState {
-    GameplayWorld entities;          /* transient actors for this session */
-    Collision2DWorld queries;        /* transient index, rebuilt from actors */
+    TrenchWorld world;               /* transient simulation rows for this session */
+    Collision2DWorld queries;        /* transient index, rebuilt from rows */
     CoreCamera2D camera;
+    TrenchCanvas *canvas;            /* headless HUD layout and pointer routing */
     int score;
     bool paused;
-    char savePath[256];              /* persistent-data boundary, not entity state */
+    char savePath[256];              /* persistent-data boundary, not row state */
 } ArenaState;
 
 static bool ArenaInit(void *context) {
     ArenaState *game = context;
     *game = (ArenaState){.camera = CoreCamera2DDefault()};
-    return GameplayWorldInit(&game->entities, (GameplayWorldConfig){128, 1.0 / 60.0}) &&
-           Collision2DWorldInit(&game->queries, 128, 64.0f) && ArenaSpawnRound(game);
+    trench_world_init(&game->world);
+    game->canvas = CanvasCreate(0);
+    return game->canvas && Collision2DWorldInit(&game->queries, 128, 64.0f) &&
+           ArenaSpawnRound(game);
 }
 
 static bool ArenaUpdate(void *context, double dt, const EngineInput *input) {
     ArenaState *game = context;
     if (input->pressed[KEY_R]) ArenaResetRound(game);       /* destroys only transient round data */
     if (game->paused) return true;
-    ArenaMoveActors(game, dt, input);                       /* updates Collision2DWorldSetShape */
+    TrenchInputCmd cmd = {0};
+    cmd.tick = game->world.tick;
+    cmd.move_x_q10 = (input->down[KEY_D] ? 1024 : 0) - (input->down[KEY_A] ? 1024 : 0);
+    trench_world_step(&game->world, &cmd, 1, (uint32_t)(dt * 1024.0));
+    ArenaSyncCollisionProxies(game);                        /* updates Collision2DWorldSetShape */
     Collision2DHit collected[8];
     int count = Collision2DQueryCircle(&game->queries, ArenaPlayerPosition(game), 12,
                                        LAYER_PICKUP, collected, 8);
     for (int i = 0; i < count; i++) ArenaCollectPickup(game, collected[i].user, &game->score);
-    GameplayWorldStepInput(&game->entities, input);
     CoreCamera2DFollow(&game->camera, ArenaPlayerPosition(game), (float)dt);
     return true;
 }
 ```
 
-Attach `ArenaState` as the application context. `BuildUi` runs before updates, so its capture result prevents UI clicks and typing from reaching `ArenaUpdate`; keep UI policy there, not in entity callbacks.
+Attach `ArenaState` as the application context. `CaptureInput` runs once per rendered frame with the raw input, before updates: lay out the HUD in the canvas, act on its pointer answers, and report what the interface consumed so those clicks never reach `ArenaUpdate`. Keep interface policy there, not in simulation handlers.
 
 ```c
-static void ArenaBuildUi(void *context, UiContext *ui) {
+static EngineInputCapture ArenaCaptureInput(void *context, const EngineInput *frame) {
     ArenaState *game = context;
-    UiLabel(ui, (UiRect){12, 12, 180, 24}, TextFormat("Score: %d", game->score));
-    if (UiButton(ui, (UiRect){12, 44, 120, 28}, "Pause")) game->paused = !game->paused;
+    CanvasId pause = CanvasHashStr("pause");
+    CanvasBegin(game->canvas, (float)GetScreenWidth(), (float)GetScreenHeight(),
+                (CanvasInput){.mouseX = frame->mousePosition.x, .mouseY = frame->mousePosition.y,
+                              .mouseDown = frame->mouseDown[MOUSE_BUTTON_LEFT],
+                              .mousePressed = frame->mousePressed[MOUSE_BUTTON_LEFT],
+                              .mouseReleased = frame->mouseReleased[MOUSE_BUTTON_LEFT]});
+    CanvasBoxBegin(game->canvas, pause, (CanvasStyle){.width = 120, .height = 28});
+    CanvasBoxEnd(game->canvas);
+    CanvasEnd(game->canvas);
+    if (CanvasClicked(game->canvas, pause)) game->paused = !game->paused;
+    return (EngineInputCapture){.mouse = CanvasCapturesMouse(game->canvas)};
 }
 
 EngineApplication app = EngineApplicationDefault();
 app.context = &arena;
 app.callbacks = (EngineProject){.Init = ArenaInit, .Update = ArenaUpdate,
                                 .Draw = ArenaDraw, .Shutdown = ArenaShutdown};
-app.ui = &ui;
-app.BuildUi = ArenaBuildUi;
+app.CaptureInput = ArenaCaptureInput;
 ```
 
-Treat a save file as a deliberate boundary. Serialize durable facts such as level identifier, score, unlocked items, and player checkpoint. On load, validate the file, set those facts, then call the same round-spawn function used for a reset. Do not serialize raw entity addresses, `Collision2DHandle` values, queued UI state, or the spatial hash; all are transient implementation details.
+`Draw` renders the world's columns and then draws custom art over the canvas rectangles (`CanvasGetRect`, `CanvasGetClip`); the canvas itself draws nothing. `Shutdown` frees the canvas and the collision world; the world is caller-owned storage with no heap of its own.
+
+Treat a save file as a deliberate boundary. Serialize durable facts such as level identifier, score, unlocked items, and player checkpoint. On load, validate the file, set those facts, then call the same round-spawn function used for a reset. Do not serialize raw row addresses, packed handles, canvas ids, or the spatial hash; all are transient implementation details. A networked game replicates the world itself through `core/mealy_net.h` snapshots instead — see [networking](networking.md).
 
 ```text
 load durable facts -> validate -> ArenaSpawnRound -> register collision proxies
-reset round        -> clear actors -> ArenaSpawnRound -> preserve score if rules say so
-shutdown           -> save durable facts -> Collision2DWorldFree -> GameplayWorldFree
+reset round        -> destroy rows -> ArenaSpawnRound -> preserve score if rules say so
+shutdown           -> save durable facts -> Collision2DWorldFree -> CanvasDestroy
 ```
 
-The integration test at `tests/integration/gameplay/main.c` exercises the associated entity/system, input-capture, camera, and query contracts. This is intentionally a documented pattern instead of a bundled game project: games belong outside the engine repository.
+The headless suite at `tests/headless_sim/main.c` exercises the world, canvas and font contracts this pattern relies on. This is intentionally a documented pattern instead of a bundled game project: games belong outside the engine repository.

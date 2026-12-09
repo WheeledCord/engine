@@ -29,15 +29,12 @@ typedef struct EngineProject
     void (*Draw)(void *context, float alpha);                           /* inside BeginDrawing/EndDrawing */
     void (*Shutdown)(void *context); /* also called after partially failed Init */
 } EngineProject;
-struct UiContext;
 typedef struct EngineApplication
 {
     EngineConfig config;
     EngineProject callbacks;
     void *context;
     Color clearColor;
-    struct UiContext *ui; // Optional; a zero-initialised context gets the default theme.
-    void (*BuildUi)(void *context, struct UiContext *ui); // Once before updates; drawing is deferred.
     EngineInputCapture (*CaptureInput)(void *context, const EngineInput *frame); // Extra project routing.
     bool (*NeedsContinuousFrames)(void *context); // Optional; true keeps idleFps from taking effect.
 } EngineApplication;
