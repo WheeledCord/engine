@@ -4340,11 +4340,20 @@ static bool local_strncmp(const char *s1, const char *s2, size_t n) /* not strnc
 #if ((!s7_Aligned) && (defined(__x86_64__) || defined(__i386__)))   /* unaligned accesses are safe on i386 hardware, sez everyone */
   if (n >= 8)
     {
+      /* Trench patch #2 (see PATCHES.md): memcpy each block into aligned locals instead of
+         casting the char pointers to s7_int* and dereferencing. String bodies are not
+         guaranteed 8-byte aligned, and the direct dereference is undefined behavior that
+         UBSan reports even though x86 tolerates it. */
       size_t n8 = n >> 3;
-      s7_int *is1 = (s7_int *)s1, *is2 = (s7_int *)s2;
-      do {if (*is1++ != *is2++) return(false);} while (--n8 > 0); /* in tbig Loop_4 is slower? */
-      s1 = (const char *)is1;
-      s2 = (const char *)is2;
+      do
+        {
+          s7_int i1, i2;
+          memcpy(&i1, s1, sizeof(s7_int));
+          memcpy(&i2, s2, sizeof(s7_int));
+          if (i1 != i2) return(false);
+          s1 += sizeof(s7_int);
+          s2 += sizeof(s7_int);
+        } while (--n8 > 0); /* in tbig Loop_4 is slower? */
       n &= 7;
     }
 #endif

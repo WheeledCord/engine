@@ -8,6 +8,7 @@ Writes a manifest, a source file that runs, and the directories a game keeps its
 project knows nothing about where the engine is; engine-build finds that."""
 import argparse
 import pathlib
+import re
 import sys
 
 C_MAIN = '''#include "core/engine.h"
@@ -142,6 +143,12 @@ def main():
 
     directory = args.directory
     name = args.name or directory.resolve().name
+    # The name lands in a C string literal, a manifest line and a binary path: anything outside
+    # this set (quotes, backslashes, whitespace, newlines) would break one of them.
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', name):
+        sys.exit(f'engine-new: {name!r} is not a usable name (letters, digits, _ and - only)')
+    if directory.is_file():
+        sys.exit(f'engine-new: {directory} is a file, not a project directory')
     if directory.exists() and any(directory.iterdir()):
         sys.exit(f'engine-new: {directory} is not empty')
     (directory / 'src').mkdir(parents=True, exist_ok=True)

@@ -12,7 +12,7 @@
 // then the curl of a vector potential built from three offset noise fields. ------------------------
 static float CoreParticleNoiseHash(int x, int y, int z)
 {
-    unsigned n = (unsigned)(x * 73856093) ^ (unsigned)(y * 19349663) ^ (unsigned)(z * 83492791);
+    unsigned n = ((unsigned)x * 73856093u) ^ ((unsigned)y * 19349663u) ^ ((unsigned)z * 83492791u);
     n = (n ^ (n >> 13)) * 1274126177u;
     return (n & 0x7FFFFF) * (1.0f / 8388607.0f);
 }
@@ -110,7 +110,7 @@ void CoreParticlesUpdate(CoreParticles *pool, float dt, CoreParticleStepFn step,
         p->velocity.x += (p->anchor.x - p->position.x) * p->pull.x * dt;
         p->velocity.y += (p->anchor.y - p->position.y) * p->pull.y * dt;
         p->velocity.z += (p->anchor.z - p->position.z) * p->pull.z * dt;
-        p->rotation += p->rotationSpeed * (1.0f + p->spinUp * p->age / p->life) * dt;
+        p->rotation += p->rotationSpeed * (1.0f + p->spinUp * (p->life > 0.0f ? p->age / p->life : 1.0f)) * dt;
         Vector3 previous = p->position;
         p->position = Vector3Add(p->position, Vector3Scale(p->velocity, dt));
         if (step && !step(p, previous, dt, user))
@@ -127,7 +127,7 @@ static void CoreParticleDrawOne(const CoreParticle *p, Camera camera, CorePartic
 {
     if (p->blend != pass)
         return;
-    float t = p->age / p->life;
+    float t = p->life > 0.0f ? p->age / p->life : 1.0f;
     float sz = Lerp(p->size0, p->size1, t);
     float aspect = p->texture.height ? fabsf((float)p->texture.width / (float)p->texture.height) : 1.0f;
     CoreParticleLook out;
@@ -146,6 +146,7 @@ void CoreParticlesDraw(const CoreParticles *pool, Camera camera, CoreParticleLoo
 {
     if (!pool)
         return;
+    rlDrawRenderBatchActive(); // flush prior geometry under the old depth state before masking writes
     rlDisableDepthMask(); // depth-test, don't depth-write: particles don't occlude each other
     BeginBlendMode(BLEND_ALPHA);
     for (int i = 0; i < pool->count; i++)

@@ -42,3 +42,24 @@ mapper used by `hash_loc` for both insertion and rehash).
 **Compatibility:** lookups are unchanged in result. `hash_equal`'s symbol branch compares symbols
 with `eq?` (cell identity), which for interned symbols is exactly name equality, so moving the
 bucket to a name-derived location does not change which entry a lookup finds.
+
+## 2. Aligned block compare in `local_strncmp`
+
+**Where:** `local_strncmp`, the `#if ((!s7_Aligned) && (defined(__x86_64__) || defined(__i386__)))`
+fast path (search for `local_strncmp`).
+
+**What:** the 8-byte-at-a-time comparison no longer casts the `const char *` arguments to
+`s7_int *` and dereferences them. Each block is `memcpy`'d into an aligned `s7_int` local and the
+locals are compared; the pointers advance by `sizeof(s7_int)` bytes. The byte-at-a-time tail is
+unchanged.
+
+**Why:** s7 string bodies live inside malloc'd cells and are not guaranteed 8-byte aligned, so
+the original `*(s7_int *)s1` dereference is a misaligned load — undefined behavior per the C
+standard even though x86 hardware tolerates it. Under `-fsanitize=undefined` every long string
+comparison reported a `load of misaligned address` runtime error. `memcpy` into aligned locals
+expresses the same word-sized compare without the UB; compilers fold it into the same single
+load-and-compare on x86, so there is no measurable cost.
+
+**Compatibility:** identical results for all inputs, including embedded NULs (the compare is
+still over exactly `n` bytes, never stopping at a NUL). Only active when `s7_Aligned` is 0 on
+x86, exactly as before.

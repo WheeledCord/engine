@@ -33,6 +33,32 @@ CoreRayHit CoreCollision3DRay(const CoreCollision3D *collision, Ray ray, float m
             continue;
         for (int mi = 0; mi < entry->model->meshCount; mi++)
         {
+            /* Broadphase: GetMeshBoundingBox is mesh-local, so transform its eight corners into
+               world space before testing the ray against it. GetRayCollisionMesh walks every
+               triangle; a box the ray cannot reach saves that walk. */
+            BoundingBox local = GetMeshBoundingBox(entry->model->meshes[mi]);
+            const Vector3 corner[8] = {
+                {local.min.x, local.min.y, local.min.z}, {local.max.x, local.min.y, local.min.z},
+                {local.min.x, local.max.y, local.min.z}, {local.max.x, local.max.y, local.min.z},
+                {local.min.x, local.min.y, local.max.z}, {local.max.x, local.min.y, local.max.z},
+                {local.min.x, local.max.y, local.max.z}, {local.max.x, local.max.y, local.max.z}};
+            BoundingBox world = {Vector3Transform(corner[0], entry->model->transform),
+                                 Vector3Transform(corner[0], entry->model->transform)};
+            for (int ci = 1; ci < 8; ci++)
+            {
+                Vector3 p = Vector3Transform(corner[ci], entry->model->transform);
+                world.min = Vector3Min(world.min, p);
+                world.max = Vector3Max(world.max, p);
+            }
+            /* GetRayCollisionBox reports a negative distance when the origin is inside the box;
+               that ray can still hit the mesh, so accept it separately. The box distance is a
+               lower bound on any mesh hit, so a box farther than the best hit so far is skipped. */
+            bool inside = ray.position.x > world.min.x && ray.position.x < world.max.x &&
+                          ray.position.y > world.min.y && ray.position.y < world.max.y &&
+                          ray.position.z > world.min.z && ray.position.z < world.max.z;
+            RayCollision boxHit = GetRayCollisionBox(ray, world);
+            if (!inside && (!boxHit.hit || boxHit.distance > best.distance))
+                continue;
             RayCollision hit = GetRayCollisionMesh(ray, entry->model->meshes[mi], entry->model->transform);
             if (hit.hit && hit.distance > 0 && hit.distance < best.distance)
             {

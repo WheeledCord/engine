@@ -368,10 +368,12 @@ void CoreFontDrawNineSlice(const CoreFont *font, Texture2D tex, Rectangle src, i
         return;
     if (tex.id == 0)
     {
-        /* No texture of its own: a white nine-slice from the font atlas, which collapses to a
-           single solid quad because the white source is one degenerate texel. */
-        tex = font->atlas;
-        src = font->whiteRec;
+        /* No texture of its own: one solid quad from the font atlas's white texel. The patch
+           guards below require a nonzero source, which the degenerate white rect deliberately
+           is not, so this path draws and returns before them. */
+        if (font->atlas.id && dst.width > 0 && dst.height > 0)
+            DrawTexturePro(font->atlas, font->whiteRec, dst, (Vector2){0, 0}, 0.0f, tint);
+        return;
     }
     if (!tex.id || src.width <= 0 || src.height <= 0 || dst.width <= 0 || dst.height <= 0)
         return;

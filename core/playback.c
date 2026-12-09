@@ -11,6 +11,10 @@ static double Position(CoreClip clip, double elapsed)
     if (clip.frameCount < 1 || !(clip.fps > 0) || !(elapsed > 0))
         return 0;
     double at = elapsed * (double)clip.fps;
+    /* +Inf elapsed (or an overflowing product) must not reach fmod: fmod(Inf, n) is NaN and
+       (int)NaN is undefined. A looping clip restarts; a once clip holds its last frame. */
+    if (!isfinite(at))
+        return clip.loop ? 0 : (double)(clip.frameCount - 1);
     if (clip.loop)
         return fmod(at, (double)clip.frameCount);
     return at > clip.frameCount - 1 ? clip.frameCount - 1 : at;

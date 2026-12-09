@@ -7,6 +7,7 @@
    transport, net_clock.h timing, generated table codecs -- no raylib, no GL. */
 #include "core/mealy_net.h"
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 static TrenchWorld s_empty; /* zero baseline for FULL snapshots */
 static unsigned char s_scratch[MEALY_MAX_CHUNKS * MEALY_CHUNK_PAYLOAD];
@@ -51,7 +52,13 @@ static void SendFull(MealyNet *net, CoreNetPeer peer) { /* zero-base FULL: every
     TrenchBitWriter bw;
     trench_bw_init(&bw, s_scratch, sizeof s_scratch); trench_bw_put_bits(&bw, net->world->tick, 32u);
     if (!trench_body_write_delta(&s_empty.bodies, &net->world->bodies, &bw) || !trench_renderable_write_delta(&s_empty.renderables, &net->world->renderables, &bw) ||
-        !trench_iso_actor_write_delta(&s_empty.iso_actors, &net->world->iso_actors, &bw) || bw.overflow) return;
+        !trench_iso_actor_write_delta(&s_empty.iso_actors, &net->world->iso_actors, &bw) || bw.overflow) {
+        /* A world too big for the scratch can never be sent. Drop the client cleanly instead of
+           leaving it BUILDING until timeout with no diagnostic. Headless: stdio, not TraceLog. */
+        fprintf(stderr, "MealyNet: FULL snapshot exceeds %zu bytes; dropping client\n", sizeof s_scratch);
+        CoreNetDisconnect(&net->ep, peer, false);
+        return;
+    }
     SendChunks(net, peer, MEALY_MSG_WORLD_FULL_CHUNK, net->world->tick, MEALY_BASE_NONE, s_scratch, trench_bw_bytes_written(&bw), true);
 }
 static void SendWelcome(MealyNet *net, CoreNetPeer peer, uint8_t refusal, uint16_t player_id) {
@@ -136,8 +143,13 @@ static void ServerSend(MealyNet *net) {
 static void ClientWelcome(MealyNet *net, CoreNetReader *r) {
     uint8_t refusal; uint32_t tick, seed, hash;
     if (!CoreNetReadU8(r, &refusal) || !CoreNetReadU16(r, &net->player_id) || !CoreNetReadU32(r, &tick) || !CoreNetReadU32(r, &seed) || !CoreNetReadU32(r, &hash)) return;
-    if (refusal != MEALY_REFUSE_NONE || hash != net->schema_hash) { net->state = MEALY_CLIENT_FAILED; CoreNetDisconnect(&net->ep, net->peer, false); return; }
-    net->state = MEALY_CLIENT_BUILDING;
+    net->seed = seed;
+    /* A client that declares a world_seed refuses a server whose seed differs: the deterministic
+       sim would diverge. Seed 0 means the client does not care. */
+    if (refusal != MEALY_REFUSE_NONE || hash != net->schema_hash ||
+        (net->cfg.world_seed != 0u && seed != net->cfg.world_seed)) { net->state = MEALY_CLIENT_FAILED; CoreNetDisconnect(&net->ep, net->peer, false); return; }
+    /* Only a connecting client advances: a duplicate WELCOME must not tear down live state. */
+    if (net->state == MEALY_CLIENT_CONNECTING) net->state = MEALY_CLIENT_BUILDING;
 }
 static void ClientApply(MealyNet *net) {
     MealyAssembly *a = &net->asm_;
@@ -168,10 +180,11 @@ static void ClientChunk(MealyNet *net, uint8_t type, CoreNetReader *r) {
     uint32_t tick, base; uint16_t index, count, len;
     if (!CoreNetReadU32(r, &tick) || !CoreNetReadU32(r, &base) || !CoreNetReadU16(r, &index) || !CoreNetReadU16(r, &count) || !CoreNetReadU16(r, &len)) return;
     if (len > MEALY_CHUNK_PAYLOAD || count == 0u || count > MEALY_MAX_CHUNKS || index >= count || r->size - r->at != len) return;
+    if (index + 1u < count && len != MEALY_CHUNK_PAYLOAD) return; /* a short non-final chunk would leave zero holes in the blob */
     MealyAssembly *a = &net->asm_;
     if (a->count != 0u) {
         if ((int32_t)(tick - a->tick) < 0) return; /* stale chunk of an abandoned snapshot */
-        if (tick != a->tick || type != a->kind || base != a->base) memset(a, 0, sizeof *a); /* newer wins */
+        if (tick != a->tick || type != a->kind || base != a->base || count != a->count) memset(a, 0, sizeof *a); /* newer wins */
     }
     if (a->count == 0u) { a->tick = tick; a->base = base; a->kind = type; a->count = count; }
     memcpy(a->data + (size_t)index * MEALY_CHUNK_PAYLOAD, r->data + r->at, len);
@@ -258,10 +271,22 @@ void MealyNetStep(MealyNet *net, double dt) {
         if (net->state != MEALY_CLIENT_FAILED && now - net->last_seen > MEALY_TIMEOUT) net->state = MEALY_CLIENT_FAILED;
     }
 }
+/* ENet's graceful disconnect needs outgoing service to deliver the goodbye and hear the peer's
+   ack; closing right after would leave the peer to learn of the leave only by timeout. */
+static void LeaveFlush(CoreNetEndpoint *ep) {
+    if (!ep->initialized)
+        return;
+    double deadline = CoreNetClockNow() + 0.1;
+    CoreNetEvent ev;
+    CoreNetFlush(ep);
+    while (CoreNetClockNow() < deadline)
+        if (CoreNetPoll(ep, 1, &ev)) CoreNetEventFree(&ev);
+}
 void MealyNetLeave(MealyNet *net) {
     if (!net) return;
     if (net->is_server) { for (uint32_t i = 0; i < MEALY_ACTORS; i++) if (net->actors[i].status != MEALY_ACTOR_OFF) CoreNetDisconnect(&net->ep, net->actors[i].peer, false); }
     else if (net->peer != CORE_NET_PEER_NONE) CoreNetDisconnect(&net->ep, net->peer, false);
+    LeaveFlush(&net->ep);
     CoreNetClose(&net->ep);
 }
 double MealyNetRenderTick(const MealyNet *net) { return net ? CoreNetInterpolatorRenderTick(&net->interp) : 0.0; }

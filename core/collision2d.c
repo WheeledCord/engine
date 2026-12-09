@@ -191,7 +191,12 @@ static bool SweepCircleAabb(Vector2 c, float r, Vector2 d, Collision2DShape targ
     if (CircleAabb(c, r, b))
     {
         *fraction = 0;
-        *normal = (Vector2){0, 0};
+        /* Push-out normal, like the circle-circle overlap case: away from the closest point on
+           the box, so resolving the overlap moves the circle out instead of along a zero vector. */
+        Vector2 closest = {c.x < b.min.x ? b.min.x : (c.x > b.max.x ? b.max.x : c.x),
+                           c.y < b.min.y ? b.min.y : (c.y > b.max.y ? b.max.y : c.y)};
+        Vector2 offset = Vector2Subtract(c, closest);
+        *normal = Vector2LengthSqr(offset) > 0 ? Vector2Normalize(offset) : (Vector2){0, -1};
         return true;
     }
     float best = FLT_MAX;
@@ -234,7 +239,10 @@ bool Collision2DSweepCircle(Collision2DWorld *w, Vector2 c, float r, Vector2 d, 
     Collision2DAabb swept = Bounds((Collision2DShape){COLLISION2D_CIRCLE,
                                       {c.x+d.x*.5f,c.y+d.y*.5f}, {0, 0}, r + Vector2Length(d)*.5f});
     int count = Collision2DQueryAabb(w, swept, mask, NULL, 0);
-    Collision2DHit *hits = count ? malloc((size_t)count * sizeof *hits) : NULL;
+    /* Sweeps usually touch a handful of proxies: keep those on the stack and only pay for malloc
+       when a query really is broad. */
+    Collision2DHit stack[64];
+    Collision2DHit *hits = count <= 64 ? stack : malloc((size_t)count * sizeof *hits);
     if (count && !hits) return false;
     count = Collision2DQueryAabb(w, swept, mask, hits, count);
     float best = FLT_MAX;
@@ -254,7 +262,7 @@ bool Collision2DSweepCircle(Collision2DWorld *w, Vector2 c, float r, Vector2 d, 
             result.normal = normal;
         }
     }
-    free(hits);
+    if (count > 64) free(hits);
     if (best == FLT_MAX) return false;
     result.fraction = best;
     result.point = Vector2Add(c, Vector2Scale(d, best));

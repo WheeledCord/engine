@@ -116,11 +116,14 @@ void CoreRigFileFree(CoreRigFile *rig)
 {
     if (!rig)
         return;
-    for (int c = 0; c < rig->clipCount; c++)
+    /* Counts are published before their allocations on the load paths, so a failed calloc leaves
+       a nonzero count with a NULL array: guard both before walking. */
+    for (int c = 0; rig->clips && c < rig->clipCount; c++)
     {
         ModelAnimation *anim = &rig->clips[c].animation;
-        for (int f = 0; f < anim->frameCount; f++)
-            free(anim->framePoses[f]);
+        if (anim->framePoses)
+            for (int f = 0; f < anim->frameCount; f++)
+                free(anim->framePoses[f]);
         free(anim->framePoses);
         free(anim->bones);
     }

@@ -31,6 +31,7 @@
 #include "core/rig_file.h"
 #include "core/file.h"
 #include "core/font.h"
+#include "core/shader.h"
 #include "core/waypoints.h"
 #include "gameplay/iso_move.h"
 #include "core/transform.h"
@@ -90,14 +91,19 @@ static void FrameTextureChecks(void)
     if (!FrameUniformsInit(&uniforms, &decl, 1) || !FrameUniformsAdd(&uniforms, shader))
     {
         Check(false, "frame uniform registry accepts a texture declaration");
+        UnloadShader(shader);
         return;
     }
     RenderTexture2D red = LoadRenderTexture(4, 4);
     BeginTextureMode(red);
     ClearBackground(RED);
     EndTextureMode();
-    Texture2D green = LoadTextureFromImage(GenImageColor(4, 4, GREEN));
-    Texture2D blue = LoadTextureFromImage(GenImageColor(4, 4, BLUE));
+    Image greenImage = GenImageColor(4, 4, GREEN);
+    Texture2D green = LoadTextureFromImage(greenImage);
+    UnloadImage(greenImage);
+    Image blueImage = GenImageColor(4, 4, BLUE);
+    Texture2D blue = LoadTextureFromImage(blueImage);
+    UnloadImage(blueImage);
     const void *values[] = {&red.texture};
     RenderTexture2D target = LoadRenderTexture(64, 64);
     Camera camera = {{0, 0, 5}, {0, 0, 0}, {0, 1, 0}, 45, CAMERA_PERSPECTIVE};
@@ -137,6 +143,43 @@ static void FrameTextureChecks(void)
     UnloadRenderTexture(red);
     UnloadTexture(green);
     UnloadTexture(blue);
+    UnloadShader(shader); // UnloadModel frees material maps only; the shader is the caller's
+}
+
+// ---- shader #include expansion is anchored to its own line ---------------------------------------
+static void ShaderIncludeChecks(void)
+{
+    /* A blank line before an #include must not borrow the directive: matching across the newline
+       pasted the include twice, and anything it declares is then redefined and fails to compile. */
+    /* Scratch returns one static buffer: keep the include path in a local copy of its own. */
+    char incPathBuf[256];
+    snprintf(incPathBuf, sizeof incPathBuf, "%s", Scratch("regression_include.glsl"));
+    const char *incPath = incPathBuf;
+    const char *fragPath = Scratch("regression_blank_line.frag");
+    FILE *f = fopen(incPath, "w");
+    Check(f != NULL, "the include fixture opens");
+    if (f)
+    {
+        fputs("float includedHelper(){ return 1.0; }\n", f);
+        fclose(f);
+    }
+    char frag[600];
+    snprintf(frag, sizeof frag,
+             "#version 120\n\n#include \"%s\"\nvoid main(){ gl_FragColor = vec4(includedHelper()); }\n",
+             incPath);
+    f = fopen(fragPath, "w");
+    Check(f != NULL, "the blank-line shader fixture opens");
+    if (f)
+    {
+        fputs(frag, f);
+        fclose(f);
+    }
+    ShaderFile files[1] = {{NULL, fragPath}};
+    Shader shader = {0};
+    Check(CoreLoadShaders(files, 1, &shader), "a blank line before #include expands it exactly once");
+    CoreUnloadShaders(&shader, 1);
+    remove(incPath);
+    remove(fragPath);
 }
 
 static void InputChecks(void)
@@ -522,6 +565,8 @@ static void PlaybackChecks(void)
     Check(CoreClipFrame(once, 1.0) == 3 && CoreClipFrame(once, 50.0) == 3,
           "a clip that does not loop holds its last frame");
     Check(CoreClipFrame(looping, -5.0) == 0, "time before the start reads as the first frame");
+    Check(CoreClipFrame(looping, INFINITY) == 0 && CoreClipFrame(once, INFINITY) == 3,
+          "an infinite elapsed time restarts a loop and holds a once clip, never undefined");
     int from = -1, to = -1;
     float between = -1;
     CoreClipBlend(looping, 0.625, &from, &to, &between);
@@ -1682,6 +1727,17 @@ static void Collision3DChecks(void)
     CoreRayHit moved = CoreCollision3DRay(&world, ray, 100.0f, 2);
     Check(moved.hit && fabsf(moved.distance - 7.0f) < 1e-4f && Vector3Distance(moved.point, (Vector3){0, 0, -2}) < 1e-4f,
           "changing a model's transform in place moves where its entry hits");
+    farModel.transform = MatrixTranslate(0, 0, 3);
+
+    /* Broadphase edges: a ray born inside a model's box still hits its far face (the box test
+       reports a negative distance there), and a ray outside every box is refused outright. */
+    Ray inside = {{0, 0, 0}, {0, 0, -1}};
+    CoreRayHit fromInside = CoreCollision3DRay(&world, inside, 100.0f, 1);
+    Check(fromInside.hit && fabsf(fromInside.distance - 1.0f) < 1e-4f,
+          "a ray starting inside a box still hits the mesh's far face");
+    Ray miss = {{5, 0, 5}, {0, 0, -1}};
+    Check(!CoreCollision3DRay(&world, miss, 100.0f, 1 | 2).hit,
+          "a ray that misses every transformed box hits nothing");
 
     CoreCollision3D full = {0};
     Model fill = LoadModelFromMesh(GenMeshCube(1, 1, 1));
@@ -2656,6 +2712,25 @@ static void CoreFontChecks(void)
     Check(rectPixels > 100, "CoreFontDrawRect fills its rectangle through the white texel");
     Check(slicePixels > 100, "CoreFontDrawNineSlice stretches atlas art into the destination");
     Check(textPixels > 20, "CoreFontDrawText draws UTF-8 glyphs, CJK included");
+
+    /* The textureless nine-slice path: the degenerate white source collapses to one solid quad,
+       which must still fill the destination rather than returning early. */
+    BeginTextureMode(scratch);
+    ClearBackground(BLACK);
+    CoreFontDrawNineSlice(&font, (Texture2D){0}, (Rectangle){0, 0, 0, 0}, 1, 1, 1, 1,
+                          (Rectangle){40, 40, 60, 30}, WHITE);
+    EndTextureMode();
+    Image white = LoadImageFromTexture(scratch.texture);
+    ImageFlipVertical(&white);
+    int whitePixels = 0;
+    for (int y = 40; y < 70; y++)
+        for (int x = 40; x < 100; x++)
+        {
+            Color c = GetImageColor(white, x, y);
+            whitePixels += c.r > 200 && c.g > 200 && c.b > 200;
+        }
+    UnloadImage(white);
+    Check(whitePixels > 1500, "a textureless nine-slice draws a solid white quad");
     CoreFontFree(&font);
 }
 
@@ -2668,6 +2743,7 @@ int main(int argc, char **argv)
     InitWindow(320, 240, "regression");
     scratch = LoadRenderTexture(320, 240);
     FrameTextureChecks();
+    ShaderIncludeChecks();
     InputChecks();
     FileChecks();
     TextureChecks();

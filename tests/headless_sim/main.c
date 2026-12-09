@@ -13,6 +13,7 @@
 #include "core/net_clock.h"
 #include "core/network.h"
 #include "core/rig_file.h"
+#include "core/timer.h"
 #include "core/transform.h"
 #include "core/trench_schema_gen.h"
 #include "core/trench_verified.h"
@@ -274,6 +275,26 @@ static void CanvasHeadlessChecks(void)
     CanvasEnd(c);
     Check(CanvasRectIs(CanvasGetRect(c, panel), 0, 0, 100, 40), "the recovered frame lays out normally");
     CanvasDestroy(c);
+
+    /* Non-finite styles: refused outright, and each paired End still unwinds, so the tree stays
+       balanced and the next sibling lays out normally. */
+    c = CanvasCreate(64 * 1024);
+    Check(c != NULL, "a canvas allocates for the style checks");
+    if (!c)
+        return;
+    CanvasBegin(c, 640, 480, CanvasMouse(0, 0, false, false, false));
+    Check(CanvasBoxBegin(c, panel, (CanvasStyle){.width = 200, .height = 200}), "a parent box opens");
+    Check(!CanvasBoxBegin(c, a, (CanvasStyle){.width = NAN, .height = 10}), "a NaN width is refused");
+    CanvasBoxEnd(c);
+    Check(!CanvasBoxBegin(c, leaf, (CanvasStyle){.width = 10, .height = 10, .scrollY = INFINITY}),
+          "an infinite scroll is refused");
+    CanvasBoxEnd(c);
+    Check(CanvasBoxBegin(c, b, (CanvasStyle){.width = 50, .height = 20}), "the sibling after refused boxes still opens");
+    CanvasBoxEnd(c);
+    CanvasBoxEnd(c);
+    CanvasEnd(c);
+    Check(CanvasRectIs(CanvasGetRect(c, b), 0, 0, 50, 20), "the tree stays balanced after refused styles");
+    CanvasDestroy(c);
 }
 static void FileChecks(void)
 {
@@ -332,6 +353,37 @@ static void NetClockChecks(void)
     Check(CoreNetClockAdvance(&clock, 1.0 / 60.0, 10) == 1, "one sixtieth of a second is one tick");
     Check(CoreNetClockAdvance(&clock, 0.5, 4) == 4, "a stall is capped at the ceiling");
     Check(CoreNetClockNow() >= 0, "monotonic time needs no window");
+
+    /* Tick wrap: uint32 ticks roll over, and a signed difference must read that as forward. */
+    CoreNetInterpolator interp;
+    Check(CoreNetInterpolatorInit(&interp, 60, 20), "an interpolator starts");
+    CoreNetInterpolatorSnapshot(&interp, UINT32_MAX - 1u);
+    CoreNetInterpolatorSnapshot(&interp, 2u);
+    Check(interp.latestTick == 2.0, "a tick that wraps past zero reads as forward progress");
+    CoreNetInterpolatorSnapshot(&interp, UINT32_MAX - 5u);
+    Check(interp.latestTick == 2.0, "a reordered pre-wrap packet does not drag the clock back");
+}
+static void TimerChecks(void)
+{
+    CoreTimer t = {.wait = 1.0f, .left = 1.0f, .running = true};
+    Check(!CoreTimerUpdate(&t, 0.5f), "half a period does not fire");
+    Check(CoreTimerUpdate(&t, 0.5f), "landing exactly on zero fires on that step, not one late");
+    Check(t.running && t.left > 0.0f && t.left <= 1.0f, "a repeating timer reschedules before reporting");
+    /* A stall longer than one period resyncs in a single step: one timeout, not a burst. */
+    t.left = 1.0f;
+    Check(CoreTimerUpdate(&t, 3.5f), "a stall past the period fires once");
+    Check(fabsf(t.left - 0.5f) < 1e-6f, "the resync lands inside the next period");
+    Check(!CoreTimerUpdate(&t, 0.25f), "no backlog burst fires on the following step");
+    /* Poisoned dt is refused without touching the countdown. */
+    float left = t.left;
+    Check(!CoreTimerUpdate(&t, NAN) && t.left == left, "a NaN dt is refused");
+    Check(!CoreTimerUpdate(&t, INFINITY) && t.left == left, "an infinite dt is refused");
+    Check(!CoreTimerUpdate(&t, -1.0f) && t.left == left, "a negative dt is refused");
+    CoreTimer one = {.wait = 0.5f, .left = 0.5f, .oneShot = true, .running = true};
+    Check(CoreTimerUpdate(&one, 0.5f) && !one.running, "a one-shot stops after its timeout");
+    Check(!CoreTimerUpdate(&one, 1.0f), "a stopped one-shot stays stopped");
+    CoreTimer zero = {.wait = 0.0f, .left = 0.0f, .running = true};
+    Check(CoreTimerUpdate(&zero, 0.1f), "a zero-period timer fires without looping forever");
 }
 static void RigChecks(void)
 {
@@ -1989,6 +2041,7 @@ static void MealyNetChecks(void)
     Pump(srv, cli, 240);
     Check(cli->state == MEALY_CLIENT_ACTIVE, "handshake reaches ACTIVE (HELLO/WELCOME/FULL/ACK)");
     Check(cli->player_id == 0u, "the first client is player 0");
+    Check(cli->seed == 1234u, "the client stores the server's world seed from WELCOME");
     Check(NearCurrent(cli, sw) && cli->tick > 0u, "the client replicates the server tick");
     Check(trench_body_alive(&cw->bodies, b0) &&
               cw->bodies.col_pos_x[trench_handle_slot(b0)] == 4096 &&
@@ -2044,9 +2097,11 @@ static void MealyNetChecks(void)
     Pump(srv, cli, 20);
     Check(NearCurrent(cli, sw), "deltas keep the client current after commands");
 
-    /* Torn chunk: a 2-chunk delta with only chunk 0 delivered must never be applied. */
+    /* Torn chunk: a 2-chunk delta with only chunk 0 delivered must never be applied. Chunk 0 is
+       full-size -- a short non-final chunk is refused outright (checked below). */
     uint32_t held = cli->tick;
-    unsigned char torn[8 + MEALY_CHUNK_HEADER + 4];
+    unsigned char torn[8 + MEALY_CHUNK_HEADER + MEALY_CHUNK_PAYLOAD];
+    memset(torn, 0, sizeof torn);
     CoreNetWriter tw = CoreNetWriterBegin(torn, sizeof torn);
     CoreNetWriteU32(&tw, MEALY_MAGIC);
     CoreNetWriteU8(&tw, (uint8_t)MEALY_PROTOCOL);
@@ -2056,14 +2111,86 @@ static void MealyNetChecks(void)
     CoreNetWriteU32(&tw, held);
     CoreNetWriteU16(&tw, 0u); /* chunk_index */
     CoreNetWriteU16(&tw, 2u); /* chunk_count: the second chunk never arrives */
-    CoreNetWriteU16(&tw, 4u);
-    CoreNetWriteU32(&tw, 0u);
-    CoreNetSend(&srv->ep, srv->actors[0].peer, 0, torn, sizeof torn, false);
+    CoreNetWriteU16(&tw, (uint16_t)MEALY_CHUNK_PAYLOAD);
+    CoreNetSend(&srv->ep, srv->actors[0].peer, 0, torn, sizeof torn, true);
     Pump(srv, cli, 4);
     Check(cli->tick == held, "a partial chunk assembly never touches the client world");
     Pump(srv, cli, 60);
     Check(NearCurrent(cli, sw) && cli->state == MEALY_CLIENT_ACTIVE,
           "a later complete delta supersedes the torn one");
+
+    /* Short non-final chunk: chunk 0 of a declared 2-chunk delta carrying only 4 bytes must be
+       refused outright -- accepting it would leave a zero hole in the assembled blob. */
+    unsigned char shortChunk[8 + MEALY_CHUNK_HEADER + 4];
+    CoreNetWriter scw = CoreNetWriterBegin(shortChunk, sizeof shortChunk);
+    CoreNetWriteU32(&scw, MEALY_MAGIC);
+    CoreNetWriteU8(&scw, (uint8_t)MEALY_PROTOCOL);
+    CoreNetWriteU8(&scw, MEALY_MSG_WORLD_DELTA_CHUNK);
+    CoreNetWriteU16(&scw, 0u);
+    CoreNetWriteU32(&scw, sw->tick + 5u);
+    CoreNetWriteU32(&scw, cli->tick);
+    CoreNetWriteU16(&scw, 0u); /* chunk_index */
+    CoreNetWriteU16(&scw, 2u); /* chunk_count */
+    CoreNetWriteU16(&scw, 4u); /* short while not final */
+    CoreNetWriteU32(&scw, 0u);
+    CoreNetSend(&srv->ep, srv->actors[0].peer, 0, shortChunk, sizeof shortChunk, true);
+    Pump(srv, cli, 2);
+    Check(cli->asm_.count == 0u, "a short non-final chunk never starts an assembly");
+    Pump(srv, cli, 60);
+    Check(NearCurrent(cli, sw) && cli->state == MEALY_CLIENT_ACTIVE,
+          "the client stays current after the short chunk");
+
+    /* Mismatched chunk_count mid-assembly: chunk 0 declares 2 chunks, chunk 1 declares 3. The
+       assembly must restart with the new count, not complete the old one with a foreign chunk. */
+    uint32_t heldMismatch = cli->tick;
+    unsigned char mismatch0[8 + MEALY_CHUNK_HEADER + MEALY_CHUNK_PAYLOAD];
+    memset(mismatch0, 0, sizeof mismatch0);
+    CoreNetWriter m0 = CoreNetWriterBegin(mismatch0, sizeof mismatch0);
+    CoreNetWriteU32(&m0, MEALY_MAGIC);
+    CoreNetWriteU8(&m0, (uint8_t)MEALY_PROTOCOL);
+    CoreNetWriteU8(&m0, MEALY_MSG_WORLD_DELTA_CHUNK);
+    CoreNetWriteU16(&m0, 0u);
+    CoreNetWriteU32(&m0, sw->tick + 5u);
+    CoreNetWriteU32(&m0, heldMismatch);
+    CoreNetWriteU16(&m0, 0u); /* chunk_index */
+    CoreNetWriteU16(&m0, 2u); /* chunk_count */
+    CoreNetWriteU16(&m0, (uint16_t)MEALY_CHUNK_PAYLOAD);
+    unsigned char mismatch1[8 + MEALY_CHUNK_HEADER + MEALY_CHUNK_PAYLOAD];
+    memset(mismatch1, 0, sizeof mismatch1);
+    CoreNetWriter m1 = CoreNetWriterBegin(mismatch1, sizeof mismatch1);
+    CoreNetWriteU32(&m1, MEALY_MAGIC);
+    CoreNetWriteU8(&m1, (uint8_t)MEALY_PROTOCOL);
+    CoreNetWriteU8(&m1, MEALY_MSG_WORLD_DELTA_CHUNK);
+    CoreNetWriteU16(&m1, 0u);
+    CoreNetWriteU32(&m1, sw->tick + 5u);
+    CoreNetWriteU32(&m1, heldMismatch);
+    CoreNetWriteU16(&m1, 1u); /* chunk_index */
+    CoreNetWriteU16(&m1, 3u); /* chunk_count disagrees with chunk 0 */
+    CoreNetWriteU16(&m1, (uint16_t)MEALY_CHUNK_PAYLOAD);
+    CoreNetSend(&srv->ep, srv->actors[0].peer, 0, mismatch0, sizeof mismatch0, true);
+    CoreNetSend(&srv->ep, srv->actors[0].peer, 0, mismatch1, sizeof mismatch1, true);
+    Pump(srv, cli, 2);
+    Check(cli->asm_.count == 3u, "a chunk whose count disagrees restarts the assembly");
+    Check(cli->tick == heldMismatch, "the mismatched assembly never applies");
+    Pump(srv, cli, 60);
+    Check(NearCurrent(cli, sw) && cli->state == MEALY_CLIENT_ACTIVE,
+          "a later complete delta supersedes the mismatched one");
+
+    /* A duplicate WELCOME on a live client must not reset its state back to BUILDING. */
+    unsigned char welcome[8 + 15];
+    CoreNetWriter ww = CoreNetWriterBegin(welcome, sizeof welcome);
+    CoreNetWriteU32(&ww, MEALY_MAGIC);
+    CoreNetWriteU8(&ww, (uint8_t)MEALY_PROTOCOL);
+    CoreNetWriteU8(&ww, MEALY_MSG_WELCOME);
+    CoreNetWriteU16(&ww, 0u);
+    CoreNetWriteU8(&ww, MEALY_REFUSE_NONE);
+    CoreNetWriteU16(&ww, 0u); /* same player id */
+    CoreNetWriteU32(&ww, sw->tick);
+    CoreNetWriteU32(&ww, cfg.world_seed);
+    CoreNetWriteU32(&ww, cli->schema_hash);
+    CoreNetSend(&srv->ep, srv->actors[0].peer, 0, welcome, sizeof welcome, true);
+    Pump(srv, cli, 4);
+    Check(cli->state == MEALY_CLIENT_ACTIVE, "a duplicate WELCOME does not reset a live client");
 
     /* Eviction: the server runs >32 ticks ahead with no client ACKs; the acked base evicts and
        the fallback is a reliable zero-base FULL that re-syncs the client. */
@@ -2099,6 +2226,16 @@ static void MealyNetChecks(void)
     MealyNetLeave(cli);
     MealyNetLeave(srv);
 
+    /* Seed gate: a client that declares a different world_seed is refused at WELCOME. */
+    Check(MealyNetHost(srv, sw, &cfg, 0), "seed-gate host opens");
+    MealyConfig seedcfg = cfg;
+    seedcfg.world_seed = 9999u;
+    Check(MealyNetJoin(cli, cw, &seedcfg, "127.0.0.1", MealyNetPort(srv)), "seed-gate join connects");
+    Pump(srv, cli, 120);
+    Check(cli->state == MEALY_CLIENT_FAILED, "a mismatched world_seed refuses the join");
+    MealyNetLeave(cli);
+    MealyNetLeave(srv);
+
 done:
     free(srv);
     free(cli);
@@ -2113,6 +2250,7 @@ int main(void)
     GridChecks();
     TransformChecks();
     NetClockChecks();
+    TimerChecks();
     RigChecks();
     HandleChecks();
     DrawKeyChecks();

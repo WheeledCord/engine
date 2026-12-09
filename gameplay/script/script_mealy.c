@@ -1027,13 +1027,18 @@ static s7_pointer BWorldBodies(s7_scheme *sc, s7_pointer args)
    only rectangles and pointer answers. Mutating calls error when no canvas is bound; queries
    answer neutral values ({0,0,0,0} / #f) so a script can ask before anything is attached. */
 
-/* An id is an integer from canvas-id, or a string/symbol hashed the same way for convenience. */
+/* An id is a positive integer from canvas-id, or a string/symbol hashed the same way for
+   convenience. Zero and negatives are refused: 0 is the implicit root's slot and a negative
+   s7_int would wrap into an unrelated uint32 id. */
 static bool ToCanvasId(s7_scheme *sc, s7_pointer p, CanvasId *out)
 {
     (void)sc;
     if (s7_is_integer(p))
     {
-        *out = (CanvasId)(uint32_t)(uint64_t)s7_integer(p);
+        s7_int v = s7_integer(p);
+        if (v <= 0)
+            return false;
+        *out = (CanvasId)(uint32_t)(uint64_t)v;
         return true;
     }
     if (s7_is_string(p))
@@ -1421,8 +1426,19 @@ TrenchScriptMealy *TrenchScriptMealyOpen(TrenchWorld *world)
     InitSchema(sc, &sm->renderableSchema, trench_renderable_fields, TRENCH_RENDERABLE_FIELD_COUNT);
     InitSchema(sc, &sm->isoActorSchema, trench_iso_actor_fields, TRENCH_ISO_ACTOR_FIELD_COUNT);
 
-    s7_pointer cache[64];
+    /* 7 frontend symbols + every field name of the three kinds + 4 prelude procedures. The
+       counts come from generated schema tables, so check the total against the capacity before
+       caching anything: a grown schema must fail the open, not write past the stack array. */
+    s7_pointer cache[128];
     int n = 0;
+    int need = 7 + (int)sm->bodySchema.count + (int)sm->renderableSchema.count +
+               (int)sm->isoActorSchema.count + 4;
+    if (need > (int)(sizeof cache / sizeof cache[0]))
+    {
+        s7_free(sc);
+        free(sm);
+        return NULL;
+    }
     cache[n++] = sm->errorSym;
     cache[n++] = sm->instanceSym;
     cache[n++] = sm->onBodyTickSym;

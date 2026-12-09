@@ -51,6 +51,7 @@ typedef struct MealyNet {
     TrenchWorld *world; TrenchWorldRing ring;
     MealyActor actors[MEALY_ACTORS]; MealyAssembly asm_; MealyConfig cfg;
     uint32_t schema_hash, tick, cmd_seq; /* tick/cmd_seq: client */
+    uint32_t seed; /* client: the server's world seed, stored from WELCOME */
     uint16_t seq, player_id; uint8_t state; CoreNetPeer peer;
     double connect_time, last_seen, last_ack;
     TrenchInputCmd pending[64]; uint32_t pending_count; /* server: inputs for the next tick */

@@ -98,8 +98,10 @@ void CoreNetInterpolatorSnapshot(CoreNetInterpolator *interp, uint32_t tick)
         interp->rate = 1.0;
         return;
     }
-    /* UDP reorders: a packet that overtook an older one must not drag the clock backwards. */
-    if (incoming > interp->latestTick)
+    /* UDP reorders: a packet that overtook an older one must not drag the clock backwards.
+       Ticks are uint32 and wrap; a signed 32-bit difference reads a wrap as forward progress
+       instead of a giant backwards jump. */
+    if ((int32_t)((uint32_t)incoming - (uint32_t)interp->latestTick) > 0)
         interp->latestTick = incoming;
 }
 

@@ -4,6 +4,7 @@
 
 #include "canvas.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -170,13 +171,23 @@ void CanvasBegin(TrenchCanvas *c, float screenWidth, float screenHeight, CanvasI
     c->begun = true;
 }
 
+/* A NaN or Inf anywhere in a style poisons layout arithmetic and every rect downstream of it;
+   refuse the box outright rather than letting it spread. */
+static bool StyleFinite(CanvasStyle s)
+{
+    return isfinite(s.width) && isfinite(s.height) && isfinite(s.grow) &&
+           isfinite(s.padLeft) && isfinite(s.padTop) && isfinite(s.padRight) && isfinite(s.padBottom) &&
+           isfinite(s.gap) && isfinite(s.scrollX) && isfinite(s.scrollY);
+}
+
 bool CanvasBoxBegin(TrenchCanvas *c, CanvasId id, CanvasStyle style)
 {
     if (!c || !c->begun)
         return false;
     /* Once a subtree has overflowed, skip the rest of it: every matching CanvasBoxEnd unwinds
-       failedDepth instead of touching the tree, so the parent is never corrupted. */
-    if (c->failedDepth > 0 || !ReserveBoxes(c))
+       failedDepth instead of touching the tree, so the parent is never corrupted. A rejected
+       style takes the same path so the caller's paired CanvasBoxEnd stays balanced. */
+    if (!StyleFinite(style) || c->failedDepth > 0 || !ReserveBoxes(c))
     {
         c->failedDepth++;
         return false;

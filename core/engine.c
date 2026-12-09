@@ -136,7 +136,9 @@ int EngineRunApplication(const EngineApplication *application)
         }
         diagnostics.fixedBacklog = accumulator;
         /* Godot main/main.cpp:5086 also lets applications opt into reduced work at rest.
-           Updates retain elapsed time; frame pacing is the only thing this policy changes. */
+           Frame pacing is what this policy changes; with waitWhenIdle the sleep itself is not
+           free either -- the wake-up frame's elapsed time is clamped to max_frame_dt above, so
+           a long idle sleep does not feed a giant dt into Update. */
         int limit = c->targetFps;
         bool idle = now - lastActivity >= 0.25 && application->NeedsContinuousFrames &&
                     !application->NeedsContinuousFrames(context);

@@ -318,6 +318,15 @@ static bool RigDataCheck(const TrenchRigCData *d)
         const TrenchRigCClip *clip = &d->clips[c];
         if ((uint64_t)clip->firstFrame + (uint64_t)clip->frameCount > d->frameCount)
             return false;
+        /* Clips tile the pose section: overlapping intervals would let two clips claim the same
+           frames while the totals still add up. */
+        for (uint32_t o = 0; o < c; o++)
+        {
+            const TrenchRigCClip *other = &d->clips[o];
+            if ((uint64_t)clip->firstFrame < (uint64_t)other->firstFrame + other->frameCount &&
+                (uint64_t)other->firstFrame < (uint64_t)clip->firstFrame + clip->frameCount)
+                return false;
+        }
         frames += clip->frameCount;
     }
     if (frames != d->frameCount)

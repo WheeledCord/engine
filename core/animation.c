@@ -30,8 +30,10 @@ static void Sample(Actor *a, Transform *out)
     CoreClipBlend((CoreClip){anim->frameCount, a->clips[a->clip].fps, a->loop}, a->time, &first,
                   &second, &between);
     Transform x[CORE_BONE_CAPACITY], y[CORE_BONE_CAPACITY];
-    FrameLocal(a, a->clip, first, x);
-    FrameLocal(a, a->clip, second, y);
+    /* A failed conversion leaves its stack Transforms uninitialized: keep the previous pose
+       rather than blending garbage into it. */
+    if (!FrameLocal(a, a->clip, first, x) || !FrameLocal(a, a->clip, second, y))
+        return;
     for (int b = 0; b < a->skeleton.count; b++)
         out[b] = RigTransformBlend(x[b], y[b], between);
 }
