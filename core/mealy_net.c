@@ -11,17 +11,31 @@
 #include <string.h>
 static TrenchWorld s_empty; /* zero baseline for FULL snapshots */
 static unsigned char s_scratch[MEALY_MAX_CHUNKS * MEALY_CHUNK_PAYLOAD];
-/* FNV-1a over the three kinds' field metadata (name/type/id/networked, not offsets): once at init. */
-static uint32_t SchemaHash(void) {
+static uint32_t HashFieldMeta(uint32_t h, const TrenchFieldMeta *f) {
+    for (const char *s = f->name; s && *s; ++s) { h ^= (uint8_t)*s; h *= 16777619u; }
+    h ^= (uint32_t)f->type; h *= 16777619u; h ^= f->col_id; h *= 16777619u;
+    h ^= f->networked ? 1u : 0u; h *= 16777619u;
+    for (const char *s = f->target_kind; s && *s; ++s) { h ^= (uint8_t)*s; h *= 16777619u; }
+    return h;
+}
+/* FNV-1a over the three built-in kinds' and any registered extension tables' metadata: once at init. */
+static uint32_t SchemaHash(const TrenchWorld *world) {
     const TrenchFieldMeta *t[3] = {trench_body_fields, trench_renderable_fields, trench_iso_actor_fields};
     const uint32_t n[3] = {TRENCH_BODY_FIELD_COUNT, TRENCH_RENDERABLE_FIELD_COUNT, TRENCH_ISO_ACTOR_FIELD_COUNT};
     uint32_t h = 2166136261u;
     for (int k = 0; k < 3; k++) for (uint32_t i = 0; i < n[k]; i++) {
-        const TrenchFieldMeta *f = &t[k][i];
-        for (const char *s = f->name; s && *s; ++s) { h ^= (uint8_t)*s; h *= 16777619u; }
-        h ^= (uint32_t)f->type; h *= 16777619u; h ^= f->col_id; h *= 16777619u;
-        h ^= f->networked ? 1u : 0u; h *= 16777619u;
-        for (const char *s = f->target_kind; s && *s; ++s) { h ^= (uint8_t)*s; h *= 16777619u; }
+        h = HashFieldMeta(h, &t[k][i]);
+    }
+    if (world != NULL) {
+        for (uint32_t k = 0u; k < world->ext_count; k++) {
+            const TrenchTableVTable *vt = world->ext_tables[k].vt;
+            if (vt == NULL) continue;
+            for (const char *s = vt->name; s && *s; ++s) { h ^= (uint8_t)*s; h *= 16777619u; }
+            h ^= vt->kind_id; h *= 16777619u;
+            h ^= vt->capacity; h *= 16777619u;
+            h ^= vt->field_count; h *= 16777619u;
+            for (uint32_t i = 0u; i < vt->field_count; i++) h = HashFieldMeta(h, &vt->fields[i]);
+        }
     }
     return h;
 }
@@ -51,8 +65,18 @@ static void SendChunks(MealyNet *net, CoreNetPeer peer, uint8_t type, uint32_t t
 static void SendFull(MealyNet *net, CoreNetPeer peer) { /* zero-base FULL: every live row as a spawn, reliable */
     TrenchBitWriter bw;
     trench_bw_init(&bw, s_scratch, sizeof s_scratch); trench_bw_put_bits(&bw, net->world->tick, 32u);
-    if (!trench_body_write_delta(&s_empty.bodies, &net->world->bodies, &bw) || !trench_renderable_write_delta(&s_empty.renderables, &net->world->renderables, &bw) ||
-        !trench_iso_actor_write_delta(&s_empty.iso_actors, &net->world->iso_actors, &bw) || bw.overflow) {
+    bool ok = trench_body_write_delta(&s_empty.bodies, &net->world->bodies, &bw) &&
+              trench_renderable_write_delta(&s_empty.renderables, &net->world->renderables, &bw) &&
+              trench_iso_actor_write_delta(&s_empty.iso_actors, &net->world->iso_actors, &bw);
+    for (uint32_t i = 0u; ok && i < net->world->ext_count; ++i) {
+        const TrenchTableVTable *vt = net->world->ext_tables[i].vt;
+        const void *tbl = net->world->ext_tables[i].table;
+        const uint8_t *buf = net->world->ext_tables[i].ring_and_scratch_buf;
+        if (vt == NULL || tbl == NULL || buf == NULL) continue;
+        const void *empty_ext = buf + (size_t)TRENCH_SNAPSHOT_RING_SIZE * vt->byte_size;
+        ok = vt->write_delta(empty_ext, tbl, &bw);
+    }
+    if (!ok || bw.overflow) {
         /* A world too big for the scratch can never be sent. Drop the client cleanly instead of
            leaving it BUILDING until timeout with no diagnostic. Headless: stdio, not TraceLog. */
         fprintf(stderr, "MealyNet: FULL snapshot exceeds %zu bytes; dropping client\n", sizeof s_scratch);
@@ -158,6 +182,15 @@ static void ClientApply(MealyNet *net) {
     MealyAssembly *a = &net->asm_;
     TrenchWorld scratch;
     trench_world_init(&scratch);
+    scratch.ext_count = net->world->ext_count;
+    for (uint32_t i = 0u; i < scratch.ext_count; ++i) {
+        scratch.ext_tables[i] = net->world->ext_tables[i];
+        const TrenchTableVTable *vt = scratch.ext_tables[i].vt;
+        uint8_t *buf = scratch.ext_tables[i].ring_and_scratch_buf;
+        if (vt != NULL && buf != NULL) {
+            scratch.ext_tables[i].table = buf + (size_t)(TRENCH_SNAPSHOT_RING_SIZE + 1u) * vt->byte_size;
+        }
+    }
     bool ok;
     if (a->kind == MEALY_MSG_WORLD_DELTA_CHUNK) {
         ok = trench_world_ring_read_delta(&net->ring, a->base, &scratch, a->data, a->total);
@@ -166,13 +199,35 @@ static void ClientApply(MealyNet *net) {
         trench_br_init(&br, a->data, (size_t)a->total * 8u);
         uint32_t t = (uint32_t)trench_br_get_bits(&br, 32u);
         ok = !br.overflow && trench_body_read_delta(&s_empty.bodies, &scratch.bodies, &br) && trench_renderable_read_delta(&s_empty.renderables, &scratch.renderables, &br) &&
-             trench_iso_actor_read_delta(&s_empty.iso_actors, &scratch.iso_actors, &br) && !br.overflow;
+             trench_iso_actor_read_delta(&s_empty.iso_actors, &scratch.iso_actors, &br);
+        for (uint32_t i = 0u; ok && i < scratch.ext_count; ++i) {
+            const TrenchTableVTable *vt = scratch.ext_tables[i].vt;
+            void *dst_scratch = scratch.ext_tables[i].table;
+            const uint8_t *buf = scratch.ext_tables[i].ring_and_scratch_buf;
+            if (vt == NULL || dst_scratch == NULL || buf == NULL) continue;
+            const void *empty_ext = buf + (size_t)TRENCH_SNAPSHOT_RING_SIZE * vt->byte_size;
+            ok = vt->read_delta(empty_ext, dst_scratch, &br);
+        }
+        ok = ok && !br.overflow;
         scratch.tick = t;
     }
     if (ok && net->state != MEALY_CLIENT_BUILDING && (int32_t)(scratch.tick - net->tick) <= 0) ok = false; /* monotonic */
     if (ok && scratch.tick != a->tick) ok = false;
     if (ok) {
+        uint32_t saved_ext_count = net->world->ext_count;
+        uint8_t saved_ext[sizeof net->world->ext_tables];
+        memcpy(saved_ext, net->world->ext_tables, sizeof saved_ext);
         *net->world = scratch; /* transactional swap: the live world moves only on a clean decode */
+        memcpy(net->world->ext_tables, saved_ext, sizeof saved_ext);
+        net->world->ext_count = saved_ext_count;
+        for (uint32_t i = 0u; i < net->world->ext_count; ++i) {
+            const TrenchTableVTable *vt = net->world->ext_tables[i].vt;
+            void *dst = net->world->ext_tables[i].table;
+            const uint8_t *buf = net->world->ext_tables[i].ring_and_scratch_buf;
+            if (vt == NULL || dst == NULL || buf == NULL) continue;
+            const void *src_scratch = buf + (size_t)(TRENCH_SNAPSHOT_RING_SIZE + 1u) * vt->byte_size;
+            memcpy(dst, src_scratch, vt->byte_size);
+        }
         trench_world_ring_push(&net->ring, net->world);
         net->tick = scratch.tick; net->state = MEALY_CLIENT_ACTIVE;
         CoreNetInterpolatorSnapshot(&net->interp, scratch.tick);
@@ -233,7 +288,7 @@ static void Dispatch(MealyNet *net, CoreNetEvent *ev, double now) {
 static bool NetInit(MealyNet *net, TrenchWorld *world, const MealyConfig *cfg, bool server) {
     if (!net || !world || !cfg || (server && !cfg->step)) return false;
     memset(net, 0, sizeof *net);
-    net->is_server = server; net->world = world; net->cfg = *cfg; net->schema_hash = SchemaHash(); net->peer = CORE_NET_PEER_NONE;
+    net->is_server = server; net->world = world; net->cfg = *cfg; net->schema_hash = SchemaHash(world); net->peer = CORE_NET_PEER_NONE;
     trench_world_init(&s_empty); trench_world_ring_init(&net->ring); return true;
 }
 bool MealyNetHost(MealyNet *net, TrenchWorld *world, const MealyConfig *cfg, uint16_t port) {

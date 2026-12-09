@@ -183,6 +183,10 @@ sdk: $(MODULE_LIBS) $(RLLIB) script-api gameplay/script/trench_schema_gen.scm
 	cp $(BUILD)/script-api.md $(BUILD)/script-api.json $(SDK)/share/engine/docs/
 	cp tools/engine_build.py $(SDK)/bin/engine-build
 	cp tools/engine_new.py $(SDK)/bin/engine-new
+	if [ -x tools/trench-gen/.lake/build/bin/trench_gen ]; then \
+		cp tools/trench-gen/.lake/build/bin/trench_gen $(SDK)/bin/trench-gen; \
+		chmod +x $(SDK)/bin/trench-gen; \
+	fi
 	chmod +x $(SDK)/bin/engine-build $(SDK)/bin/engine-new
 	python3 tools/write_engine_pc.py --prefix "$(abspath $(SDK))" --revision "$(ENGINE_REV)" --out-dir $(SDK)/lib/pkgconfig
 	@echo "SDK $(ENGINE_REV) in $(SDK); build a project with $(SDK)/bin/engine-build <project dir>"

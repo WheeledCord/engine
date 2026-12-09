@@ -310,6 +310,48 @@ static void rebuild_hierarchy_and_propagate(TrenchWorld *w) {
     }
 }
 
+size_t trench_ext_ring_bytes(const TrenchTableVTable *vt) {
+    if (vt == NULL) {
+        return 0u;
+    }
+    return (size_t)(TRENCH_SNAPSHOT_RING_SIZE + 2u) * vt->byte_size;
+}
+
+bool trench_world_register_table(TrenchWorld *w, const TrenchTableVTable *vt,
+                                 void *table_storage, void *ring_and_scratch_buf) {
+    if (w == NULL || vt == NULL || table_storage == NULL) {
+        return false;
+    }
+    if (vt->name == NULL || vt->kind_id < 4u || vt->capacity == 0u || vt->byte_size == 0u) {
+        return false;
+    }
+    if (vt->get_live == NULL || vt->get_gen == NULL || vt->get_high_water == NULL ||
+        vt->init == NULL || vt->alive == NULL || vt->spawn == NULL || vt->destroy == NULL ||
+        vt->snap_networked == NULL || vt->write_delta == NULL || vt->read_delta == NULL) {
+        return false;
+    }
+    if (w->ext_count >= TRENCH_MAX_EXT_TABLES) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < w->ext_count; ++i) {
+        if (w->ext_tables[i].vt != NULL && w->ext_tables[i].vt->kind_id == vt->kind_id) {
+            return false;
+        }
+    }
+    uint32_t idx = w->ext_count++;
+    w->ext_tables[idx].vt = vt;
+    w->ext_tables[idx].table = table_storage;
+    w->ext_tables[idx].ring_and_scratch_buf = (uint8_t *)ring_and_scratch_buf;
+    vt->init(table_storage);
+    if (ring_and_scratch_buf != NULL) {
+        memset(ring_and_scratch_buf, 0, trench_ext_ring_bytes(vt));
+        void *empty_slot = (uint8_t *)ring_and_scratch_buf +
+            (size_t)TRENCH_SNAPSHOT_RING_SIZE * vt->byte_size;
+        vt->init(empty_slot);
+    }
+    return true;
+}
+
 void trench_world_init(TrenchWorld *w) {
     if (w == NULL) {
         return;
@@ -497,6 +539,11 @@ void trench_world_step(TrenchWorld *w, const TrenchInputCmd *inputs, uint32_t in
 
     trench_body_snap_networked(&w->bodies);
     trench_iso_actor_snap_networked(&w->iso_actors);
+    for (uint32_t i = 0u; i < w->ext_count; ++i) {
+        if (w->ext_tables[i].vt != NULL && w->ext_tables[i].table != NULL) {
+            w->ext_tables[i].vt->snap_networked(w->ext_tables[i].table);
+        }
+    }
     rebuild_hierarchy_and_propagate(w);
     w->tick++;
 }
@@ -519,6 +566,21 @@ void trench_world_ring_push(TrenchWorldRing *ring, const TrenchWorld *w) {
     memcpy(&s->bodies, &w->bodies, sizeof(s->bodies));
     memcpy(&s->renderables, &w->renderables, sizeof(s->renderables));
     memcpy(&s->iso_actors, &w->iso_actors, sizeof(s->iso_actors));
+    uint32_t ext_idx = 0u;
+    for (uint32_t i = 0u; i < w->ext_count; ++i) {
+        const TrenchTableVTable *vt = w->ext_tables[i].vt;
+        const void *tbl = w->ext_tables[i].table;
+        uint8_t *buf = w->ext_tables[i].ring_and_scratch_buf;
+        if (vt == NULL || tbl == NULL || buf == NULL) {
+            continue;
+        }
+        memcpy(buf + (size_t)idx * vt->byte_size, tbl, vt->byte_size);
+        ring->ext_rings[ext_idx] = buf;
+        ring->ext_kind_ids[ext_idx] = vt->kind_id;
+        ring->ext_byte_sizes[ext_idx] = vt->byte_size;
+        ext_idx++;
+    }
+    ring->ext_count = ext_idx;
 }
 
 bool trench_world_ring_write_delta(const TrenchWorldRing *ring, uint32_t base_tick,
@@ -544,6 +606,18 @@ bool trench_world_ring_write_delta(const TrenchWorldRing *ring, uint32_t base_ti
     }
     if (!trench_iso_actor_write_delta(&base->iso_actors, &current->iso_actors, &bw)) {
         return false;
+    }
+    for (uint32_t i = 0u; i < current->ext_count; ++i) {
+        const TrenchTableVTable *vt = current->ext_tables[i].vt;
+        const void *tbl = current->ext_tables[i].table;
+        const uint8_t *buf = current->ext_tables[i].ring_and_scratch_buf;
+        if (vt == NULL || tbl == NULL || buf == NULL) {
+            continue;
+        }
+        const void *base_ext = buf + (size_t)idx * vt->byte_size;
+        if (!vt->write_delta(base_ext, tbl, &bw)) {
+            return false;
+        }
     }
     if (bw.overflow) {
         return false;
@@ -582,6 +656,33 @@ bool trench_world_ring_read_delta(const TrenchWorldRing *ring, uint32_t base_tic
         return false;
     }
     if (!trench_iso_actor_read_delta(&base->iso_actors, &target->iso_actors, &br)) {
+        return false;
+    }
+    uint32_t target_rep_count = 0u;
+    for (uint32_t i = 0u; i < target->ext_count; ++i) {
+        const TrenchTableVTable *vt = target->ext_tables[i].vt;
+        void *tbl = target->ext_tables[i].table;
+        const uint8_t *tbuf = target->ext_tables[i].ring_and_scratch_buf;
+        if (vt == NULL || tbl == NULL || tbuf == NULL) {
+            continue;
+        }
+        const uint8_t *ring_buf = NULL;
+        for (uint32_t r = 0u; r < ring->ext_count; ++r) {
+            if (ring->ext_kind_ids[r] == vt->kind_id && ring->ext_byte_sizes[r] == vt->byte_size) {
+                ring_buf = ring->ext_rings[r];
+                break;
+            }
+        }
+        if (ring_buf == NULL) {
+            return false;
+        }
+        const void *base_ext = ring_buf + (size_t)idx * vt->byte_size;
+        if (!vt->read_delta(base_ext, tbl, &br)) {
+            return false;
+        }
+        target_rep_count++;
+    }
+    if (target_rep_count != ring->ext_count) {
         return false;
     }
     if (br.overflow) {

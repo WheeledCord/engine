@@ -24,6 +24,11 @@ typedef struct TrenchScriptMealy TrenchScriptMealy;
    environment callbacks resolve against. Returns NULL only on allocation/interpreter failure. */
 TrenchScriptMealy *TrenchScriptMealyOpen(TrenchWorld *world);
 
+/* Re-syncs registered world extension tables (kind_id >= 4) into the s7 frontend, interning
+   their kind/field symbols and resolving cross-table handle targets. Called automatically by
+   TrenchScriptMealyOpen; call again if tables are registered after Open. */
+bool TrenchScriptMealySyncTables(TrenchScriptMealy *sm);
+
 /* Optional: attaches a skinless TrenchCanvas so game scripts can build auto-layout HUD/menu
    trees and query hover/active/click states headlessly from s7 Scheme. */
 void TrenchScriptMealyBindCanvas(TrenchScriptMealy *sm, TrenchCanvas *canvas);

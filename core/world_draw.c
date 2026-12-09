@@ -3,11 +3,14 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 #include "world_draw.h"
+#include "core/mealy_tick.h"
 #include "raymath.h"
 #include "rlgl.h"
+#include <config.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum
@@ -230,4 +233,189 @@ void DrawWorldSurfaces(const WorldSurf *s, int count, const Shader *override)
 void WorldDrawInvalidateMeshCache(void)
 {
     memset(s_sphereCache, 0, sizeof s_sphereCache);
+}
+
+/* ---- TrenchWorld bridge ------------------------------------------------------------------------
+   The queue and the texture-override map store are reused across frames: they grow once to the
+   high-water mark and stay, so a steady scene submits, sorts and flushes with zero heap churn. */
+static TrenchRenderQueue s_worldQueue;
+static MaterialMap *s_worldMaps; /* MAX_MATERIAL_MAPS per command slot, indexed by submission order */
+static size_t s_worldMapCap;     /* capacity of s_worldMaps in command slots */
+
+static bool WorldMapStoreReserve(size_t slots)
+{
+    if (slots <= s_worldMapCap)
+        return true;
+    size_t cap = s_worldMapCap ? s_worldMapCap : 256u;
+    while (cap < slots)
+    {
+        if (cap > SIZE_MAX / 2u)
+            return false;
+        cap *= 2u;
+    }
+    if (cap > SIZE_MAX / (sizeof(MaterialMap) * MAX_MATERIAL_MAPS))
+        return false;
+    MaterialMap *maps = (MaterialMap *)realloc(s_worldMaps, cap * sizeof(MaterialMap) * MAX_MATERIAL_MAPS);
+    if (!maps)
+        return false;
+    s_worldMaps = maps;
+    s_worldMapCap = cap;
+    return true;
+}
+
+void DrawTrenchWorld(const struct TrenchWorld *world, const TrenchAssetSet *assets,
+                     float alpha, const TrenchFrustum *frustum, const Shader *override)
+{
+    if (!world || !assets || !assets->models || assets->modelCount == 0u)
+        return;
+
+    /* Clamp into [0, 1]; the !(a > 0) form also folds NaN to the start of the step. */
+    float a = alpha;
+    if (!(a > 0.0f))
+        a = 0.0f;
+    else if (a > 1.0f)
+        a = 1.0f;
+
+    const TrenchBodyTable *bodies = &world->bodies;
+    const TrenchRenderableTable *rend = &world->renderables;
+    TrenchRenderQueue *q = &s_worldQueue;
+    TrenchRenderQueueClear(q);
+
+    Matrix view = rlGetMatrixModelview();
+    float max_depth = (float)rlGetCullDistanceFar();
+    if (!isfinite(max_depth) || max_depth <= 0.0f)
+        max_depth = 1000.0f;
+
+    uint32_t count = rend->high_water;
+    if (count > TRENCH_RENDERABLE_CAPACITY)
+        count = TRENCH_RENDERABLE_CAPACITY;
+
+    /* Reserve the full texture-override map store up front so realloc never moves s_worldMaps
+       while earlier queued commands still hold pointers into it. */
+    size_t tex_map_need = 0u;
+    if (assets->textures && assets->textureCount > 0u)
+    {
+        for (uint32_t slot = 0u; slot < count; slot++)
+        {
+            if (((rend->live[slot >> 6] >> (slot & 63u)) & UINT64_C(1)) == UINT64_C(0))
+                continue;
+            if (!rend->col_visible[slot] || !trench_body_alive(bodies, rend->col_body[slot]))
+                continue;
+            uint32_t mesh_id = rend->col_mesh_id[slot];
+            uint32_t tex_id = rend->col_texture_id[slot];
+            if (mesh_id == 0u || mesh_id > assets->modelCount ||
+                tex_id == 0u || tex_id > assets->textureCount)
+                continue;
+            const Model *m = &assets->models[mesh_id - 1u];
+            if (m->meshes && m->meshCount > 0 && m->materials && m->meshMaterial)
+                tex_map_need += (size_t)m->meshCount;
+        }
+    }
+    bool have_map_store = (tex_map_need == 0u) ? true : WorldMapStoreReserve(tex_map_need);
+    size_t tex_map_used = 0u;
+
+    for (uint32_t slot = 0u; slot < count; slot++)
+    {
+        if (((rend->live[slot >> 6] >> (slot & 63u)) & UINT64_C(1)) == UINT64_C(0))
+            continue;
+        if (!rend->col_visible[slot])
+            continue;
+        uint32_t body = rend->col_body[slot];
+        if (!trench_body_alive(bodies, body))
+            continue;
+        uint32_t mesh_id = rend->col_mesh_id[slot];
+        if (mesh_id == 0u || mesh_id > assets->modelCount)
+            continue;
+        const Model *m = &assets->models[mesh_id - 1u];
+        if (!m->meshes || m->meshCount <= 0 || !m->materials || !m->meshMaterial)
+            continue;
+
+        uint32_t bslot = trench_handle_slot(body);
+        /* world = parent_world + pos (saturating add in mealy_tick), so world - pos recovers the
+           parent's world Q10 origin exactly: 0 for a root body. Interpolating the local step on
+           top of that origin keeps hierarchy motion smooth and a spawn (prev == pos) pop-free. */
+        float ox = (float)(world->world_x[bslot] - bodies->col_pos_x[bslot]);
+        float oy = (float)(world->world_y[bslot] - bodies->col_pos_y[bslot]);
+        float oz = (float)(world->world_z[bslot] - bodies->col_pos_z[bslot]);
+        float px = (float)bodies->col_prev_x[bslot], cx = (float)bodies->col_pos_x[bslot];
+        float py = (float)bodies->col_prev_y[bslot], cy = (float)bodies->col_pos_y[bslot];
+        float pz = (float)bodies->col_prev_z[bslot], cz = (float)bodies->col_pos_z[bslot];
+        float wx = (ox + px + (cx - px) * a) * (1.0f / 1024.0f);
+        float wy = (oy + py + (cy - py) * a) * (1.0f / 1024.0f);
+        float wz = (oz + pz + (cz - pz) * a) * (1.0f / 1024.0f);
+
+        /* raylib matrices act on row vectors: MatrixMultiply(rot, trans) rotates in local space
+           first and then places the body in the world, the same order TransformMatrix uses. */
+        Matrix transform = MatrixMultiply(MatrixRotateY(bodies->col_yaw[bslot]),
+                                          MatrixTranslate(wx, wy, wz));
+
+        TrenchColor tc = rend->col_tint[slot];
+        Color tint = {tc.r, tc.g, tc.b, tc.a};
+        uint32_t tex_id = rend->col_texture_id[slot];
+        uint32_t shader_id = rend->col_shader_id[slot];
+
+        for (int j = 0; j < m->meshCount; j++)
+        {
+            int k = m->meshMaterial[j];
+            if (k < 0 || k >= m->materialCount)
+                continue;
+
+            const Mesh *mesh = &m->meshes[j];
+            Vector3 ref_point = {transform.m12, transform.m13, transform.m14};
+
+            if (frustum && mesh->boneCount == 0)
+            {
+                Vector3 center;
+                float radius = 0.0f;
+                if (MeshWorldSphere(mesh, transform, &center, &radius))
+                {
+                    if (!TrenchFrustumSphereVisible(frustum, center, radius))
+                    {
+                        q->stats.culled++;
+                        continue;
+                    }
+                    ref_point = center;
+                }
+            }
+
+            Material material = m->materials[k];
+            if (override)
+                material.shader = *override;
+            else if (shader_id >= 1u && shader_id <= assets->shaderCount && assets->shaders)
+                material.shader = assets->shaders[shader_id - 1u];
+
+            if (tex_id >= 1u && tex_id <= assets->textureCount && assets->textures &&
+                have_map_store && tex_map_used < s_worldMapCap)
+            {
+                /* The queue copies Material by value but keeps maps by pointer, so an overridden
+                   map set must live until the flush: it goes in the pre-reserved store so realloc
+                   never invalidates earlier queued commands before TrenchRenderQueueFlush runs. */
+                MaterialMap *maps = &s_worldMaps[tex_map_used * MAX_MATERIAL_MAPS];
+                tex_map_used++;
+                if (material.maps)
+                    memcpy(maps, material.maps, sizeof(MaterialMap) * MAX_MATERIAL_MAPS);
+                else
+                {
+                    memset(maps, 0, sizeof(MaterialMap) * MAX_MATERIAL_MAPS);
+                    maps[MATERIAL_MAP_DIFFUSE].color = (Color){255, 255, 255, 255};
+                }
+                maps[MATERIAL_MAP_DIFFUSE].texture = assets->textures[tex_id - 1u];
+                material.maps = maps;
+            }
+
+            bool translucent = (tint.a < 255) ||
+                               (material.maps && material.maps[MATERIAL_MAP_DIFFUSE].color.a < 255);
+            uint8_t pass = translucent ? TRENCH_PASS_WORLD_TRANS : TRENCH_PASS_WORLD_OPAQUE;
+
+            Vector3 view_pos = Vector3Transform(ref_point, view);
+            float cam_depth = -view_pos.z;
+            if (cam_depth < 0.0f)
+                cam_depth = 0.0f;
+
+            TrenchRenderQueueSubmit(q, pass, 0, mesh, material, transform, tint,
+                                    cam_depth, max_depth);
+        }
+    }
+
+    TrenchRenderQueueFlush(q, NULL);
 }

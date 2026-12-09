@@ -8,6 +8,8 @@
 #include "core/collision2d.h"
 #include "core/input.h"
 #include "gameplay/script/script_mealy.h"
+#include "tests/headless_sim/game_ext_gen.h"
+#include "tests/headless_sim/game_ext_gen.c"
 
 #include <math.h>
 #include <stdio.h>
@@ -357,6 +359,144 @@ static void ScriptMealyHardeningChecks(Test *test)
     free(mw);
 }
 
+static void ExtTableScriptChecks(Test *test)
+{
+    TrenchWorld *mw = calloc(1, sizeof *mw);
+    TrenchGameStateTable *gs = calloc(1, sizeof *gs);
+    TrenchUnitTable *units = calloc(1, sizeof *units);
+    TrenchProjectileTable *projs = calloc(1, sizeof *projs);
+    Check(test, mw && gs && units && projs, "ext script test allocs");
+    if (!mw || !gs || !units || !projs)
+    {
+        free(mw); free(gs); free(units); free(projs);
+        return;
+    }
+
+    trench_world_init(mw);
+    /* Register game_state & unit BEFORE Open (auto-synced), and projectile AFTER Open + SyncTables. */
+    Check(test, trench_world_register_table(mw, &trench_game_state_vtable, gs, NULL) &&
+                trench_world_register_table(mw, &trench_unit_vtable, units, NULL),
+          "ext tables register before TrenchScriptMealyOpen");
+    TrenchScriptMealy *sm = TrenchScriptMealyOpen(mw);
+    Check(test, sm != NULL, "ext script mealy open");
+    if (!sm)
+    {
+        free(mw); free(gs); free(units); free(projs);
+        return;
+    }
+    Check(test, trench_world_register_table(mw, &trench_projectile_vtable, projs, NULL) &&
+                TrenchScriptMealySyncTables(sm),
+          "TrenchScriptMealySyncTables syncs tables registered after Open");
+
+    bool ok = TrenchScriptMealyEval(
+        sm,
+        "(varlet (rootlet) 'b (body-spawn! 512 0 0 1))\n"
+        "(varlet (rootlet) 'gs (ext-spawn! TRENCH_GAME_STATE_KIND_ID))\n"
+        "(varlet (rootlet) 'u1 (ext-spawn! TRENCH_UNIT_KIND_ID))\n"
+        "(varlet (rootlet) 'u2 (ext-spawn! TRENCH_UNIT_KIND_ID))\n"
+        "(varlet (rootlet) 'p1 (ext-spawn! TRENCH_PROJECTILE_KIND_ID))\n"
+        "(set! (gs 'seed) 1337)\n"
+        "(set! (gs 'active) #t)\n"
+        "(set! (gs 'tint) '(10 20 30 255))\n"
+        "(set! (u1 'owner) b)\n"
+        "(set! (u1 'pos_x) 2147483647)\n"
+        "(set! (u1 'hp) 75)\n"
+        "(set! (u1 'speed) 4.25)\n"
+        "(set! (p1 'shooter) u1)\n"
+        "(set! (p1 'active) #t)\n",
+        NULL);
+    Check(test, ok, "ext-spawn! and field writes succeed outside stratum 2");
+    Check(test, gs->col_seed[0] == 1337 && gs->col_active[0] && gs->col_tint[0].r == 10 &&
+                units->col_pos_x[0] == 8388607 && units->col_hp[0] == 75 &&
+                projs->col_active[0] && projs->col_shooter[0] == trench_handle_pack(1u, 0u),
+          "ext field writes land in C columns with Q10 clamp and cross-kind handles");
+
+    char *answer = NULL;
+    ok = TrenchScriptMealyEval(
+        sm,
+        "(and (ext-alive? u1) (handle-alive? u1)\n"
+        "     (eq? (handle-kind gs) 'game_state)\n"
+        "     (eq? (handle-kind u1) 'unit)\n"
+        "     (eq? (handle-kind p1) 'projectile)\n"
+        "     (= (gs 'seed) 1337)\n"
+        "     (equal? (gs 'tint) '(10 20 30 255))\n"
+        "     (= (u1 'hp) 75)\n"
+        "     (equal? (p1 'shooter) u1)\n"
+        "     (equal? (u1 'owner) b)\n"
+        "     (= (length (world-ext-handles TRENCH_UNIT_KIND_ID)) 2)\n"
+        "     (equal? (car (world-ext-handles TRENCH_UNIT_KIND_ID)) u1))",
+        &answer);
+    Check(test, ok && answer && strcmp(answer, "#t") == 0,
+          "ext-alive?, handle-kind, field reads, and world-ext-handles work");
+    free(answer);
+    answer = NULL;
+
+    ok = TrenchScriptMealyEval(sm, "(ext-destroy! u2)", NULL);
+    Check(test, ok && units->count == 1u, "ext-destroy! destroys u2 outside stratum 2");
+    ok = TrenchScriptMealyEval(sm, "(and (not (ext-alive? u2)) (= (length (world-ext-handles TRENCH_UNIT_KIND_ID)) 1))", &answer);
+    Check(test, ok && answer && strcmp(answer, "#t") == 0,
+          "destroyed ext handle reports #f and drops from world-ext-handles");
+    free(answer);
+    answer = NULL;
+
+    /* Stratum 2 isolation: reads on ext handles succeed, writes/spawns/destroys are refused. */
+    ok = TrenchScriptMealyEval(
+        sm,
+        "(varlet (rootlet) 'read-hp-seen #f)\n"
+        "(varlet (rootlet) 'read-alive-seen #f)\n"
+        "(varlet (rootlet) 'read-list-len #f)\n"
+        "(set! (b 'next_think_tick) (+ (world-tick) 1))\n"
+        "(define (on-body-tick self inbox fired)\n"
+        "  (varlet (rootlet) 'read-hp-seen (u1 'hp))\n"
+        "  (varlet (rootlet) 'read-alive-seen (ext-alive? u1))\n"
+        "  (varlet (rootlet) 'read-list-len (length (world-ext-handles TRENCH_UNIT_KIND_ID))))\n",
+        NULL);
+    Check(test, ok, "ext stratum 2 read handler defined");
+    trench_world_step(mw, NULL, 0u, 1024u);
+    ok = TrenchScriptMealyEval(
+        sm, "(and (eq? read-hp-seen 75) (eq? read-alive-seen #t) (eq? read-list-len 1))", &answer);
+    Check(test, ok && answer && strcmp(answer, "#t") == 0,
+          "ext reads (field, ext-alive?, world-ext-handles) are allowed in stratum 2");
+    free(answer);
+    answer = NULL;
+
+    ok = TrenchScriptMealyEval(
+        sm,
+        "(set! (b 'next_think_tick) (+ (world-tick) 1))\n"
+        "(define (on-body-tick self inbox fired)\n"
+        "  (set! (u1 'hp) 999))\n",
+        NULL);
+    trench_world_step(mw, NULL, 0u, 1024u);
+    Check(test, ok && units->col_hp[0] == 75,
+          "stratum 2 refuses extension field mutation");
+
+    ok = TrenchScriptMealyEval(
+        sm,
+        "(set! (b 'next_think_tick) (+ (world-tick) 1))\n"
+        "(define (on-body-tick self inbox fired)\n"
+        "  (ext-spawn! TRENCH_UNIT_KIND_ID))\n",
+        NULL);
+    trench_world_step(mw, NULL, 0u, 1024u);
+    Check(test, ok && units->count == 1u,
+          "stratum 2 refuses ext-spawn!");
+
+    ok = TrenchScriptMealyEval(
+        sm,
+        "(set! (b 'next_think_tick) (+ (world-tick) 1))\n"
+        "(define (on-body-tick self inbox fired)\n"
+        "  (ext-destroy! u1))\n",
+        NULL);
+    trench_world_step(mw, NULL, 0u, 1024u);
+    Check(test, ok && units->count == 1u,
+          "stratum 2 refuses ext-destroy!");
+
+    TrenchScriptMealyClose(sm);
+    free(mw);
+    free(gs);
+    free(units);
+    free(projs);
+}
+
 int main(void)
 {
     Test test = {0};
@@ -404,6 +544,7 @@ int main(void)
         }
     }
     ScriptMealyHardeningChecks(&test);
+    ExtTableScriptChecks(&test);
     printf("GAMEPLAY TEST failures=%d\n", test.failures);
     return test.failures ? 1 : 0;
 }

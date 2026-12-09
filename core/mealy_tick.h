@@ -15,6 +15,7 @@ extern "C" {
 #define TRENCH_SNAPSHOT_RING_SIZE 32u
 #define TRENCH_CMD_QUEUE_CAP 2048u
 #define TRENCH_FX_QUEUE_CAP 1024u
+#define TRENCH_MAX_EXT_TABLES 8u
 
 typedef struct TrenchInputCmd {
     uint32_t tick;
@@ -126,6 +127,12 @@ struct TrenchWorld {
     uint32_t fx_count;
     TrenchBodyHandlerFn body_handler;
     void *handler_user;
+    struct {
+        const TrenchTableVTable *vt;
+        void *table;
+        uint8_t *ring_and_scratch_buf;
+    } ext_tables[TRENCH_MAX_EXT_TABLES];
+    uint32_t ext_count;
 };
 
 typedef struct TrenchWorldSnapshot {
@@ -138,6 +145,10 @@ typedef struct TrenchWorldSnapshot {
 
 typedef struct TrenchWorldRing {
     TrenchWorldSnapshot slots[TRENCH_SNAPSHOT_RING_SIZE];
+    const uint8_t *ext_rings[TRENCH_MAX_EXT_TABLES];
+    uint32_t ext_kind_ids[TRENCH_MAX_EXT_TABLES];
+    size_t ext_byte_sizes[TRENCH_MAX_EXT_TABLES];
+    uint32_t ext_count;
 } TrenchWorldRing;
 
 static inline bool trench_ctx_is_awake(const TrenchRowCtx *ctx) {
@@ -168,6 +179,10 @@ static inline void trench_ctx_mark_teleported(TrenchRowCtx *ctx) {
 bool trench_ctx_push_cmd(TrenchRowCtx *ctx, TrenchCmd cmd);
 bool trench_ctx_emit_fx(TrenchRowCtx *ctx, TrenchFxEvent fx);
 bool trench_world_push_cmd(TrenchWorld *w, TrenchCmd cmd);
+
+size_t trench_ext_ring_bytes(const TrenchTableVTable *vt);
+bool trench_world_register_table(TrenchWorld *w, const TrenchTableVTable *vt,
+                                 void *table_storage, void *ring_and_scratch_buf);
 
 void trench_world_init(TrenchWorld *w);
 void trench_world_step(TrenchWorld *w, const TrenchInputCmd *inputs, uint32_t input_count, uint32_t dt_q10);

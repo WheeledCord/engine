@@ -16,6 +16,8 @@
 #include "core/mesh_builder.h"
 #include "core/render_queue.h"
 #include "core/render_target.h"
+#include "core/mealy_tick.h"
+#include "core/world_draw.h"
 #include "core/sprite_bake.h"
 #include "core/network.h"
 #include "core/net_clock.h"
@@ -2317,6 +2319,303 @@ static void SourcePaletteChecks(void)
     Check(!memcmp(unchanged, tones, sizeof tones), "invalid palette sizes leave the input unchanged");
 }
 
+// ---- DrawTrenchWorld: Q10 interpolation bridge into the radix-sorted queue ---------------------
+static const char *trenchSolidVS =
+    "#version 120\n"
+    "attribute vec3 vertexPosition;\n"
+    "uniform mat4 mvp;\n"
+    "void main(){ gl_Position = mvp*vec4(vertexPosition,1.0); }\n";
+static const char *trenchSolidBlueFS =
+    "#version 120\nvoid main(){ gl_FragColor = vec4(0.0, 0.0, 1.0, 1.0); }\n";
+static const char *trenchSolidMagentaFS =
+    "#version 120\nvoid main(){ gl_FragColor = vec4(1.0, 0.0, 1.0, 1.0); }\n";
+
+/* Spawn a body and mirror mealy_tick's world propagation: roots sit at their local Q10 position,
+   children at parent_world + local. prev starts equal to pos (a pop-free spawn). */
+static uint32_t TrenchTestBody(TrenchWorld *w, uint32_t parent, int32_t x, int32_t y, int32_t z)
+{
+    uint32_t h = trench_body_spawn(&w->bodies);
+    uint32_t s = trench_handle_slot(h);
+    w->bodies.col_parent[s] = parent;
+    w->bodies.col_pos_x[s] = w->bodies.col_prev_x[s] = x;
+    w->bodies.col_pos_y[s] = w->bodies.col_prev_y[s] = y;
+    w->bodies.col_pos_z[s] = w->bodies.col_prev_z[s] = z;
+    uint32_t ps = trench_handle_slot(parent);
+    int32_t ox = parent ? w->world_x[ps] : 0;
+    int32_t oy = parent ? w->world_y[ps] : 0;
+    int32_t oz = parent ? w->world_z[ps] : 0;
+    w->world_x[s] = ox + x;
+    w->world_y[s] = oy + y;
+    w->world_z[s] = oz + z;
+    return h;
+}
+
+static uint32_t TrenchTestRenderable(TrenchWorld *w, uint32_t body, uint32_t mesh_id,
+                                     uint32_t texture_id, uint32_t shader_id, TrenchColor tint)
+{
+    uint32_t h = trench_renderable_spawn(&w->renderables);
+    uint32_t s = trench_handle_slot(h);
+    w->renderables.col_body[s] = body;
+    w->renderables.col_mesh_id[s] = mesh_id;
+    w->renderables.col_texture_id[s] = texture_id;
+    w->renderables.col_shader_id[s] = shader_id;
+    w->renderables.col_tint[s] = tint;
+    w->renderables.col_visible[s] = true;
+    return h;
+}
+
+/* Orthographic 320x240 view: 8 world units tall, so exactly 30 pixels per world unit and the
+   world origin lands on pixel (160, 120). Keeps every pixel expectation below exact arithmetic. */
+static Camera3D TrenchTestCamera(void)
+{
+    Camera3D cam = {0};
+    cam.position = (Vector3){0.0f, 0.0f, 10.0f};
+    cam.target = (Vector3){0.0f, 0.0f, 0.0f};
+    cam.up = (Vector3){0.0f, 1.0f, 0.0f};
+    cam.fovy = 8.0f;
+    cam.projection = CAMERA_ORTHOGRAPHIC;
+    return cam;
+}
+
+static void TrenchTestDraw(RenderTexture2D rt, Camera3D cam, const TrenchWorld *w,
+                           const TrenchAssetSet *assets, float alpha,
+                           const TrenchFrustum *frustum, const Shader *override)
+{
+    BeginTextureMode(rt);
+    ClearBackground(BLACK);
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+    BeginMode3D(cam);
+    DrawTrenchWorld(w, assets, alpha, frustum, override);
+    EndMode3D();
+    EndTextureMode();
+}
+
+/* First and last x on row y whose pixel matches fg; -1/-1 when the row holds none. */
+static void TrenchTestExtent(RenderTexture2D rt, int y, Color fg, int *lo, int *hi)
+{
+    Image img = LoadImageFromTexture(rt.texture);
+    *lo = *hi = -1;
+    for (int x = 0; x < img.width; x++)
+    {
+        Color c = GetImageColor(img, x, img.height - 1 - y);
+        if (c.r == fg.r && c.g == fg.g && c.b == fg.b)
+        {
+            if (*lo < 0)
+                *lo = x;
+            *hi = x;
+        }
+    }
+    UnloadImage(img);
+}
+
+static void DrawTrenchWorldChecks(void)
+{
+    static TrenchWorld world; /* several hundred KB: keep it off the stack */
+
+    RenderTexture2D rt = {0};
+    Check(MakeRT(&rt, 320, 240, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, true),
+          "DrawTrenchWorld gets a depth-attached render target");
+    if (!rt.id)
+        return;
+
+    Image redImg = GenImageColor(2, 2, RED);
+    Image greenImg = GenImageColor(2, 2, GREEN);
+    Image whiteImg = GenImageColor(2, 2, WHITE);
+    Texture2D redTex = LoadTextureFromImage(redImg);
+    Texture2D greenTex = LoadTextureFromImage(greenImg);
+    Texture2D whiteTex = LoadTextureFromImage(whiteImg);
+    UnloadImage(redImg);
+    UnloadImage(greenImg);
+    UnloadImage(whiteImg);
+
+    Shader blueShader = LoadShaderFromMemory(trenchSolidVS, trenchSolidBlueFS);
+    Shader magentaShader = LoadShaderFromMemory(trenchSolidVS, trenchSolidMagentaFS);
+    Check(blueShader.id != 0 && magentaShader.id != 0, "solid-colour override shaders compile");
+
+    Mesh cube = GenMeshCube(1.0f, 1.0f, 1.0f);
+    Material mat = LoadMaterialDefault();
+    mat.maps[MATERIAL_MAP_DIFFUSE].texture = redTex; /* the model's own diffuse */
+    int meshMaterial = 0;
+    Model model = {0};
+    model.transform = MatrixIdentity();
+    model.meshCount = 1;
+    model.meshes = &cube;
+    model.materialCount = 1;
+    model.materials = &mat;
+    model.meshMaterial = &meshMaterial;
+    Texture2D textures[2] = {greenTex, whiteTex}; /* texture_id 1 and 2 */
+    Shader shaders[1] = {blueShader};             /* shader_id 1 */
+    TrenchAssetSet assets = {
+        .models = &model, .modelCount = 1,
+        .textures = textures, .textureCount = 2,
+        .shaders = shaders, .shaderCount = 1,
+    };
+    Camera3D cam = TrenchTestCamera();
+    const TrenchColor white = {255, 255, 255, 255};
+
+    /* 1. Hierarchy offsets, 1-based asset IDs, tint, visibility and dead-body filtering. */
+    trench_world_init(&world);
+    uint32_t parent = TrenchTestBody(&world, 0, -3072, 0, 0);      /* root at x = -3 -> px 70 */
+    uint32_t child = TrenchTestBody(&world, parent, 1024, 0, 0);   /* world x = -2 -> px 100 */
+    uint32_t hidden = TrenchTestBody(&world, 0, 0, 0, 0);          /* centre, invisible */
+    uint32_t dead = TrenchTestBody(&world, 0, 3072, 0, 0);         /* x = +3 -> px 250, killed */
+    uint32_t tinted = TrenchTestBody(&world, 0, 0, 2048, 0);       /* y = +2 -> (160, 60) */
+    uint32_t shaded = TrenchTestBody(&world, 0, 3072, 2048, 0);    /* (250, 60) */
+    uint32_t ghost = TrenchTestBody(&world, 0, -3072, -2048, 0);   /* (70, 180), bad mesh_id */
+    TrenchTestRenderable(&world, parent, 1, 0, 0, white);          /* own red diffuse */
+    TrenchTestRenderable(&world, child, 1, 1, 0, white);           /* green override */
+    uint32_t hiddenR = TrenchTestRenderable(&world, hidden, 1, 2, 0, (TrenchColor){0, 0, 255, 255});
+    TrenchTestRenderable(&world, dead, 1, 2, 0, (TrenchColor){255, 255, 0, 255});
+    TrenchTestRenderable(&world, tinted, 1, 2, 0, (TrenchColor){0, 255, 0, 255});
+    TrenchTestRenderable(&world, shaded, 1, 0, 1, white);          /* shader_id 1 -> solid blue */
+    TrenchTestRenderable(&world, ghost, 99, 0, 0, white);          /* out of range: skipped */
+    world.renderables.col_visible[trench_handle_slot(hiddenR)] = false;
+    Check(trench_body_destroy(&world.bodies, dead), "dead-body fixture body destroys");
+
+    TrenchTestDraw(rt, cam, &world, &assets, 1.0f, NULL, NULL);
+    Check(Same(Pixel(rt, 70, 120), RED),
+          "texture_id 0 keeps the model's own diffuse texture");
+    Check(Same(Pixel(rt, 100, 120), GREEN),
+          "child body renders at parent world offset + local Q10 position, texture_id 1 overrides diffuse");
+    Check(Same(Pixel(rt, 160, 120), BLACK),
+          "invisible renderable draws zero pixels");
+    Check(Same(Pixel(rt, 250, 120), BLACK),
+          "renderable whose body died draws zero pixels");
+    Check(Same(Pixel(rt, 160, 60), (Color){0, 255, 0, 255}),
+          "opaque tint multiplies the white texture pixel-accurately");
+    Check(Same(Pixel(rt, 250, 60), (Color){0, 0, 255, 255}),
+          "shader_id 1 selects assets.shaders[0]");
+    Check(Same(Pixel(rt, 70, 180), BLACK),
+          "mesh_id outside 1..modelCount is skipped");
+
+    /* The override shader beats both the material shader and shader_id, on every row. */
+    TrenchTestDraw(rt, cam, &world, &assets, 1.0f, NULL, &magentaShader);
+    Check(Same(Pixel(rt, 250, 60), MAGENTA) && Same(Pixel(rt, 70, 120), MAGENTA),
+          "non-NULL override shader wins over shader_id and material shaders");
+
+    /* 2. Translucency: tint.a routes through the blend pass; a=128 lands halfway between the
+          a=0 (background) and a=255 (opaque) pixels. */
+    trench_world_init(&world);
+    uint32_t glass = TrenchTestBody(&world, 0, 0, 0, 0);
+    uint32_t glassR = TrenchTestRenderable(&world, glass, 1, 2, 0, white);
+    uint32_t glassSlot = trench_handle_slot(glassR);
+    Color blendPx[3];
+    const unsigned char alphas[3] = {0, 128, 255};
+    for (int i = 0; i < 3; i++)
+    {
+        world.renderables.col_tint[glassSlot] = (TrenchColor){255, 255, 255, alphas[i]};
+        TrenchTestDraw(rt, cam, &world, &assets, 1.0f, NULL, NULL);
+        blendPx[i] = Pixel(rt, 160, 120);
+    }
+    Check(blendPx[0].r == 0 && blendPx[2].r == 255 && blendPx[2].g == 255 && blendPx[2].b == 255,
+          "tint.a 0 leaves the background and tint.a 255 is fully opaque");
+    Check(abs(2 * blendPx[1].r - (blendPx[0].r + blendPx[2].r)) <= 1 &&
+              blendPx[1].r == blendPx[1].g && blendPx[1].g == blendPx[1].b,
+          "tint.a 128 blends strictly halfway between the a=0 and a=255 pixels");
+
+    /* 3. Q10 interpolation: a moving root and a moving child on a static parent. Coverage
+          extents at alpha 0.5 must sit exactly midway between the alpha 0 and alpha 1 extents. */
+    trench_world_init(&world);
+    uint32_t anchor = TrenchTestBody(&world, 0, -3072, 2048, 0);   /* static parent at (-3, +2) */
+    uint32_t mover = TrenchTestBody(&world, anchor, 0, -2048, 0);  /* child local y = -2 -> row 120 */
+    uint32_t root = TrenchTestBody(&world, 0, 0, -2048, 0);        /* root row 180 */
+    uint32_t moverSlot = trench_handle_slot(mover);
+    uint32_t rootSlot = trench_handle_slot(root);
+    /* Step the local x from 0 to +2 (child) and -2 to +2 (root); refresh world_x the way
+       trench_world_step's propagation would after integration. */
+    world.bodies.col_prev_x[moverSlot] = 0;
+    world.bodies.col_pos_x[moverSlot] = 2048;
+    world.world_x[moverSlot] = world.world_x[trench_handle_slot(anchor)] + 2048;
+    world.bodies.col_prev_x[rootSlot] = -2048;
+    world.bodies.col_pos_x[rootSlot] = 2048;
+    world.world_x[rootSlot] = 2048;
+    TrenchTestRenderable(&world, anchor, 1, 2, 0, white);
+    TrenchTestRenderable(&world, mover, 1, 0, 0, white);   /* red child */
+    TrenchTestRenderable(&world, root, 1, 1, 0, white);    /* green root */
+
+    int childLo[3], childHi[3], rootLo[3], rootHi[3];
+    const float stepAlpha[3] = {0.0f, 0.5f, 1.0f};
+    for (int i = 0; i < 3; i++)
+    {
+        TrenchTestDraw(rt, cam, &world, &assets, stepAlpha[i], NULL, NULL);
+        TrenchTestExtent(rt, 120, RED, &childLo[i], &childHi[i]);
+        TrenchTestExtent(rt, 180, GREEN, &rootLo[i], &rootHi[i]);
+    }
+    Check(childLo[0] >= 0 && childLo[1] >= 0 && childLo[2] >= 0 &&
+              rootLo[0] >= 0 && rootLo[1] >= 0 && rootLo[2] >= 0,
+          "moving bodies rasterize at every interpolation alpha");
+    Check(abs(2 * (childLo[1] + childHi[1]) - (childLo[0] + childHi[0] + childLo[2] + childHi[2])) <= 1,
+          "child coverage at alpha 0.5 sits strictly halfway between alpha 0 and 1 (parent offset + Q10 lerp)");
+    Check(abs(2 * (rootLo[1] + rootHi[1]) - (rootLo[0] + rootHi[0] + rootLo[2] + rootHi[2])) <= 1,
+          "root coverage at alpha 0.5 sits strictly halfway between alpha 0 and 1");
+    Check(Same(Pixel(rt, 160, 120), BLACK),
+          "alpha 1 coverage has moved past the screen centre");
+    TrenchTestDraw(rt, cam, &world, &assets, 0.5f, NULL, NULL);
+    Check(Same(Pixel(rt, 100, 120), RED) && Same(Pixel(rt, 160, 180), GREEN),
+          "alpha 0.5 places child at parent_offset + midpoint and root at its midpoint");
+    Check(Same(Pixel(rt, 70, 120), BLACK) && Same(Pixel(rt, 130, 120), BLACK) &&
+              Same(Pixel(rt, 100, 180), BLACK) && Same(Pixel(rt, 220, 180), BLACK),
+          "alpha 0.5 covers neither endpoint position");
+
+    /* Out-of-range alphas clamp to the ends of the step. */
+    int lo, hi, lo2, hi2;
+    TrenchTestDraw(rt, cam, &world, &assets, -0.25f, NULL, NULL);
+    TrenchTestExtent(rt, 180, GREEN, &lo, &hi);
+    TrenchTestDraw(rt, cam, &world, &assets, 0.0f, NULL, NULL);
+    TrenchTestExtent(rt, 180, GREEN, &lo2, &hi2);
+    Check(lo == lo2 && hi == hi2, "alpha below 0 clamps to the alpha 0 image");
+    TrenchTestDraw(rt, cam, &world, &assets, 1.25f, NULL, NULL);
+    TrenchTestExtent(rt, 180, GREEN, &lo, &hi);
+    TrenchTestDraw(rt, cam, &world, &assets, 1.0f, NULL, NULL);
+    TrenchTestExtent(rt, 180, GREEN, &lo2, &hi2);
+    Check(lo == lo2 && hi == hi2, "alpha above 1 clamps to the alpha 1 image");
+
+    /* 4. Yaw rotates in local space before the world translation: a cube at x = +2 turned 45
+          degrees keeps its centre on px 220 and widens to sqrt(2) units (~42 px). */
+    trench_world_init(&world);
+    uint32_t spun = TrenchTestBody(&world, 0, 2048, 0, 0);
+    world.bodies.col_yaw[trench_handle_slot(spun)] = PI / 4.0f;
+    TrenchTestRenderable(&world, spun, 1, 0, 0, white);
+    TrenchTestDraw(rt, cam, &world, &assets, 1.0f, NULL, NULL);
+    Check(Same(Pixel(rt, 220, 120), RED) && Same(Pixel(rt, 235, 120), RED) &&
+              Same(Pixel(rt, 245, 120), BLACK),
+          "yaw rotates the mesh about its own centre, then translates (rotation-before-translation order)");
+
+    /* 5. Frustum culling: a frustum looking elsewhere culls a cube that is plainly on screen,
+          while the true view frustum keeps it. */
+    trench_world_init(&world);
+    uint32_t centre = TrenchTestBody(&world, 0, 0, 0, 0);
+    TrenchTestRenderable(&world, centre, 1, 0, 0, white);
+    TrenchFrustum realFrustum, tightFrustum;
+    BeginTextureMode(rt);
+    ClearBackground(BLACK);
+    BeginMode3D(cam);
+    Matrix proj = rlGetMatrixProjection();
+    TrenchFrustumFromMatrix(&realFrustum, MatrixMultiply(rlGetMatrixModelview(), proj));
+    Matrix awayView = MatrixLookAt((Vector3){100.0f, 0.0f, 10.0f},
+                                   (Vector3){100.0f, 0.0f, 0.0f}, (Vector3){0.0f, 1.0f, 0.0f});
+    TrenchFrustumFromMatrix(&tightFrustum, MatrixMultiply(awayView, proj));
+    EndMode3D();
+    EndTextureMode();
+    TrenchTestDraw(rt, cam, &world, &assets, 1.0f, NULL, NULL);
+    Check(Same(Pixel(rt, 160, 120), RED), "NULL frustum draws the on-screen cube");
+    TrenchTestDraw(rt, cam, &world, &assets, 1.0f, &realFrustum, NULL);
+    Check(Same(Pixel(rt, 160, 120), RED), "the true view frustum keeps the on-screen cube");
+    TrenchTestDraw(rt, cam, &world, &assets, 1.0f, &tightFrustum, NULL);
+    Check(Same(Pixel(rt, 160, 120), BLACK),
+          "a frustum looking elsewhere culls the on-screen cube to zero pixels");
+
+    /* UnloadMaterial releases the red diffuse and the maps; the rest is ours to free. */
+    UnloadMaterial(mat);
+    UnloadTexture(greenTex);
+    UnloadTexture(whiteTex);
+    UnloadShader(blueShader);
+    UnloadShader(magentaShader);
+    UnloadMesh(cube);
+    CoreUnloadRT(&rt);
+}
+
 static void Phase5ArchitectureChecks(void)
 {
     /* 1. 2.5D Oblique Hardware Depth Math & Pixel-Occlusion FBO Check */
@@ -3060,6 +3359,7 @@ int main(int argc, char **argv)
     RigFileChecks();
     CompiledAssetChecks();
     Phase5ArchitectureChecks();
+    DrawTrenchWorldChecks();
     CoreFontChecks();
     UnloadRenderTexture(scratch);
     CloseWindow();

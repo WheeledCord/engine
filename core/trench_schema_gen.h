@@ -8,60 +8,6 @@
 extern "C" {
 #endif
 
-#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-#define TRENCH_ALIGN16 _Alignas(16)
-#else
-#define TRENCH_ALIGN16
-#endif
-
-typedef struct TrenchVec2 {
-    float x;
-    float y;
-} TrenchVec2;
-
-typedef struct TrenchVec3 {
-    float x;
-    float y;
-    float z;
-} TrenchVec3;
-
-typedef struct TrenchQuat {
-    float x;
-    float y;
-    float z;
-    float w;
-} TrenchQuat;
-
-typedef struct TrenchColor {
-    uint8_t r;
-    uint8_t g;
-    uint8_t b;
-    uint8_t a;
-} TrenchColor;
-
-typedef enum TrenchFieldType {
-    TRENCH_FIELD_BOOL = 0,
-    TRENCH_FIELD_I32 = 1,
-    TRENCH_FIELD_U32 = 2,
-    TRENCH_FIELD_F32 = 3,
-    TRENCH_FIELD_VEC2 = 4,
-    TRENCH_FIELD_VEC3 = 5,
-    TRENCH_FIELD_QUAT = 6,
-    TRENCH_FIELD_COLOR = 7,
-    TRENCH_FIELD_Q10_COORD = 8,
-    TRENCH_FIELD_HANDLE = 9
-} TrenchFieldType;
-
-typedef struct TrenchFieldMeta {
-    const char *name;
-    TrenchFieldType type;
-    uint32_t col_id;
-    size_t offset;
-    size_t elem_size;
-    bool networked;
-    const char *target_kind;
-} TrenchFieldMeta;
-
 /* Stratum 'stratum_1' (verified read/write disjoint): integrate_velocity, advance_timers */
 
 /* --- Kind: body (kindId=1, capacity=1024) --- */
@@ -95,6 +41,7 @@ typedef struct TrenchBodyTable {
 } TrenchBodyTable;
 
 extern const TrenchFieldMeta trench_body_fields[TRENCH_BODY_FIELD_COUNT];
+extern const TrenchTableVTable trench_body_vtable;
 void trench_body_init(TrenchBodyTable *t);
 bool trench_body_alive(const TrenchBodyTable *t, uint32_t h);
 uint32_t trench_body_spawn(TrenchBodyTable *t);
@@ -127,6 +74,7 @@ typedef struct TrenchRenderableTable {
 } TrenchRenderableTable;
 
 extern const TrenchFieldMeta trench_renderable_fields[TRENCH_RENDERABLE_FIELD_COUNT];
+extern const TrenchTableVTable trench_renderable_vtable;
 void trench_renderable_init(TrenchRenderableTable *t);
 bool trench_renderable_alive(const TrenchRenderableTable *t, uint32_t h);
 uint32_t trench_renderable_spawn(TrenchRenderableTable *t);
@@ -160,6 +108,7 @@ typedef struct TrenchIsoActorTable {
 } TrenchIsoActorTable;
 
 extern const TrenchFieldMeta trench_iso_actor_fields[TRENCH_ISO_ACTOR_FIELD_COUNT];
+extern const TrenchTableVTable trench_iso_actor_vtable;
 void trench_iso_actor_init(TrenchIsoActorTable *t);
 bool trench_iso_actor_alive(const TrenchIsoActorTable *t, uint32_t h);
 uint32_t trench_iso_actor_spawn(TrenchIsoActorTable *t);
@@ -167,182 +116,6 @@ bool trench_iso_actor_destroy(TrenchIsoActorTable *t, uint32_t h);
 void trench_iso_actor_snap_networked(TrenchIsoActorTable *t);
 bool trench_iso_actor_write_delta(const TrenchIsoActorTable *baseline, const TrenchIsoActorTable *current, TrenchBitWriter *bw);
 bool trench_iso_actor_read_delta(const TrenchIsoActorTable *baseline, TrenchIsoActorTable *target, TrenchBitReader *br);
-
-/* --- Kind: tf_game (kindId=4, capacity=64) --- */
-#define TRENCH_TF_GAME_KIND_ID (4u)
-#define TRENCH_TF_GAME_CAPACITY (64u)
-#define TRENCH_TF_GAME_WORDS (1u)
-#define TRENCH_TF_GAME_FIELD_COUNT (9u)
-
-typedef struct TrenchTfGameTable {
-    uint64_t live[TRENCH_TF_GAME_WORDS];
-    uint64_t awake[TRENCH_TF_GAME_WORDS];
-    uint64_t teleported[TRENCH_TF_GAME_WORDS];
-    uint16_t gen[TRENCH_TF_GAME_CAPACITY];
-    uint32_t free_slots[TRENCH_TF_GAME_CAPACITY];
-    uint32_t free_count;
-    uint32_t high_water;
-    uint32_t count;
-    TRENCH_ALIGN16 int32_t col_seed[TRENCH_TF_GAME_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_phase[TRENCH_TF_GAME_CAPACITY];
-    TRENCH_ALIGN16 float col_phase_t[TRENCH_TF_GAME_CAPACITY];
-    TRENCH_ALIGN16 float col_water_y[TRENCH_TF_GAME_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_water_started[TRENCH_TF_GAME_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_pump_connected[TRENCH_TF_GAME_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_pump_at_pull[TRENCH_TF_GAME_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_battery_hits[TRENCH_TF_GAME_CAPACITY];
-    TRENCH_ALIGN16 float col_battery_fuse[TRENCH_TF_GAME_CAPACITY];
-} TrenchTfGameTable;
-
-extern const TrenchFieldMeta trench_tf_game_fields[TRENCH_TF_GAME_FIELD_COUNT];
-void trench_tf_game_init(TrenchTfGameTable *t);
-bool trench_tf_game_alive(const TrenchTfGameTable *t, uint32_t h);
-uint32_t trench_tf_game_spawn(TrenchTfGameTable *t);
-bool trench_tf_game_destroy(TrenchTfGameTable *t, uint32_t h);
-void trench_tf_game_snap_networked(TrenchTfGameTable *t);
-bool trench_tf_game_write_delta(const TrenchTfGameTable *baseline, const TrenchTfGameTable *current, TrenchBitWriter *bw);
-bool trench_tf_game_read_delta(const TrenchTfGameTable *baseline, TrenchTfGameTable *target, TrenchBitReader *br);
-
-/* --- Kind: tf_soldier (kindId=5, capacity=64) --- */
-#define TRENCH_TF_SOLDIER_KIND_ID (5u)
-#define TRENCH_TF_SOLDIER_CAPACITY (64u)
-#define TRENCH_TF_SOLDIER_WORDS (1u)
-#define TRENCH_TF_SOLDIER_FIELD_COUNT (16u)
-
-typedef struct TrenchTfSoldierTable {
-    uint64_t live[TRENCH_TF_SOLDIER_WORDS];
-    uint64_t awake[TRENCH_TF_SOLDIER_WORDS];
-    uint64_t teleported[TRENCH_TF_SOLDIER_WORDS];
-    uint16_t gen[TRENCH_TF_SOLDIER_CAPACITY];
-    uint32_t free_slots[TRENCH_TF_SOLDIER_CAPACITY];
-    uint32_t free_count;
-    uint32_t high_water;
-    uint32_t count;
-    TRENCH_ALIGN16 int32_t col_pos_x[TRENCH_TF_SOLDIER_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_pos_y[TRENCH_TF_SOLDIER_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_pos_z[TRENCH_TF_SOLDIER_CAPACITY];
-    TRENCH_ALIGN16 float col_yaw[TRENCH_TF_SOLDIER_CAPACITY];
-    TRENCH_ALIGN16 float col_pitch[TRENCH_TF_SOLDIER_CAPACITY];
-    TRENCH_ALIGN16 float col_speed[TRENCH_TF_SOLDIER_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_arms_lost[TRENCH_TF_SOLDIER_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_legs_lost[TRENCH_TF_SOLDIER_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_ladder[TRENCH_TF_SOLDIER_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_gone_mask[TRENCH_TF_SOLDIER_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_bleeding[TRENCH_TF_SOLDIER_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_healing[TRENCH_TF_SOLDIER_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_dead[TRENCH_TF_SOLDIER_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_crouched[TRENCH_TF_SOLDIER_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_exposed[TRENCH_TF_SOLDIER_CAPACITY];
-    TRENCH_ALIGN16 float col_walk_phase[TRENCH_TF_SOLDIER_CAPACITY];
-} TrenchTfSoldierTable;
-
-extern const TrenchFieldMeta trench_tf_soldier_fields[TRENCH_TF_SOLDIER_FIELD_COUNT];
-void trench_tf_soldier_init(TrenchTfSoldierTable *t);
-bool trench_tf_soldier_alive(const TrenchTfSoldierTable *t, uint32_t h);
-uint32_t trench_tf_soldier_spawn(TrenchTfSoldierTable *t);
-bool trench_tf_soldier_destroy(TrenchTfSoldierTable *t, uint32_t h);
-void trench_tf_soldier_snap_networked(TrenchTfSoldierTable *t);
-bool trench_tf_soldier_write_delta(const TrenchTfSoldierTable *baseline, const TrenchTfSoldierTable *current, TrenchBitWriter *bw);
-bool trench_tf_soldier_read_delta(const TrenchTfSoldierTable *baseline, TrenchTfSoldierTable *target, TrenchBitReader *br);
-
-/* --- Kind: tf_enemy (kindId=6, capacity=128) --- */
-#define TRENCH_TF_ENEMY_KIND_ID (6u)
-#define TRENCH_TF_ENEMY_CAPACITY (128u)
-#define TRENCH_TF_ENEMY_WORDS (2u)
-#define TRENCH_TF_ENEMY_FIELD_COUNT (7u)
-
-typedef struct TrenchTfEnemyTable {
-    uint64_t live[TRENCH_TF_ENEMY_WORDS];
-    uint64_t awake[TRENCH_TF_ENEMY_WORDS];
-    uint64_t teleported[TRENCH_TF_ENEMY_WORDS];
-    uint16_t gen[TRENCH_TF_ENEMY_CAPACITY];
-    uint32_t free_slots[TRENCH_TF_ENEMY_CAPACITY];
-    uint32_t free_count;
-    uint32_t high_water;
-    uint32_t count;
-    TRENCH_ALIGN16 int32_t col_slot[TRENCH_TF_ENEMY_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_pos_x[TRENCH_TF_ENEMY_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_pos_y[TRENCH_TF_ENEMY_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_pos_z[TRENCH_TF_ENEMY_CAPACITY];
-    TRENCH_ALIGN16 float col_yaw[TRENCH_TF_ENEMY_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_state[TRENCH_TF_ENEMY_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_dead[TRENCH_TF_ENEMY_CAPACITY];
-} TrenchTfEnemyTable;
-
-extern const TrenchFieldMeta trench_tf_enemy_fields[TRENCH_TF_ENEMY_FIELD_COUNT];
-void trench_tf_enemy_init(TrenchTfEnemyTable *t);
-bool trench_tf_enemy_alive(const TrenchTfEnemyTable *t, uint32_t h);
-uint32_t trench_tf_enemy_spawn(TrenchTfEnemyTable *t);
-bool trench_tf_enemy_destroy(TrenchTfEnemyTable *t, uint32_t h);
-void trench_tf_enemy_snap_networked(TrenchTfEnemyTable *t);
-bool trench_tf_enemy_write_delta(const TrenchTfEnemyTable *baseline, const TrenchTfEnemyTable *current, TrenchBitWriter *bw);
-bool trench_tf_enemy_read_delta(const TrenchTfEnemyTable *baseline, TrenchTfEnemyTable *target, TrenchBitReader *br);
-
-/* --- Kind: tf_shell (kindId=7, capacity=128) --- */
-#define TRENCH_TF_SHELL_KIND_ID (7u)
-#define TRENCH_TF_SHELL_CAPACITY (128u)
-#define TRENCH_TF_SHELL_WORDS (2u)
-#define TRENCH_TF_SHELL_FIELD_COUNT (7u)
-
-typedef struct TrenchTfShellTable {
-    uint64_t live[TRENCH_TF_SHELL_WORDS];
-    uint64_t awake[TRENCH_TF_SHELL_WORDS];
-    uint64_t teleported[TRENCH_TF_SHELL_WORDS];
-    uint16_t gen[TRENCH_TF_SHELL_CAPACITY];
-    uint32_t free_slots[TRENCH_TF_SHELL_CAPACITY];
-    uint32_t free_count;
-    uint32_t high_water;
-    uint32_t count;
-    TRENCH_ALIGN16 int32_t col_pos_x[TRENCH_TF_SHELL_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_pos_y[TRENCH_TF_SHELL_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_pos_z[TRENCH_TF_SHELL_CAPACITY];
-    TRENCH_ALIGN16 float col_vel_x[TRENCH_TF_SHELL_CAPACITY];
-    TRENCH_ALIGN16 float col_vel_y[TRENCH_TF_SHELL_CAPACITY];
-    TRENCH_ALIGN16 float col_vel_z[TRENCH_TF_SHELL_CAPACITY];
-    TRENCH_ALIGN16 bool col_active[TRENCH_TF_SHELL_CAPACITY];
-} TrenchTfShellTable;
-
-extern const TrenchFieldMeta trench_tf_shell_fields[TRENCH_TF_SHELL_FIELD_COUNT];
-void trench_tf_shell_init(TrenchTfShellTable *t);
-bool trench_tf_shell_alive(const TrenchTfShellTable *t, uint32_t h);
-uint32_t trench_tf_shell_spawn(TrenchTfShellTable *t);
-bool trench_tf_shell_destroy(TrenchTfShellTable *t, uint32_t h);
-void trench_tf_shell_snap_networked(TrenchTfShellTable *t);
-bool trench_tf_shell_write_delta(const TrenchTfShellTable *baseline, const TrenchTfShellTable *current, TrenchBitWriter *bw);
-bool trench_tf_shell_read_delta(const TrenchTfShellTable *baseline, TrenchTfShellTable *target, TrenchBitReader *br);
-
-/* --- Kind: tf_prop (kindId=8, capacity=256) --- */
-#define TRENCH_TF_PROP_KIND_ID (8u)
-#define TRENCH_TF_PROP_CAPACITY (256u)
-#define TRENCH_TF_PROP_WORDS (4u)
-#define TRENCH_TF_PROP_FIELD_COUNT (7u)
-
-typedef struct TrenchTfPropTable {
-    uint64_t live[TRENCH_TF_PROP_WORDS];
-    uint64_t awake[TRENCH_TF_PROP_WORDS];
-    uint64_t teleported[TRENCH_TF_PROP_WORDS];
-    uint16_t gen[TRENCH_TF_PROP_CAPACITY];
-    uint32_t free_slots[TRENCH_TF_PROP_CAPACITY];
-    uint32_t free_count;
-    uint32_t high_water;
-    uint32_t count;
-    TRENCH_ALIGN16 uint32_t col_parent[TRENCH_TF_PROP_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_kind_tag[TRENCH_TF_PROP_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_pos_x[TRENCH_TF_PROP_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_pos_y[TRENCH_TF_PROP_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_pos_z[TRENCH_TF_PROP_CAPACITY];
-    TRENCH_ALIGN16 float col_yaw[TRENCH_TF_PROP_CAPACITY];
-    TRENCH_ALIGN16 bool col_carried[TRENCH_TF_PROP_CAPACITY];
-} TrenchTfPropTable;
-
-extern const TrenchFieldMeta trench_tf_prop_fields[TRENCH_TF_PROP_FIELD_COUNT];
-void trench_tf_prop_init(TrenchTfPropTable *t);
-bool trench_tf_prop_alive(const TrenchTfPropTable *t, uint32_t h);
-uint32_t trench_tf_prop_spawn(TrenchTfPropTable *t);
-bool trench_tf_prop_destroy(TrenchTfPropTable *t, uint32_t h);
-void trench_tf_prop_snap_networked(TrenchTfPropTable *t);
-bool trench_tf_prop_write_delta(const TrenchTfPropTable *baseline, const TrenchTfPropTable *current, TrenchBitWriter *bw);
-bool trench_tf_prop_read_delta(const TrenchTfPropTable *baseline, TrenchTfPropTable *target, TrenchBitReader *br);
 
 #ifdef __cplusplus
 }

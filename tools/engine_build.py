@@ -265,6 +265,59 @@ def sync_tree(source, destination, output_root):
     shutil.copytree(source, destination)
 
 
+def find_trench_gen(sdk):
+    """Locate the trench-gen binary in the SDK, beside engine-build, or on PATH."""
+    candidates = []
+    if sdk:
+        candidates.append(pathlib.Path(sdk) / 'bin' / 'trench-gen')
+    candidates.append(pathlib.Path(__file__).resolve().parent / 'trench-gen')
+    candidates.append(pathlib.Path(__file__).resolve().parent / 'trench-gen' / '.lake' / 'build' / 'bin' / 'trench_gen')
+    candidates.append(pathlib.Path.home() / '.local' / 'bin' / 'trench-gen')
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    which = shutil.which('trench-gen')
+    return pathlib.Path(which) if which else None
+
+
+def compile_schemas(project_dir, out, sdk):
+    """Compile schema/*.schema.scm -> <out>/gen/<stem>_schema_gen.{h,c} when trench-gen exists."""
+    schema_dir = project_dir / 'schema'
+    if not schema_dir.is_dir():
+        return None, []
+    schema_files = sorted(schema_dir.glob('*.schema.scm'))
+    if not schema_files:
+        return None, []
+    trench_gen = find_trench_gen(sdk)
+    gen_dir = out / 'gen'
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    generated_sources = []
+    for schema_path in schema_files:
+        stem = schema_path.name[:-len('.schema.scm')]
+        header_out = gen_dir / f'{stem}_schema_gen.h'
+        source_out = gen_dir / f'{stem}_schema_gen.c'
+        if trench_gen is None:
+            if header_out.is_file() and source_out.is_file():
+                generated_sources.append(source_out)
+                continue
+            fail(f'found {schema_path.relative_to(project_dir)} but trench-gen is not available')
+        need_gen = not header_out.is_file() or not source_out.is_file()
+        if not need_gen:
+            src_mtime = max(schema_path.stat().st_mtime, trench_gen.stat().st_mtime)
+            dst_mtime = min(header_out.stat().st_mtime, source_out.stat().st_mtime)
+            need_gen = src_mtime > dst_mtime
+        if need_gen:
+            result = subprocess.run(
+                [str(trench_gen), '--schema', str(schema_path),
+                 '--header-out', str(header_out), '--source-out', str(source_out)],
+                capture_output=True, text=True)
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout).strip()
+                fail(f'schema compilation failed for {schema_path.relative_to(project_dir)}: {detail}')
+        generated_sources.append(source_out)
+    return gen_dir, generated_sources
+
+
 def check_includes(compiler, cflags, sources, project_dir, sdk_includes):
     """The project may reach its own files, the SDK's headers and the system's. Nothing else: a
     project that quietly includes engine internals would be back to depending on this layout."""
@@ -308,7 +361,12 @@ def main():
     check_engine(project, version, revision)
     sdk_includes = [pathlib.Path(flag[2:]).resolve() for flag in cflags if flag.startswith('-I')]
 
-    sources = sources_of(project, project_dir)
+    gen_dir, gen_sources = compile_schemas(project_dir, out, sdk)
+    if gen_dir is not None:
+        cflags = [*cflags, '-I' + str(gen_dir), '-I' + str(out)]
+        sdk_includes = [*sdk_includes, gen_dir.resolve()]
+
+    sources = sources_of(project, project_dir) + gen_sources
     check_includes(args.cc, cflags, sources, project_dir, sdk_includes)
 
     # The standard main lives in libtrench_render_gl21: the linker takes it only when the project

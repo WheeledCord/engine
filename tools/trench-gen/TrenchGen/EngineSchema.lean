@@ -51,86 +51,9 @@ def isoActorKind : KindSchema :=
       { name := "anim_frame", ty := .u32,           networked := true, defaultC := "0u" }
     ] }
 
-def tfGameKind : KindSchema :=
-  { name := "tf_game"
-    kindId := 4
-    capacity := 64
-    fields := [
-      { name := "seed",           ty := .i32, networked := true, defaultC := "0" },
-      { name := "phase",          ty := .i32, networked := true, defaultC := "0" },
-      { name := "phase_t",        ty := .f32, networked := true, defaultC := "0.0f" },
-      { name := "water_y",        ty := .f32, networked := true, defaultC := "0.0f" },
-      { name := "water_started",  ty := .i32, networked := true, defaultC := "0" },
-      { name := "pump_connected", ty := .i32, networked := true, defaultC := "0" },
-      { name := "pump_at_pull",   ty := .i32, networked := true, defaultC := "0" },
-      { name := "battery_hits",   ty := .i32, networked := true, defaultC := "0" },
-      { name := "battery_fuse",   ty := .f32, networked := true, defaultC := "0.0f" }
-    ] }
-
-def tfSoldierKind : KindSchema :=
-  { name := "tf_soldier"
-    kindId := 5
-    capacity := 64
-    fields := [
-      { name := "pos_x",      ty := .q10Coord, networked := true,  defaultC := "0" },
-      { name := "pos_y",      ty := .q10Coord, networked := true,  defaultC := "0" },
-      { name := "pos_z",      ty := .q10Coord, networked := true,  defaultC := "0" },
-      { name := "yaw",        ty := .f32,      networked := true,  defaultC := "0.0f" },
-      { name := "pitch",      ty := .f32,      networked := true,  defaultC := "0.0f" },
-      { name := "speed",      ty := .f32,      networked := true,  defaultC := "0.0f" },
-      { name := "arms_lost",  ty := .i32,      networked := true,  defaultC := "0" },
-      { name := "legs_lost",  ty := .i32,      networked := true,  defaultC := "0" },
-      { name := "ladder",     ty := .i32,      networked := true,  defaultC := "0" },
-      { name := "gone_mask",  ty := .i32,      networked := true,  defaultC := "0" },
-      { name := "bleeding",   ty := .i32,      networked := true,  defaultC := "0" },
-      { name := "healing",    ty := .i32,      networked := true,  defaultC := "0" },
-      { name := "dead",       ty := .i32,      networked := true,  defaultC := "0" },
-      { name := "crouched",   ty := .i32,      networked := true,  defaultC := "0" },
-      { name := "exposed",    ty := .i32,      networked := true,  defaultC := "0" },
-      { name := "walk_phase", ty := .f32,      networked := false, defaultC := "0.0f" }
-    ] }
-
-def tfEnemyKind : KindSchema :=
-  { name := "tf_enemy"
-    kindId := 6
-    capacity := 128
-    fields := [
-      { name := "slot",  ty := .i32,      networked := true, defaultC := "0" },
-      { name := "pos_x", ty := .q10Coord, networked := true, defaultC := "0" },
-      { name := "pos_y", ty := .q10Coord, networked := true, defaultC := "0" },
-      { name := "pos_z", ty := .q10Coord, networked := true, defaultC := "0" },
-      { name := "yaw",   ty := .f32,      networked := true, defaultC := "0.0f" },
-      { name := "state", ty := .i32,      networked := true, defaultC := "0" },
-      { name := "dead",  ty := .i32,      networked := true, defaultC := "0" }
-    ] }
-
-def tfShellKind : KindSchema :=
-  { name := "tf_shell"
-    kindId := 7
-    capacity := 128
-    fields := [
-      { name := "pos_x",  ty := .q10Coord, networked := true, defaultC := "0" },
-      { name := "pos_y",  ty := .q10Coord, networked := true, defaultC := "0" },
-      { name := "pos_z",  ty := .q10Coord, networked := true, defaultC := "0" },
-      { name := "vel_x",  ty := .f32,      networked := true, defaultC := "0.0f" },
-      { name := "vel_y",  ty := .f32,      networked := true, defaultC := "0.0f" },
-      { name := "vel_z",  ty := .f32,      networked := true, defaultC := "0.0f" },
-      { name := "active", ty := .bool,     networked := true, defaultC := "false" }
-    ] }
-
-def tfPropKind : KindSchema :=
-  { name := "tf_prop"
-    kindId := 8
-    capacity := 256
-    fields := [
-      { name := "parent",   ty := .handle "tf_soldier", networked := true, defaultC := "0u" },
-      { name := "kind_tag", ty := .i32,                 networked := true, defaultC := "0" },
-      { name := "pos_x",    ty := .q10Coord,            networked := true, defaultC := "0" },
-      { name := "pos_y",    ty := .q10Coord,            networked := true, defaultC := "0" },
-      { name := "pos_z",    ty := .q10Coord,            networked := true, defaultC := "0" },
-      { name := "yaw",      ty := .f32,                 networked := true, defaultC := "0.0f" },
-      { name := "carried",  ty := .bool,                networked := true, defaultC := "false" }
-    ] }
+/-! Game-specific kinds no longer live in the engine schema: a game declares its own kinds in
+    an S-expression schema file compiled by `trench_gen --schema`, and registers the generated
+    tables at runtime through `TrenchTableVTable`. The engine keeps only kinds 1-3. -/
 
 def integrateVelocityKernel : KernelDecl :=
   { name := "integrate_velocity"
@@ -161,7 +84,7 @@ def stratum1Kernels : List KernelDecl :=
   [integrateVelocityKernel, advanceTimersKernel]
 
 def engineKinds : List KindSchema :=
-  [bodyKind, renderableKind, isoActorKind, tfGameKind, tfSoldierKind, tfEnemyKind, tfShellKind, tfPropKind]
+  [bodyKind, renderableKind, isoActorKind]
 
 def engineStrata : List (String × List KernelDecl) :=
   [("stratum_1", stratum1Kernels)]

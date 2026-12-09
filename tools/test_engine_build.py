@@ -188,10 +188,60 @@ def authoring_module_gates_authoring_headers(root):
           f'the same project builds with module authoring: {result.stdout} {result.stderr}')
 
 
+def schema_compilation_builds_extension_tables(root):
+    if not all(shutil.which(tool) for tool in ('make', 'pkg-config', os.environ.get('CC', 'cc'))):
+        print('engine-build tests: skipping schema check, missing build tools')
+        return
+    sdk = build_sdk()
+    trench_gen = sdk / 'bin' / 'trench-gen'
+    if not trench_gen.is_file():
+        print('engine-build tests: skipping schema check, trench-gen not built')
+        return
+    project = root / 'schema_project'
+    (project / 'src').mkdir(parents=True)
+    (project / 'schema').mkdir()
+    (project / 'engine.project').write_text('name schema_demo\nmodule sim\nsource src/*.c\n')
+    (project / 'schema' / 'custom.schema.scm').write_text(
+        '(kind "beacon" 4 64\n'
+        '  ("pos_x" q10 #t "0")\n'
+        '  ("power" i32 #t "10"))\n')
+    (project / 'src' / 'main.c').write_text(
+        '#include "core/mealy_tick.h"\n'
+        '#include "custom_schema_gen.h"\n'
+        'int main(void)\n'
+        '{\n'
+        '    TrenchWorld world;\n'
+        '    TrenchBeaconTable beacons;\n'
+        '    trench_world_init(&world);\n'
+        '    if (!trench_world_register_table(&world, &trench_beacon_vtable, &beacons, NULL)) return 1;\n'
+        '    uint32_t h = trench_beacon_spawn(&beacons);\n'
+        '    if (h == TRENCH_HANDLE_NIL || beacons.col_power[0] != 10) return 1;\n'
+        '    beacons.col_pos_x[0] = 99999999;\n'
+        '    trench_world_step(&world, NULL, 0, 1024);\n'
+        '    return beacons.col_pos_x[0] == 8388607 ? 0 : 1;\n'
+        '}\n')
+    result = run_engine_build(project, sdk, '--run')
+    check(result.returncode == 0,
+          f'schema/*.schema.scm auto-compiles and runs: {result.stdout} {result.stderr}')
+    check((project / 'build' / 'gen' / 'custom_schema_gen.h').is_file() and
+          (project / 'build' / 'gen' / 'custom_schema_gen.c').is_file(),
+          'generated schema header and source live in build/gen')
+
+    # Hazard in schema/*.schema.scm fails engine-build cleanly.
+    (project / 'schema' / 'custom.schema.scm').write_text(
+        '(kind "beacon" 4 64 ("x" i32 #t))\n'
+        '(stratum "bad"\n'
+        '  (kernel "k1" (reads ("beacon" "x")) (writes ("beacon" "x")))\n'
+        '  (kernel "k2" (reads ("beacon" "x")) (writes)))\n')
+    bad_result = run_engine_build(project, sdk)
+    check(bad_result.returncode != 0, 'stratum hazard in schema/*.schema.scm fails engine-build')
+
+
 def main():
     for test in (sync_tree_replaces_stale_files, module_lines_select_packages,
                  same_named_sources_get_separate_objects, compiles_only_what_changed,
-                 sim_project_builds_and_runs_headless, authoring_module_gates_authoring_headers):
+                 sim_project_builds_and_runs_headless, authoring_module_gates_authoring_headers,
+                 schema_compilation_builds_extension_tables):
         with tempfile.TemporaryDirectory() as temporary:
             test(pathlib.Path(temporary))
     print('engine-build tests: PASS')

@@ -12,6 +12,65 @@ extern "C" {
 #endif
 
 /* ==========================================================================
+ * Shared Schema Value Types & Field Metadata
+ * (visible through both trench_verified.h and trench_schema_gen.h)
+ * ========================================================================== */
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define TRENCH_ALIGN16 _Alignas(16)
+#else
+#define TRENCH_ALIGN16
+#endif
+
+typedef struct TrenchVec2 {
+    float x;
+    float y;
+} TrenchVec2;
+
+typedef struct TrenchVec3 {
+    float x;
+    float y;
+    float z;
+} TrenchVec3;
+
+typedef struct TrenchQuat {
+    float x;
+    float y;
+    float z;
+    float w;
+} TrenchQuat;
+
+typedef struct TrenchColor {
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+    uint8_t a;
+} TrenchColor;
+
+typedef enum TrenchFieldType {
+    TRENCH_FIELD_BOOL = 0,
+    TRENCH_FIELD_I32 = 1,
+    TRENCH_FIELD_U32 = 2,
+    TRENCH_FIELD_F32 = 3,
+    TRENCH_FIELD_VEC2 = 4,
+    TRENCH_FIELD_VEC3 = 5,
+    TRENCH_FIELD_QUAT = 6,
+    TRENCH_FIELD_COLOR = 7,
+    TRENCH_FIELD_Q10_COORD = 8,
+    TRENCH_FIELD_HANDLE = 9
+} TrenchFieldType;
+
+typedef struct TrenchFieldMeta {
+    const char *name;
+    TrenchFieldType type;
+    uint32_t col_id;
+    size_t offset;
+    size_t elem_size;
+    bool networked;
+    const char *target_kind;
+} TrenchFieldMeta;
+
+/* ==========================================================================
  * 1. 32-Bit Generational Handle Algebra ([gen:12 | slot:20], 0 = nil)
  * ========================================================================== */
 
@@ -278,6 +337,29 @@ static inline uint64_t trench_br_get_bits(TrenchBitReader *br, uint32_t bits) {
     }
     return out;
 }
+
+/* ==========================================================================
+ * 7. Runtime Extension Table Virtual Dispatch Table
+ * ========================================================================== */
+
+typedef struct TrenchTableVTable {
+    const char *name;
+    uint32_t kind_id;
+    uint32_t capacity;
+    size_t byte_size;
+    const TrenchFieldMeta *fields;
+    uint32_t field_count;
+    const uint64_t *(*get_live)(const void *table);
+    const uint16_t *(*get_gen)(const void *table);
+    uint32_t (*get_high_water)(const void *table);
+    void (*init)(void *table);
+    bool (*alive)(const void *table, uint32_t handle);
+    uint32_t (*spawn)(void *table);
+    bool (*destroy)(void *table, uint32_t handle);
+    void (*snap_networked)(void *table);
+    bool (*write_delta)(const void *baseline, const void *current, TrenchBitWriter *bw);
+    bool (*read_delta)(const void *baseline, void *target, TrenchBitReader *br);
+} TrenchTableVTable;
 
 #ifdef __cplusplus
 }

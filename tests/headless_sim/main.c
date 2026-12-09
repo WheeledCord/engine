@@ -18,10 +18,13 @@
 #include "core/transform.h"
 #include "core/trench_schema_gen.h"
 #include "core/trench_verified.h"
+#include "game_ext_gen.h"
+#include "game_ext_gen.c"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int failures;
 static void Check(bool ok, const char *what)
@@ -744,18 +747,14 @@ static void SchemaMetaChecks(void)
           "renderable is kind 2 with 1024 slots");
     Check(TRENCH_ISO_ACTOR_KIND_ID == 3u && TRENCH_ISO_ACTOR_CAPACITY == 512u,
           "iso_actor is kind 3 with 512 slots");
-    Check(TRENCH_TF_GAME_KIND_ID == 4u && TRENCH_TF_GAME_CAPACITY == 64u, "tf_game is kind 4 with 64 slots");
-    Check(TRENCH_TF_SOLDIER_KIND_ID == 5u && TRENCH_TF_SOLDIER_CAPACITY == 64u,
-          "tf_soldier is kind 5 with 64 slots");
-    Check(TRENCH_TF_ENEMY_KIND_ID == 6u && TRENCH_TF_ENEMY_CAPACITY == 128u,
-          "tf_enemy is kind 6 with 128 slots");
-    Check(TRENCH_TF_SHELL_KIND_ID == 7u && TRENCH_TF_SHELL_CAPACITY == 128u,
-          "tf_shell is kind 7 with 128 slots");
-    Check(TRENCH_TF_PROP_KIND_ID == 8u && TRENCH_TF_PROP_CAPACITY == 256u, "tf_prop is kind 8 with 256 slots");
+    Check(TRENCH_GAME_STATE_KIND_ID == 4u && TRENCH_GAME_STATE_CAPACITY == 64u,
+          "game_state is kind 4 with 64 slots");
+    Check(TRENCH_UNIT_KIND_ID == 5u && TRENCH_UNIT_CAPACITY == 64u, "unit is kind 5 with 64 slots");
+    Check(TRENCH_PROJECTILE_KIND_ID == 6u && TRENCH_PROJECTILE_CAPACITY == 128u,
+          "projectile is kind 6 with 128 slots");
     Check(TRENCH_BODY_FIELD_COUNT == 13u && TRENCH_RENDERABLE_FIELD_COUNT == 6u &&
-              TRENCH_ISO_ACTOR_FIELD_COUNT == 7u && TRENCH_TF_GAME_FIELD_COUNT == 9u &&
-              TRENCH_TF_SOLDIER_FIELD_COUNT == 16u && TRENCH_TF_ENEMY_FIELD_COUNT == 7u &&
-              TRENCH_TF_SHELL_FIELD_COUNT == 7u && TRENCH_TF_PROP_FIELD_COUNT == 7u,
+              TRENCH_ISO_ACTOR_FIELD_COUNT == 7u && TRENCH_GAME_STATE_FIELD_COUNT == 5u &&
+              TRENCH_UNIT_FIELD_COUNT == 9u && TRENCH_PROJECTILE_FIELD_COUNT == 4u,
           "every kind exports its field count");
     Check(strcmp(trench_body_fields[0].name, "parent") == 0 &&
               trench_body_fields[0].type == TRENCH_FIELD_HANDLE &&
@@ -765,9 +764,12 @@ static void SchemaMetaChecks(void)
     Check(trench_iso_actor_fields[0].target_kind != NULL &&
               strcmp(trench_iso_actor_fields[0].target_kind, "body") == 0,
           "iso_actor parents target the body kind");
-    Check(trench_tf_prop_fields[0].target_kind != NULL &&
-              strcmp(trench_tf_prop_fields[0].target_kind, "tf_soldier") == 0,
-          "tf_prop parents target the tf_soldier kind");
+    Check(trench_unit_fields[0].target_kind != NULL &&
+              strcmp(trench_unit_fields[0].target_kind, "body") == 0,
+          "unit owner handles target the body kind");
+    Check(trench_projectile_fields[0].target_kind != NULL &&
+              strcmp(trench_projectile_fields[0].target_kind, "unit") == 0,
+          "projectile shooter handles target the unit kind");
     Check(trench_body_fields[1].target_kind == NULL, "non-handle fields have no target kind");
     Check(trench_body_fields[1].type == TRENCH_FIELD_Q10_COORD &&
               trench_body_fields[1].offset == offsetof(TrenchBodyTable, col_pos_x) &&
@@ -776,15 +778,26 @@ static void SchemaMetaChecks(void)
     Check(trench_body_fields[10].type == TRENCH_FIELD_F32 &&
               trench_renderable_fields[4].type == TRENCH_FIELD_COLOR &&
               trench_renderable_fields[5].type == TRENCH_FIELD_BOOL &&
-              trench_tf_shell_fields[6].type == TRENCH_FIELD_BOOL,
+              trench_projectile_fields[3].type == TRENCH_FIELD_BOOL,
           "field meta carries the column types");
     for (uint32_t f = 0u; f < TRENCH_BODY_FIELD_COUNT; f++)
         Check(trench_body_fields[f].col_id == f, "field meta column ids are dense");
-    Check(strcmp(trench_tf_soldier_fields[15].name, "walk_phase") == 0 &&
-              !trench_tf_soldier_fields[15].networked,
-          "walk_phase is the soldier's local-only column");
-    for (uint32_t f = 0u; f < 15u; f++)
-        Check(trench_tf_soldier_fields[f].networked, "the soldier's state columns are networked");
+    Check(strcmp(trench_unit_fields[8].name, "walk_phase") == 0 &&
+              !trench_unit_fields[8].networked,
+          "walk_phase is the unit's local-only column");
+    for (uint32_t f = 0u; f < 8u; f++)
+        Check(trench_unit_fields[f].networked, "the unit's state columns are networked");
+
+    /* VTable metadata checks for both core and game-schema extension tables. */
+    Check(strcmp(trench_body_vtable.name, "body") == 0 && trench_body_vtable.kind_id == 1u &&
+              trench_body_vtable.byte_size == sizeof(TrenchBodyTable),
+          "body exports a valid TrenchTableVTable");
+    Check(strcmp(trench_unit_vtable.name, "unit") == 0 && trench_unit_vtable.kind_id == 5u &&
+              trench_unit_vtable.capacity == 64u &&
+              trench_unit_vtable.byte_size == sizeof(TrenchUnitTable) &&
+              trench_unit_vtable.fields == trench_unit_fields &&
+              trench_unit_vtable.field_count == TRENCH_UNIT_FIELD_COUNT,
+          "unit extension exports a valid TrenchTableVTable");
 }
 
 /* Every networked column of every live slot must reconstruct bit-exactly. */
@@ -966,73 +979,75 @@ static void BodyTableChecks(void)
     trench_body_init(NULL);
 }
 
-static TrenchTfSoldierTable sol_base, sol_cur, sol_target;
-static void TfSoldierTableChecks(void)
+static TrenchUnitTable unit_base, unit_cur, unit_target;
+static void GameExtTableChecks(void)
 {
-    trench_tf_soldier_init(&sol_cur);
-    uint32_t s1 = trench_tf_soldier_spawn(&sol_cur);
-    uint32_t s2 = trench_tf_soldier_spawn(&sol_cur);
-    Check(s1 == trench_handle_pack(1u, 0u) && trench_handle_slot(s2) == 1u,
-          "soldiers spawn into fresh slots");
-    sol_cur.col_pos_x[0] = 1024;
-    sol_cur.col_pos_y[0] = -2048;
-    sol_cur.col_yaw[0] = 0.5f;
-    sol_cur.col_dead[0] = 1;
-    sol_cur.col_walk_phase[0] = 12.5f;
-    sol_cur.col_pos_x[1] = 99999999;
-    trench_tf_soldier_snap_networked(&sol_cur);
-    Check(sol_cur.col_pos_x[1] == 8388607, "soldier coordinates clamp on snap");
-    Check(sol_cur.col_walk_phase[0] == 12.5f, "snap leaves the local-only walk phase alone");
+    trench_unit_vtable.init(&unit_cur);
+    uint32_t u1 = trench_unit_vtable.spawn(&unit_cur);
+    uint32_t u2 = trench_unit_vtable.spawn(&unit_cur);
+    Check(u1 == trench_handle_pack(1u, 0u) && trench_handle_slot(u2) == 1u,
+          "units spawn into fresh slots via vtable");
+    Check(unit_cur.col_hp[0] == 100 && unit_cur.col_speed[0] == 1.5f && !unit_cur.col_dead[0],
+          "unit columns take their schema defaults");
+    unit_cur.col_pos_x[0] = 1024;
+    unit_cur.col_pos_y[0] = -2048;
+    unit_cur.col_score[0] = 42u;
+    unit_cur.col_dead[0] = true;
+    unit_cur.col_walk_phase[0] = 12.5f;
+    unit_cur.col_pos_x[1] = 99999999;
+    trench_unit_vtable.snap_networked(&unit_cur);
+    Check(unit_cur.col_pos_x[1] == 8388607, "unit coordinates clamp on snap");
+    Check(unit_cur.col_walk_phase[0] == 12.5f, "snap leaves the local-only walk phase alone");
 
-    /* Diverge: move s1, change its local-only walk phase, kill s2 and respawn its slot. */
-    memcpy(&sol_base, &sol_cur, sizeof sol_base);
-    sol_cur.col_pos_x[0] += 512;
-    sol_cur.col_walk_phase[0] = 99.0f;
-    sol_cur.col_crouched[0] = 1;
-    Check(trench_tf_soldier_destroy(&sol_cur, s2), "the soldier scenario destroys s2");
-    uint32_t s3 = trench_tf_soldier_spawn(&sol_cur);
-    Check(trench_handle_slot(s3) == 1u && trench_handle_gen(s3) == 2u && s3 != s2,
-          "the soldier slot is reused at a new generation");
-    Check(!trench_tf_soldier_alive(&sol_cur, s2), "the stale soldier handle stays dead");
-    sol_cur.col_pos_z[1] = 777;
-    sol_cur.col_speed[1] = 2.5f;
-    trench_tf_soldier_snap_networked(&sol_cur);
+    /* Diverge: move u1, change its local-only walk phase, kill u2 and respawn its slot. */
+    memcpy(&unit_base, &unit_cur, sizeof unit_base);
+    unit_cur.col_pos_x[0] += 512;
+    unit_cur.col_walk_phase[0] = 99.0f;
+    unit_cur.col_hp[0] = 55;
+    Check(trench_unit_vtable.destroy(&unit_cur, u2), "the unit scenario destroys u2");
+    uint32_t u3 = trench_unit_vtable.spawn(&unit_cur);
+    Check(trench_handle_slot(u3) == 1u && trench_handle_gen(u3) == 2u && u3 != u2,
+          "the unit slot is reused at a new generation");
+    Check(!trench_unit_vtable.alive(&unit_cur, u2), "the stale unit handle stays dead");
+    unit_cur.col_pos_z[1] = 777;
+    unit_cur.col_speed[1] = 2.5f;
+    trench_unit_vtable.snap_networked(&unit_cur);
 
     uint8_t delta_buf[4096];
     TrenchBitWriter bw;
     trench_bw_init(&bw, delta_buf, sizeof delta_buf);
-    Check(trench_tf_soldier_write_delta(&sol_base, &sol_cur, &bw), "the soldier delta writes");
+    Check(trench_unit_vtable.write_delta(&unit_base, &unit_cur, &bw), "the unit delta writes");
     TrenchBitReader br;
     trench_br_init(&br, delta_buf, trench_bw_bytes_written(&bw) * 8u);
-    trench_tf_soldier_init(&sol_target);
-    Check(trench_tf_soldier_read_delta(&sol_base, &sol_target, &br), "the soldier delta reads");
-    Check(!br.overflow, "the soldier delta consumes exactly its bits");
-    Check(sol_target.count == sol_cur.count &&
-              memcmp(sol_target.live, sol_cur.live, sizeof sol_cur.live) == 0 &&
-              memcmp(sol_target.gen, sol_cur.gen, sizeof sol_cur.gen) == 0,
-          "soldier occupancy and generations reconstruct exactly");
-    Check(trench_tf_soldier_alive(&sol_target, s1) && trench_tf_soldier_alive(&sol_target, s3) &&
-              !trench_tf_soldier_alive(&sol_target, s2),
-          "soldier handles reconstruct with the right generations");
-    Check(sol_target.col_pos_x[0] == 1536 && sol_target.col_crouched[0] == 1 &&
-              sol_target.col_dead[0] == 1,
-          "the updated soldier state reconstructs");
-    Check(sol_target.col_walk_phase[0] == 12.5f, "the local-only walk phase does not travel");
-    Check(sol_target.col_pos_z[1] == 777 && sol_target.col_speed[1] == 2.5f,
-          "the respawned soldier's networked fields reconstruct");
-    Check(sol_target.col_walk_phase[1] == 0.0f, "a respawned slot resets local-only columns");
-    CheckNetColumns(&sol_cur, &sol_target, trench_tf_soldier_fields, TRENCH_TF_SOLDIER_FIELD_COUNT,
-                    TRENCH_TF_SOLDIER_CAPACITY, sol_cur.live,
-                    "every networked soldier column reconstructs bit-exact");
+    trench_unit_vtable.init(&unit_target);
+    Check(trench_unit_vtable.read_delta(&unit_base, &unit_target, &br), "the unit delta reads");
+    Check(!br.overflow, "the unit delta consumes exactly its bits");
+    Check(unit_target.count == unit_cur.count &&
+              memcmp(unit_target.live, unit_cur.live, sizeof unit_cur.live) == 0 &&
+              memcmp(unit_target.gen, unit_cur.gen, sizeof unit_cur.gen) == 0,
+          "unit occupancy and generations reconstruct exactly");
+    Check(trench_unit_vtable.alive(&unit_target, u1) && trench_unit_vtable.alive(&unit_target, u3) &&
+              !trench_unit_vtable.alive(&unit_target, u2),
+          "unit handles reconstruct with the right generations");
+    Check(unit_target.col_pos_x[0] == 1536 && unit_target.col_hp[0] == 55 &&
+              unit_target.col_dead[0] && unit_target.col_score[0] == 42u,
+          "the updated unit state reconstructs");
+    Check(unit_target.col_walk_phase[0] == 12.5f, "the local-only walk phase does not travel");
+    Check(unit_target.col_pos_z[1] == 777 && unit_target.col_speed[1] == 2.5f,
+          "the respawned unit's networked fields reconstruct");
+    Check(unit_target.col_walk_phase[1] == 0.0f, "a respawned slot resets local-only columns");
+    CheckNetColumns(&unit_cur, &unit_target, trench_unit_fields, TRENCH_UNIT_FIELD_COUNT,
+                    TRENCH_UNIT_CAPACITY, unit_cur.live,
+                    "every networked unit column reconstructs bit-exact");
 
-    /* Capacity: exactly 64 soldiers. */
-    trench_tf_soldier_init(&sol_cur);
+    /* Capacity: exactly 64 units. */
+    trench_unit_init(&unit_cur);
     uint32_t h;
     uint32_t spawned = 0u;
-    while ((h = trench_tf_soldier_spawn(&sol_cur)) != TRENCH_HANDLE_NIL)
+    while ((h = trench_unit_spawn(&unit_cur)) != TRENCH_HANDLE_NIL)
         spawned++;
-    Check(spawned == TRENCH_TF_SOLDIER_CAPACITY, "the soldier table fills exactly to capacity");
-    Check(trench_tf_soldier_spawn(&sol_cur) == TRENCH_HANDLE_NIL, "a full soldier table refuses to spawn");
+    Check(spawned == TRENCH_UNIT_CAPACITY, "the unit table fills exactly to capacity");
+    Check(trench_unit_spawn(&unit_cur) == TRENCH_HANDLE_NIL, "a full unit table refuses to spawn");
 }
 
 static void OtherKindChecks(void)
@@ -1061,50 +1076,42 @@ static void OtherKindChecks(void)
     Check(actors.col_elevation[0] == 8388607, "iso actor elevation clamps on snap");
     Check(trench_iso_actor_destroy(&actors, ah), "an iso actor destroys");
 
-    /* Trenchfoot kinds: spawn/destroy roundtrips and bool defaults. */
-    TrenchTfEnemyTable enemies;
-    trench_tf_enemy_init(&enemies);
-    uint32_t eh = trench_tf_enemy_spawn(&enemies);
-    Check(eh != TRENCH_HANDLE_NIL && trench_tf_enemy_alive(&enemies, eh), "an enemy spawns");
-    Check(trench_tf_enemy_destroy(&enemies, eh) && !trench_tf_enemy_alive(&enemies, eh),
-          "an enemy destroys");
-    TrenchTfShellTable shells;
-    trench_tf_shell_init(&shells);
-    uint32_t sh = trench_tf_shell_spawn(&shells);
-    Check(sh != TRENCH_HANDLE_NIL && !shells.col_active[0], "a shell spawns inactive");
-    Check(trench_tf_shell_destroy(&shells, sh), "a shell destroys");
-    TrenchTfPropTable props;
-    trench_tf_prop_init(&props);
-    uint32_t ph = trench_tf_prop_spawn(&props);
-    Check(ph != TRENCH_HANDLE_NIL && !props.col_carried[0] && props.col_parent[0] == 0u,
-          "a prop spawns uncarried and unparented");
-    Check(trench_tf_prop_destroy(&props, ph), "a prop destroys");
+    /* Custom game-schema kinds: projectile & game_state roundtrips, defaults, and color/f32 delta. */
+    TrenchProjectileTable proj;
+    trench_projectile_init(&proj);
+    uint32_t ph = trench_projectile_spawn(&proj);
+    Check(ph != TRENCH_HANDLE_NIL && !proj.col_active[0] && proj.col_shooter[0] == 0u,
+          "a projectile spawns inactive and unowned");
+    Check(trench_projectile_destroy(&proj, ph) && !trench_projectile_alive(&proj, ph),
+          "a projectile destroys");
 
-    /* Tf game: an i32/f32-only kind deltas without any q10 snapping. */
-    TrenchTfGameTable game_base, game_cur, game_target;
-    trench_tf_game_init(&game_cur);
-    uint32_t gh = trench_tf_game_spawn(&game_cur);
-    Check(gh != TRENCH_HANDLE_NIL, "a game state spawns");
+    TrenchGameStateTable game_base, game_cur, game_target;
+    trench_game_state_init(&game_cur);
+    uint32_t gh = trench_game_state_spawn(&game_cur);
+    Check(gh != TRENCH_HANDLE_NIL && !game_cur.col_active[0] &&
+              game_cur.col_tint[0].r == 255 && game_cur.col_tint[0].a == 255,
+          "a game_state spawns with default bool and color");
     game_cur.col_seed[0] = 12345;
     game_cur.col_phase_t[0] = 1.25f;
-    game_cur.col_battery_fuse[0] = 0.5f;
-    trench_tf_game_snap_networked(&game_cur);
+    game_cur.col_active[0] = true;
+    trench_game_state_snap_networked(&game_cur);
     memcpy(&game_base, &game_cur, sizeof game_base);
     game_cur.col_phase[0] = 2;
-    game_cur.col_battery_fuse[0] = 0.75f;
+    game_cur.col_tint[0] = (TrenchColor){10, 20, 30, 255};
     uint8_t buf[512];
     TrenchBitWriter bw;
     trench_bw_init(&bw, buf, sizeof buf);
-    Check(trench_tf_game_write_delta(&game_base, &game_cur, &bw), "the game delta writes");
+    Check(trench_game_state_write_delta(&game_base, &game_cur, &bw), "the game_state delta writes");
     TrenchBitReader br;
     trench_br_init(&br, buf, trench_bw_bytes_written(&bw) * 8u);
-    trench_tf_game_init(&game_target);
-    Check(trench_tf_game_read_delta(&game_base, &game_target, &br), "the game delta reads");
-    Check(game_target.col_phase[0] == 2 && game_target.col_seed[0] == 12345,
-          "the game's integer state reconstructs");
-    Check(memcmp(&game_target.col_battery_fuse[0], &game_cur.col_battery_fuse[0], sizeof(float)) == 0 &&
-              memcmp(&game_target.col_phase_t[0], &game_cur.col_phase_t[0], sizeof(float)) == 0,
-          "the game's floats reconstruct bit-exactly");
+    trench_game_state_init(&game_target);
+    Check(trench_game_state_read_delta(&game_base, &game_target, &br), "the game_state delta reads");
+    Check(game_target.col_phase[0] == 2 && game_target.col_seed[0] == 12345 &&
+              game_target.col_active[0] && game_target.col_tint[0].r == 10 &&
+              game_target.col_tint[0].g == 20 && game_target.col_tint[0].b == 30,
+          "the game_state integer, bool, and color fields reconstruct");
+    Check(memcmp(&game_target.col_phase_t[0], &game_cur.col_phase_t[0], sizeof(float)) == 0,
+          "the game_state float reconstructs bit-exactly");
 }
 
 /* ---- Mealy tick 3-stratum & ring buffer ------------------------------------------------------ */
@@ -1488,12 +1495,85 @@ static void MealyRingChecks(void)
           "ring delta reconstructs renderable and iso_actor tables with Q10 clamp");
 }
 
+static void ExtTableRingChecks(void)
+{
+    trench_world_init(&mt_srv);
+    trench_world_init(&mt_cli);
+    trench_world_ring_init(&mt_ring);
+
+    size_t unit_ring_sz = trench_ext_ring_bytes(&trench_unit_vtable);
+    Check(unit_ring_sz == (TRENCH_SNAPSHOT_RING_SIZE + 2u) * sizeof(TrenchUnitTable),
+          "trench_ext_ring_bytes accounts for 32 ring + baseline + scratch slots");
+
+    TrenchUnitTable *srv_units = calloc(1, sizeof *srv_units);
+    TrenchUnitTable *cli_units = calloc(1, sizeof *cli_units);
+    uint8_t *srv_ring_buf = calloc(1, unit_ring_sz);
+    uint8_t *cli_ring_buf = calloc(1, unit_ring_sz);
+    Check(srv_units && cli_units && srv_ring_buf && cli_ring_buf, "ext ring test allocs");
+    if (!srv_units || !cli_units || !srv_ring_buf || !cli_ring_buf)
+    {
+        free(srv_units); free(cli_units); free(srv_ring_buf); free(cli_ring_buf);
+        return;
+    }
+
+    /* Registration validation: reject invalid kind_id (< 4) and duplicate kind_id. */
+    Check(!trench_world_register_table(&mt_srv, &trench_body_vtable, &mt_srv.bodies, NULL),
+          "register_table rejects built-in kind_id < 4");
+    Check(trench_world_register_table(&mt_srv, &trench_unit_vtable, srv_units, srv_ring_buf),
+          "register_table accepts custom unit table on server");
+    Check(!trench_world_register_table(&mt_srv, &trench_unit_vtable, srv_units, srv_ring_buf),
+          "register_table rejects duplicate kind_id");
+    Check(trench_world_register_table(&mt_cli, &trench_unit_vtable, cli_units, cli_ring_buf),
+          "register_table accepts custom unit table on client");
+
+    uint32_t u0 = trench_unit_spawn(srv_units);
+    uint32_t u1 = trench_unit_spawn(srv_units);
+    srv_units->col_pos_x[trench_handle_slot(u0)] = 99999999; /* snapped in world_step */
+    srv_units->col_hp[trench_handle_slot(u0)] = 85;
+    srv_units->col_walk_phase[trench_handle_slot(u0)] = 7.25f;
+    trench_world_step(&mt_srv, NULL, 0u, 1024u);
+    Check(srv_units->col_pos_x[trench_handle_slot(u0)] == 8388607,
+          "trench_world_step runs snap_networked on registered extension tables");
+
+    trench_world_ring_push(&mt_ring, &mt_srv);
+    uint32_t base_tick = mt_srv.tick;
+
+    /* Diverge on server: mutate u0, destroy u1, spawn u2. */
+    srv_units->col_hp[trench_handle_slot(u0)] = 40;
+    srv_units->col_walk_phase[trench_handle_slot(u0)] = 99.0f;
+    Check(trench_unit_destroy(srv_units, u1), "ext ring destroys u1");
+    uint32_t u2 = trench_unit_spawn(srv_units);
+    srv_units->col_score[trench_handle_slot(u2)] = 777u;
+    trench_world_step(&mt_srv, NULL, 0u, 1024u);
+
+    uint8_t delta_buf[16384];
+    size_t delta_bytes = 0u;
+    Check(trench_world_ring_write_delta(&mt_ring, base_tick, &mt_srv, delta_buf, sizeof delta_buf, &delta_bytes),
+          "world ring write_delta encodes registered extension tables");
+    Check(trench_world_ring_read_delta(&mt_ring, base_tick, &mt_cli, delta_buf, delta_bytes),
+          "world ring read_delta decodes registered extension tables");
+    Check(trench_unit_alive(cli_units, u0) && !trench_unit_alive(cli_units, u1) &&
+              trench_unit_alive(cli_units, u2),
+          "ext ring delta reconstructs spawned/destroyed/reused handles");
+    Check(cli_units->col_hp[trench_handle_slot(u0)] == 40 &&
+              cli_units->col_pos_x[trench_handle_slot(u0)] == 8388607 &&
+              cli_units->col_score[trench_handle_slot(u2)] == 777u &&
+              cli_units->col_walk_phase[trench_handle_slot(u0)] == 7.25f,
+          "ext ring delta replicates networked fields and leaves local-only fields isolated");
+
+    free(srv_units);
+    free(cli_units);
+    free(srv_ring_buf);
+    free(cli_ring_buf);
+}
+
 static void MealyTickChecks(void)
 {
     MealyStratum1And2Checks();
     MealyDeterminismChecks();
     MealyHierarchyChecks();
     MealyRingChecks();
+    ExtTableRingChecks();
 }
 
 /* ---- Verified Binary Assets (.rig_c, .spr_c, .map_c, .font_c) -------------------------------- */
@@ -2391,6 +2471,168 @@ done:
     free(cw);
 }
 
+static void MealyNetExtChecks(void)
+{
+    MealyNet *srv = calloc(1, sizeof *srv);
+    MealyNet *cli = calloc(1, sizeof *cli);
+    TrenchWorld *sw = calloc(1, sizeof *sw);
+    TrenchWorld *cw = calloc(1, sizeof *cw);
+    TrenchGameStateTable *sg = calloc(1, sizeof *sg);
+    TrenchUnitTable *su = calloc(1, sizeof *su);
+    TrenchGameStateTable *cg = calloc(1, sizeof *cg);
+    TrenchUnitTable *cu = calloc(1, sizeof *cu);
+    uint8_t *sg_ring = calloc(1, trench_ext_ring_bytes(&trench_game_state_vtable));
+    uint8_t *su_ring = calloc(1, trench_ext_ring_bytes(&trench_unit_vtable));
+    uint8_t *cg_ring = calloc(1, trench_ext_ring_bytes(&trench_game_state_vtable));
+    uint8_t *cu_ring = calloc(1, trench_ext_ring_bytes(&trench_unit_vtable));
+    Check(srv && cli && sw && cw && sg && su && cg && cu &&
+              sg_ring && su_ring && cg_ring && cu_ring,
+          "mealy_net ext allocs");
+    if (!srv || !cli || !sw || !cw || !sg || !su || !cg || !cu ||
+        !sg_ring || !su_ring || !cg_ring || !cu_ring)
+        goto cleanup;
+
+    trench_world_init(sw);
+    trench_world_init(cw);
+    Check(trench_world_register_table(sw, &trench_game_state_vtable, sg, sg_ring) &&
+              trench_world_register_table(sw, &trench_unit_vtable, su, su_ring) &&
+              trench_world_register_table(cw, &trench_game_state_vtable, cg, cg_ring) &&
+              trench_world_register_table(cw, &trench_unit_vtable, cu, cu_ring),
+          "custom extension tables register on both server and client");
+
+    uint32_t b0 = trench_body_spawn(&sw->bodies);
+    uint32_t g0 = trench_game_state_spawn(sg);
+    sg->col_seed[trench_handle_slot(g0)] = 9001;
+    sg->col_phase[trench_handle_slot(g0)] = 1;
+    sg->col_active[trench_handle_slot(g0)] = true;
+    sg->col_tint[trench_handle_slot(g0)] = (TrenchColor){12, 34, 56, 255};
+    uint32_t u0 = trench_unit_spawn(su);
+    su->col_owner[trench_handle_slot(u0)] = b0;
+    su->col_pos_x[trench_handle_slot(u0)] = 2048;
+    su->col_hp[trench_handle_slot(u0)] = 88;
+    su->col_walk_phase[trench_handle_slot(u0)] = 3.5f;
+
+    NetTestState st = {0};
+    MealyConfig cfg = {.game_version = 7u, .world_seed = 42u, .user = &st, .step = NetTestStep};
+    Check(MealyNetHost(srv, sw, &cfg, 0), "ext mealy_net host opens");
+    Check(MealyNetJoin(cli, cw, &cfg, "127.0.0.1", MealyNetPort(srv)), "ext mealy_net join connects");
+    Pump(srv, cli, 240);
+
+    Check(cli->state == MEALY_CLIENT_ACTIVE, "ext handshake reaches ACTIVE");
+    Check(cw->ext_count == 2u && cw->ext_tables[0].table == cg && cw->ext_tables[1].table == cu,
+          "ClientApply preserves ext_tables pointers and ext_count");
+    Check(trench_game_state_alive(cg, g0) && cg->col_seed[trench_handle_slot(g0)] == 9001 &&
+              cg->col_active[trench_handle_slot(g0)] && cg->col_tint[trench_handle_slot(g0)].r == 12 &&
+              trench_unit_alive(cu, u0) && cu->col_owner[trench_handle_slot(u0)] == b0 &&
+              cu->col_pos_x[trench_handle_slot(u0)] == 2048 && cu->col_hp[trench_handle_slot(u0)] == 88 &&
+              cu->col_walk_phase[trench_handle_slot(u0)] == 0.0f,
+          "FULL snapshot replicates custom extension tables");
+
+    /* DELTA replication of custom extension table mutations and spawns. */
+    sg->col_phase[trench_handle_slot(g0)] = 3;
+    su->col_hp[trench_handle_slot(u0)] = 55;
+    uint32_t u1 = trench_unit_spawn(su);
+    su->col_score[trench_handle_slot(u1)] = 321u;
+    Pump(srv, cli, 20);
+    Check(NearCurrent(cli, sw) &&
+              cg->col_phase[trench_handle_slot(g0)] == 3 &&
+              cu->col_hp[trench_handle_slot(u0)] == 55 &&
+              trench_unit_alive(cu, u1) && cu->col_score[trench_handle_slot(u1)] == 321u,
+          "DELTA snapshot replicates custom extension table mutations and spawns");
+
+    /* Eviction fallback (> 32 ticks without ACK) -> FULL re-sync of custom extension tables. */
+    for (int i = 0; i < 70; i++)
+        MealyNetStep(srv, 1.0 / 60.0);
+    su->col_hp[trench_handle_slot(u1)] = 11;
+    Check(trench_unit_destroy(su, u0), "server destroys u0 while client lags");
+    Pump(srv, cli, 240);
+    Check(cli->state == MEALY_CLIENT_ACTIVE && NearCurrent(cli, sw) &&
+              cw->ext_count == 2u && !trench_unit_alive(cu, u0) &&
+              trench_unit_alive(cu, u1) && cu->col_hp[trench_handle_slot(u1)] == 11,
+          "eviction FULL fallback re-syncs custom extension tables");
+
+    MealyNetLeave(cli);
+    MealyNetLeave(srv);
+
+    /* Schema hash mismatch: client missing an extension table registered on server is refused. */
+    trench_world_init(cw);
+    Check(MealyNetHost(srv, sw, &cfg, 0), "ext schema mismatch host opens");
+    Check(MealyNetJoin(cli, cw, &cfg, "127.0.0.1", MealyNetPort(srv)), "ext schema mismatch join connects");
+    Pump(srv, cli, 120);
+    Check(cli->state == MEALY_CLIENT_FAILED,
+          "client missing server's registered extension table is refused by schema_hash");
+    MealyNetLeave(cli);
+    MealyNetLeave(srv);
+
+cleanup:
+    free(srv);
+    free(cli);
+    free(sw);
+    free(cw);
+    free(sg);
+    free(su);
+    free(cg);
+    free(cu);
+    free(sg_ring);
+    free(su_ring);
+    free(cg_ring);
+    free(cu_ring);
+}
+
+static void TrenchGenSchemaHazardChecks(void)
+{
+    const char *gen_bin = "tools/trench-gen/.lake/build/bin/trench_gen";
+    if (access(gen_bin, X_OK) != 0)
+        return;
+
+    const char *hazard_scm = "/tmp/trench_w7a_hazard.schema.scm";
+    const char *bad_id_scm = "/tmp/trench_w7a_bad_id.schema.scm";
+    const char *bad_cap_scm = "/tmp/trench_w7a_bad_cap.schema.scm";
+    const char *out_h = "/tmp/trench_w7a_hazard_out.h";
+    const char *out_c = "/tmp/trench_w7a_hazard_out.c";
+
+    FILE *f = fopen(hazard_scm, "w");
+    if (f)
+    {
+        fputs("(kind \"k\" 4 64 (\"x\" i32 #t))\n"
+              "(stratum \"bad\"\n"
+              "  (kernel \"k1\" (reads (\"k\" \"x\")) (writes (\"k\" \"x\")))\n"
+              "  (kernel \"k2\" (reads (\"k\" \"x\")) (writes)))\n", f);
+        fclose(f);
+        char cmd[512];
+        snprintf(cmd, sizeof cmd, "%s --schema %s --header-out %s --source-out %s >/dev/null 2>&1",
+                 gen_bin, hazard_scm, out_h, out_c);
+        Check(system(cmd) != 0, "trench-gen --schema rejects stratum read/write hazard");
+        remove(hazard_scm);
+    }
+
+    f = fopen(bad_id_scm, "w");
+    if (f)
+    {
+        fputs("(kind \"bad_id\" 3 64 (\"x\" i32 #t))\n", f);
+        fclose(f);
+        char cmd[512];
+        snprintf(cmd, sizeof cmd, "%s --schema %s --header-out %s --source-out %s >/dev/null 2>&1",
+                 gen_bin, bad_id_scm, out_h, out_c);
+        Check(system(cmd) != 0, "trench-gen --schema rejects kindId < 4");
+        remove(bad_id_scm);
+    }
+
+    f = fopen(bad_cap_scm, "w");
+    if (f)
+    {
+        fputs("(kind \"bad_cap\" 4 65 (\"x\" i32 #t))\n", f);
+        fclose(f);
+        char cmd[512];
+        snprintf(cmd, sizeof cmd, "%s --schema %s --header-out %s --source-out %s >/dev/null 2>&1",
+                 gen_bin, bad_cap_scm, out_h, out_c);
+        Check(system(cmd) != 0, "trench-gen --schema rejects non-multiple-of-64 capacity");
+        remove(bad_cap_scm);
+    }
+    remove(out_h);
+    remove(out_c);
+}
+
 int main(void)
 {
     CanvasHeadlessChecks();
@@ -2409,11 +2651,13 @@ int main(void)
     ValidatorChecks();
     SchemaMetaChecks();
     BodyTableChecks();
-    TfSoldierTableChecks();
+    GameExtTableChecks();
     OtherKindChecks();
     MealyTickChecks();
     MealyHardeningChecks();
     MealyNetChecks();
+    MealyNetExtChecks();
+    TrenchGenSchemaHazardChecks();
     BinAssetsChecks();
     if (failures)
     {

@@ -18,4 +18,28 @@ void DrawWorldSurfacesCulled(const WorldSurf *surfaces, int count, const Shader 
                              const TrenchFrustum *frustum);
 /* Drop every cached local bounding sphere; call after unloading or rebuilding mesh vertex data. */
 void WorldDrawInvalidateMeshCache(void);
+
+struct TrenchWorld;
+
+/* Asset table indexed by 1-based IDs stored in TrenchRenderableTable
+   (mesh_id: 1..modelCount selects models[mesh_id - 1];
+    texture_id: 0 = model's own material diffuse texture, 1..textureCount overrides diffuse texture with textures[texture_id - 1];
+    shader_id: 0 = model's own material shader (or override if non-NULL), 1..shaderCount selects shaders[shader_id - 1]). */
+typedef struct TrenchAssetSet
+{
+    const Model *models;
+    uint32_t modelCount;
+    const Texture2D *textures;
+    uint32_t textureCount;
+    const Shader *shaders;
+    uint32_t shaderCount;
+} TrenchAssetSet;
+
+/* Renders all live, visible rows in world->renderables whose attached body is alive,
+   interpolating Q10 local coordinates between col_prev_{x,y,z} and col_pos_{x,y,z} by
+   clamped alpha in [0, 1] (plus parent world offset when parent is alive, and Y-axis yaw
+   in radians from col_yaw), frustum-culling via cached local bounding spheres when
+   frustum != NULL, sorting via the 64-bit radix TrenchRenderQueue, and flushing under GL 2.1. */
+void DrawTrenchWorld(const struct TrenchWorld *world, const TrenchAssetSet *assets,
+                     float alpha, const TrenchFrustum *frustum, const Shader *override);
 #endif
