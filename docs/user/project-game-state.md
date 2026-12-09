@@ -77,4 +77,6 @@ reset round        -> destroy rows -> ArenaSpawnRound -> preserve score if rules
 shutdown           -> save durable facts -> Collision2DWorldFree -> CanvasDestroy
 ```
 
-The headless suite at `tests/headless_sim/main.c` exercises the world, canvas and font contracts this pattern relies on. This is intentionally a documented pattern instead of a bundled game project: games belong outside the engine repository.
+Game-specific simulation tables belong in the project, not in the engine. Declare them in `schema/*.schema.scm` (which `engine-build` compiles via `trench-gen --schema` into `<name>_schema_gen.{h,c}` under `build/gen`), own the generated `Trench<Kind>Table` storage in your game state struct, and register it on the world at init with `trench_world_register_table(&game->world, &trench_<kind>_vtable, &game->units, NULL)` (passing a `TRENCH_ALIGN16` / `calloc` ring buffer of `trench_ext_ring_bytes` bytes instead of `NULL` if replicated over `MealyNet`).
+
+The headless suite at `tests/headless_sim/main.c` exercises the world, extension table, canvas and font contracts this pattern relies on. This is intentionally a documented pattern instead of a bundled game project: games belong outside the engine repository.

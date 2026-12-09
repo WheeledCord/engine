@@ -64,7 +64,10 @@ private def fieldDefaultExpr (f : FieldDecl) : String :=
   | .vec3 => if f.defaultC == "0" then "(TrenchVec3){0.0f, 0.0f, 0.0f}" else f.defaultC
   | .quat => if f.defaultC == "0" then "(TrenchQuat){0.0f, 0.0f, 0.0f, 1.0f}" else f.defaultC
   | .color => if f.defaultC == "0" then "(TrenchColor){0u, 0u, 0u, 0u}" else f.defaultC
-  | .bool => if f.defaultC == "0" then "false" else f.defaultC
+  | .bool =>
+    if f.defaultC == "0" || f.defaultC == "#f" then "false"
+    else if f.defaultC == "#t" then "true"
+    else f.defaultC
   | _ => f.defaultC
 
 private def fieldTargetKindExpr : FieldType → String
@@ -93,6 +96,12 @@ def emitVerifiedHeader : String :=
     "",
     "#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L",
     "#define TRENCH_ALIGN16 _Alignas(16)",
+    "#elif defined(__cplusplus) && __cplusplus >= 201103L",
+    "#define TRENCH_ALIGN16 alignas(16)",
+    "#elif defined(__GNUC__) || defined(__clang__)",
+    "#define TRENCH_ALIGN16 __attribute__((aligned(16)))",
+    "#elif defined(_MSC_VER)",
+    "#define TRENCH_ALIGN16 __declspec(align(16))",
     "#else",
     "#define TRENCH_ALIGN16",
     "#endif",
@@ -616,7 +625,7 @@ private def emitKindHeader (k : KindSchema) : List String :=
     s!"#define {fieldCountMacro} ({fieldCount}u)",
     "",
     s!"typedef struct {structName} \{",
-    s!"    uint64_t live[{wordsMacro}];",
+    s!"    TRENCH_ALIGN16 uint64_t live[{wordsMacro}];",
     s!"    uint64_t awake[{wordsMacro}];",
     s!"    uint64_t teleported[{wordsMacro}];",
     s!"    uint16_t gen[{capMacro}];",

@@ -311,10 +311,14 @@ static void rebuild_hierarchy_and_propagate(TrenchWorld *w) {
 }
 
 size_t trench_ext_ring_bytes(const TrenchTableVTable *vt) {
-    if (vt == NULL) {
+    if (vt == NULL || vt->byte_size == 0u) {
         return 0u;
     }
-    return (size_t)(TRENCH_SNAPSHOT_RING_SIZE + 2u) * vt->byte_size;
+    const size_t slots = (size_t)(TRENCH_SNAPSHOT_RING_SIZE + 2u);
+    if (vt->byte_size > (SIZE_MAX / slots)) {
+        return 0u;
+    }
+    return slots * vt->byte_size;
 }
 
 bool trench_world_register_table(TrenchWorld *w, const TrenchTableVTable *vt,
@@ -322,7 +326,17 @@ bool trench_world_register_table(TrenchWorld *w, const TrenchTableVTable *vt,
     if (w == NULL || vt == NULL || table_storage == NULL) {
         return false;
     }
-    if (vt->name == NULL || vt->kind_id < 4u || vt->capacity == 0u || vt->byte_size == 0u) {
+    if (vt->name == NULL || vt->kind_id < 4u || vt->kind_id > 255u ||
+        vt->capacity == 0u || vt->byte_size == 0u || (vt->byte_size & (size_t)15u) != 0u) {
+        return false;
+    }
+    if (trench_ext_ring_bytes(vt) == 0u) {
+        return false;
+    }
+    if (((uintptr_t)table_storage & (uintptr_t)15u) != 0u) {
+        return false;
+    }
+    if (ring_and_scratch_buf != NULL && ((uintptr_t)ring_and_scratch_buf & (uintptr_t)15u) != 0u) {
         return false;
     }
     if (vt->get_live == NULL || vt->get_gen == NULL || vt->get_high_water == NULL ||

@@ -490,6 +490,27 @@ static void ExtTableScriptChecks(Test *test)
     Check(test, ok && units->count == 1u,
           "stratum 2 refuses ext-destroy!");
 
+    /* SyncTables idempotency + Reload preserving TRENCH_<EXT>_KIND_ID constants. */
+    Check(test, TrenchScriptMealySyncTables(sm) && TrenchScriptMealySyncTables(sm),
+          "TrenchScriptMealySyncTables is idempotent across repeated calls");
+    const char *reload_path = "/tmp/trench_w8_ext_reload.scm";
+    FILE *rf = fopen(reload_path, "w");
+    Check(test, rf != NULL, "ext reload script fixture opens");
+    if (rf)
+    {
+        fputs("(define ext-reloaded-count (length (world-ext-handles TRENCH_UNIT_KIND_ID)))\n"
+              "(define ext-reloaded-id TRENCH_PROJECTILE_KIND_ID)\n", rf);
+        fclose(rf);
+        Check(test, TrenchScriptMealyReload(sm, reload_path), "TrenchScriptMealyReload succeeds");
+        remove(reload_path);
+        ok = TrenchScriptMealyEval(
+            sm, "(and (= ext-reloaded-count 1) (= ext-reloaded-id 6))", &answer);
+        Check(test, ok && answer && strcmp(answer, "#t") == 0,
+              "TrenchScriptMealyReload preserves TRENCH_<EXT>_KIND_ID constants");
+        free(answer);
+        answer = NULL;
+    }
+
     TrenchScriptMealyClose(sm);
     free(mw);
     free(gs);

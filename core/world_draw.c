@@ -331,23 +331,35 @@ void DrawTrenchWorld(const struct TrenchWorld *world, const TrenchAssetSet *asse
             continue;
 
         uint32_t bslot = trench_handle_slot(body);
-        /* world = parent_world + pos (saturating add in mealy_tick), so world - pos recovers the
-           parent's world Q10 origin exactly: 0 for a root body. Interpolating the local step on
-           top of that origin keeps hierarchy motion smooth and a spawn (prev == pos) pop-free. */
-        float ox = (float)(world->world_x[bslot] - bodies->col_pos_x[bslot]);
-        float oy = (float)(world->world_y[bslot] - bodies->col_pos_y[bslot]);
-        float oz = (float)(world->world_z[bslot] - bodies->col_pos_z[bslot]);
-        float px = (float)bodies->col_prev_x[bslot], cx = (float)bodies->col_pos_x[bslot];
-        float py = (float)bodies->col_prev_y[bslot], cy = (float)bodies->col_pos_y[bslot];
-        float pz = (float)bodies->col_prev_z[bslot], cz = (float)bodies->col_pos_z[bslot];
-        float wx = (ox + px + (cx - px) * a) * (1.0f / 1024.0f);
-        float wy = (oy + py + (cy - py) * a) * (1.0f / 1024.0f);
-        float wz = (oz + pz + (cz - pz) * a) * (1.0f / 1024.0f);
+        /* Interpolate local Q10 step along the parent chain (<= TRENCH_MAX_HIERARCHY_DEPTH)
+           so children of moving parents glide smoothly without a 1-tick step jitter. */
+        float qx = 0.0f, qy = 0.0f, qz = 0.0f;
+        uint32_t cur_slot = bslot;
+        for (uint32_t depth = 0u; depth <= TRENCH_MAX_HIERARCHY_DEPTH; ++depth)
+        {
+            float px = (float)bodies->col_prev_x[cur_slot], cx = (float)bodies->col_pos_x[cur_slot];
+            float py = (float)bodies->col_prev_y[cur_slot], cy = (float)bodies->col_pos_y[cur_slot];
+            float pz = (float)bodies->col_prev_z[cur_slot], cz = (float)bodies->col_pos_z[cur_slot];
+            qx += px + (cx - px) * a;
+            qy += py + (cy - py) * a;
+            qz += pz + (cz - pz) * a;
+            uint32_t p = bodies->col_parent[cur_slot];
+            if (p == TRENCH_HANDLE_NIL || !trench_body_alive(bodies, p))
+                break;
+            uint32_t pslot = trench_handle_slot(p);
+            if (pslot == cur_slot || pslot == bslot)
+                break;
+            cur_slot = pslot;
+        }
+        float wx = qx * (1.0f / 1024.0f);
+        float wy = qy * (1.0f / 1024.0f);
+        float wz = qz * (1.0f / 1024.0f);
 
-        /* raylib matrices act on row vectors: MatrixMultiply(rot, trans) rotates in local space
-           first and then places the body in the world, the same order TransformMatrix uses. */
-        Matrix transform = MatrixMultiply(MatrixRotateY(bodies->col_yaw[bslot]),
-                                          MatrixTranslate(wx, wy, wz));
+        /* raylib matrices act on row vectors: compose m->transform * rotY * translate, matching
+           DrawModelEx and DrawWorldSurfaces. */
+        Matrix bodyTransform = MatrixMultiply(MatrixRotateY(bodies->col_yaw[bslot]),
+                                              MatrixTranslate(wx, wy, wz));
+        Matrix transform = MatrixMultiply(m->transform, bodyTransform);
 
         TrenchColor tc = rend->col_tint[slot];
         Color tint = {tc.r, tc.g, tc.b, tc.a};

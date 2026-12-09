@@ -101,6 +101,7 @@ static s7_pointer MealyError(s7_scheme *sc, TrenchScriptMealy *sm, const char *m
    truncation. On a 32-bit target it packs as [kind:8 | gen:12 | slot:12]; kind in 1..255 keeps
    the packed value non-null. */
 #if UINTPTR_MAX >= UINT64_MAX
+typedef char trench_uintptr_must_be_64bit[(sizeof(uintptr_t) >= 8) ? 1 : -1];
 static void *PackHandle(uint32_t kind, uint32_t handle)
 {
     return (void *)(uintptr_t)(((uint64_t)(kind & 0xFFu) << 32) | (uint64_t)handle);
@@ -135,6 +136,10 @@ static s7_pointer MakeHandle(s7_scheme *sc, TrenchScriptMealy *sm, uint32_t kind
 {
     if (handle == TRENCH_HANDLE_NIL || kind == 0u || kind > 255u)
         return s7_f(sc);
+#if UINTPTR_MAX < UINT64_MAX
+    if (trench_handle_slot(handle) > 0x0FFFu)
+        return s7_f(sc);
+#endif
     /* The default c_type free is a no-op: the value is a packed handle, not a heap pointer. */
     return s7_make_c_object(sc, sm->handleTag, PackHandle(kind, handle));
 }
@@ -1746,15 +1751,31 @@ TrenchScriptMealy *TrenchScriptMealyOpen(TrenchWorld *world)
     return sm;
 }
 
+/* Match TrenchGen.EmitC.toUpperSnakeCase: split on _, -, space, and uppercase transitions. */
 static void FormatKindIdConst(const char *kind_name, char *out, size_t cap)
 {
     size_t pos = 0u;
     const char *prefix = "TRENCH_";
     for (size_t i = 0u; prefix[i] && pos + 1u < cap; ++i)
         out[pos++] = prefix[i];
+    bool in_part = false;
+    bool pending_sep = false;
     for (size_t i = 0u; kind_name && kind_name[i] && pos + 9u < cap; ++i)
     {
         unsigned char c = (unsigned char)kind_name[i];
+        if (c == '_' || c == '-' || c == ' ')
+        {
+            if (in_part)
+                pending_sep = true;
+            in_part = false;
+            continue;
+        }
+        if ((c >= 'A' && c <= 'Z') && in_part)
+            pending_sep = true;
+        if (pending_sep && pos + 10u < cap)
+            out[pos++] = '_';
+        pending_sep = false;
+        in_part = true;
         if (c >= 'a' && c <= 'z')
             out[pos++] = (char)(c - 'a' + 'A');
         else if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
@@ -1802,7 +1823,13 @@ bool TrenchScriptMealySyncTables(TrenchScriptMealy *sm)
     {
         const TrenchTableVTable *vt = sm->ext[i].vt;
         if (!InitSchema(sc, sm, &sm->ext[i].schema, vt->fields, vt->field_count))
+        {
+            for (uint32_t j = 0u; j < i; ++j)
+                FreeSchema(&sm->ext[j].schema);
+            memset(sm->ext, 0, sizeof sm->ext);
+            sm->extCount = 0u;
             return false;
+        }
         cached = s7_cons(sc, sm->ext[i].kindSym, cached);
         s7_gc_protect_via_location(sc, cached, sm->extCacheLoc);
         for (uint32_t f = 0u; f < sm->ext[i].schema.count; ++f)

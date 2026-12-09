@@ -2606,6 +2606,45 @@ static void DrawTrenchWorldChecks(void)
     Check(Same(Pixel(rt, 160, 120), BLACK),
           "a frustum looking elsewhere culls the on-screen cube to zero pixels");
 
+    /* 6. Moving parent hierarchical interpolation: when a parent body moves in the same tick,
+          its child interpolates smoothly along the parent chain instead of jumping to the
+          parent's end-of-tick world position at alpha = 0. */
+    trench_world_init(&world);
+    uint32_t movParent = TrenchTestBody(&world, 0, -2048, 0, 0);
+    uint32_t movChild = TrenchTestBody(&world, movParent, 0, 0, 0);
+    uint32_t mpSlot = trench_handle_slot(movParent);
+    uint32_t mcSlot = trench_handle_slot(movChild);
+    world.bodies.col_prev_x[mpSlot] = -2048;
+    world.bodies.col_pos_x[mpSlot] = 2048;
+    world.world_x[mpSlot] = 2048;
+    world.world_x[mcSlot] = 2048;
+    TrenchTestRenderable(&world, movChild, 1, 1, 0, white); /* green child */
+    int mcLo[3], mcHi[3];
+    for (int i = 0; i < 3; i++)
+    {
+        TrenchTestDraw(rt, cam, &world, &assets, stepAlpha[i], NULL, NULL);
+        TrenchTestExtent(rt, 120, GREEN, &mcLo[i], &mcHi[i]);
+    }
+    Check(mcLo[0] >= 0 && mcLo[1] >= 0 && mcLo[2] >= 0,
+          "child of moving parent rasterizes at all interpolation alphas");
+    Check(abs(2 * (mcLo[1] + mcHi[1]) - (mcLo[0] + mcHi[0] + mcLo[2] + mcHi[2])) <= 1 &&
+              mcHi[0] < mcLo[2],
+          "child of moving parent interpolates smoothly along parent chain without 1-tick step jitter");
+
+    /* 7. model->transform composition: a non-identity Model.transform composes before body transform. */
+    Model shiftedModel = model;
+    shiftedModel.transform = MatrixTranslate(0.0f, 2.0f, 0.0f);
+    Model twoModels[2] = {model, shiftedModel};
+    TrenchAssetSet assets2 = assets;
+    assets2.models = twoModels;
+    assets2.modelCount = 2;
+    trench_world_init(&world);
+    uint32_t originBody = TrenchTestBody(&world, 0, 0, 0, 0);
+    TrenchTestRenderable(&world, originBody, 2, 0, 0, white); /* red shifted cube -> y = +2 (row 60) */
+    TrenchTestDraw(rt, cam, &world, &assets2, 1.0f, NULL, NULL);
+    Check(Same(Pixel(rt, 160, 60), RED) && Same(Pixel(rt, 160, 120), BLACK),
+          "DrawTrenchWorld composes model->transform before the body transform");
+
     /* UnloadMaterial releases the red diffuse and the maps; the rest is ours to free. */
     UnloadMaterial(mat);
     UnloadTexture(greenTex);

@@ -1516,9 +1516,24 @@ static void ExtTableRingChecks(void)
         return;
     }
 
-    /* Registration validation: reject invalid kind_id (< 4) and duplicate kind_id. */
+    /* Registration validation: reject invalid kind_id (< 4 or > 255), unaligned buffers, and duplicate kind_id. */
+    Check(sizeof(TrenchBodyTable) % 16u == 0u && sizeof(TrenchUnitTable) % 16u == 0u &&
+              sizeof(TrenchGameStateTable) % 16u == 0u,
+          "TRENCH_ALIGN16 ensures all generated table byte_sizes are multiples of 16 in C99");
     Check(!trench_world_register_table(&mt_srv, &trench_body_vtable, &mt_srv.bodies, NULL),
           "register_table rejects built-in kind_id < 4");
+    TrenchTableVTable bad_id_vt = trench_unit_vtable;
+    bad_id_vt.kind_id = 256u;
+    Check(!trench_world_register_table(&mt_srv, &bad_id_vt, srv_units, srv_ring_buf),
+          "register_table rejects kind_id > 255");
+    Check(!trench_world_register_table(&mt_srv, &trench_unit_vtable, srv_units, srv_ring_buf + 1),
+          "register_table rejects unaligned ring_and_scratch_buf");
+    Check(!trench_world_register_table(&mt_srv, &trench_unit_vtable, (uint8_t *)srv_units + 8, NULL),
+          "register_table rejects unaligned table_storage");
+    TrenchTableVTable bad_sz_vt = trench_unit_vtable;
+    bad_sz_vt.byte_size = SIZE_MAX / 2u;
+    Check(trench_ext_ring_bytes(&bad_sz_vt) == 0u,
+          "trench_ext_ring_bytes refuses size_t multiplication overflow");
     Check(trench_world_register_table(&mt_srv, &trench_unit_vtable, srv_units, srv_ring_buf),
           "register_table accepts custom unit table on server");
     Check(!trench_world_register_table(&mt_srv, &trench_unit_vtable, srv_units, srv_ring_buf),
@@ -2540,6 +2555,73 @@ static void MealyNetExtChecks(void)
               trench_unit_alive(cu, u1) && cu->col_score[trench_handle_slot(u1)] == 321u,
           "DELTA snapshot replicates custom extension table mutations and spawns");
 
+    /* Transactional rollback: ext #0 (game_state) decodes cleanly, ext #1 (unit) fails read_delta;
+       neither live cg nor cw->tick may be mutated by the failed delta. */
+    uint32_t held_tick = cli->tick;
+    int32_t held_phase = cg->col_phase[trench_handle_slot(g0)];
+    TrenchWorld *bad_w = calloc(1, sizeof *bad_w);
+    TrenchGameStateTable *bad_g = calloc(1, sizeof *bad_g);
+    TrenchUnitTable *bad_u = calloc(1, sizeof *bad_u);
+    uint8_t *bad_g_ring = calloc(1, trench_ext_ring_bytes(&trench_game_state_vtable));
+    uint8_t *bad_u_ring = calloc(1, trench_ext_ring_bytes(&trench_unit_vtable));
+    if (bad_w && bad_g && bad_u && bad_g_ring && bad_u_ring)
+    {
+        trench_world_init(bad_w);
+        trench_world_register_table(bad_w, &trench_game_state_vtable, bad_g, bad_g_ring);
+        trench_world_register_table(bad_w, &trench_unit_vtable, bad_u, bad_u_ring);
+        /* Build a delta from cli->ring at held_tick: mutate game_state (#0) and unit (#1),
+           then truncate inside unit (#1) so game_state decodes cleanly and unit fails. */
+        memcpy(&bad_w->bodies, &cw->bodies, sizeof cw->bodies);
+        memcpy(&bad_w->renderables, &cw->renderables, sizeof cw->renderables);
+        memcpy(&bad_w->iso_actors, &cw->iso_actors, sizeof cw->iso_actors);
+        memcpy(bad_g, cg, sizeof *bad_g);
+        memcpy(bad_u, cu, sizeof *bad_u);
+        bad_w->tick = held_tick + 1u;
+        bad_g->col_phase[trench_handle_slot(g0)] = 999;
+        uint8_t full_blob[16384];
+        size_t full_bytes = 0u;
+        bool wrote_g_only = false;
+        /* Measure byte offset after ext #0 by first writing with unchanged unit, then mutating unit. */
+        TrenchBitWriter bw_hdr;
+        trench_bw_init(&bw_hdr, full_blob, sizeof full_blob);
+        trench_bw_put_bits(&bw_hdr, bad_w->tick, 32u);
+        const TrenchWorldSnapshot *base_snap = &cli->ring.slots[held_tick & (TRENCH_SNAPSHOT_RING_SIZE - 1u)];
+        const void *base_g = cg_ring + (size_t)(held_tick & (TRENCH_SNAPSHOT_RING_SIZE - 1u)) * trench_game_state_vtable.byte_size;
+        wrote_g_only = trench_body_write_delta(&base_snap->bodies, &bad_w->bodies, &bw_hdr) &&
+                       trench_renderable_write_delta(&base_snap->renderables, &bad_w->renderables, &bw_hdr) &&
+                       trench_iso_actor_write_delta(&base_snap->iso_actors, &bad_w->iso_actors, &bw_hdr) &&
+                       trench_game_state_write_delta(base_g, bad_g, &bw_hdr);
+        if (wrote_g_only)
+            trench_bw_put_bits(&bw_hdr, UINT64_C(1), 1u); /* start unit block_changed=1, omit its masks so unit read_delta fails */
+        size_t trunc_bytes = trench_bw_bytes_written(&bw_hdr);
+        if (wrote_g_only && !bw_hdr.overflow && trunc_bytes > 0u && trunc_bytes <= MEALY_CHUNK_PAYLOAD)
+        {
+            unsigned char pkt[8 + MEALY_CHUNK_HEADER + MEALY_CHUNK_PAYLOAD];
+            CoreNetWriter pw = CoreNetWriterBegin(pkt, sizeof pkt);
+            CoreNetWriteU32(&pw, MEALY_MAGIC);
+            CoreNetWriteU8(&pw, (uint8_t)MEALY_PROTOCOL);
+            CoreNetWriteU8(&pw, MEALY_MSG_WORLD_DELTA_CHUNK);
+            CoreNetWriteU16(&pw, 0u);
+            CoreNetWriteU32(&pw, bad_w->tick);
+            CoreNetWriteU32(&pw, held_tick);
+            CoreNetWriteU16(&pw, 0u);
+            CoreNetWriteU16(&pw, 1u);
+            CoreNetWriteU16(&pw, (uint16_t)trunc_bytes);
+            memcpy(pkt + 8 + MEALY_CHUNK_HEADER, full_blob, trunc_bytes);
+            CoreNetSend(&srv->ep, srv->actors[0].peer, 0, pkt, 8 + MEALY_CHUNK_HEADER + trunc_bytes, true);
+            CoreNetFlush(&srv->ep);
+            for (int k = 0; k < 4; ++k)
+                MealyNetStep(cli, 1.0 / 60.0);
+            Check(cli->tick == held_tick && cg->col_phase[trench_handle_slot(g0)] == held_phase,
+                  "ClientApply rolls back ext #0 when ext #1 read_delta fails");
+        }
+        (void)full_bytes;
+    }
+    free(bad_w); free(bad_g); free(bad_u); free(bad_g_ring); free(bad_u_ring);
+    Pump(srv, cli, 30);
+    Check(cli->state == MEALY_CLIENT_ACTIVE && NearCurrent(cli, sw),
+          "client recovers cleanly after partial ext delta rollback");
+
     /* Eviction fallback (> 32 ticks without ACK) -> FULL re-sync of custom extension tables. */
     for (int i = 0; i < 70; i++)
         MealyNetStep(srv, 1.0 / 60.0);
@@ -2561,6 +2643,36 @@ static void MealyNetExtChecks(void)
     Pump(srv, cli, 120);
     Check(cli->state == MEALY_CLIENT_FAILED,
           "client missing server's registered extension table is refused by schema_hash");
+    MealyNetLeave(cli);
+    MealyNetLeave(srv);
+
+    /* Schema hash mismatch when server has ring_and_scratch_buf != NULL and client passes NULL. */
+    trench_world_init(cw);
+    Check(trench_world_register_table(cw, &trench_game_state_vtable, cg, NULL) &&
+              trench_world_register_table(cw, &trench_unit_vtable, cu, NULL),
+          "client registers ext tables with NULL ring_and_scratch_buf");
+    Check(MealyNetHost(srv, sw, &cfg, 0), "ring-flag mismatch host opens");
+    Check(MealyNetJoin(cli, cw, &cfg, "127.0.0.1", MealyNetPort(srv)), "ring-flag mismatch join connects");
+    Pump(srv, cli, 120);
+    Check(cli->state == MEALY_CLIENT_FAILED,
+          "client with NULL ext ring_buf is refused by schema_hash when server replicates ext");
+    MealyNetLeave(cli);
+    MealyNetLeave(srv);
+
+    /* Both sides pass ring_and_scratch_buf == NULL: SendFull/ClientApply guard NULL safely. */
+    trench_world_init(sw);
+    trench_world_init(cw);
+    uint32_t b_null = trench_body_spawn(&sw->bodies);
+    sw->bodies.col_pos_x[trench_handle_slot(b_null)] = 1024;
+    Check(trench_world_register_table(sw, &trench_unit_vtable, su, NULL) &&
+              trench_world_register_table(cw, &trench_unit_vtable, cu, NULL),
+          "both sides register ext table with NULL ring_and_scratch_buf");
+    Check(MealyNetHost(srv, sw, &cfg, 0), "NULL-ring host opens");
+    Check(MealyNetJoin(cli, cw, &cfg, "127.0.0.1", MealyNetPort(srv)), "NULL-ring join connects");
+    Pump(srv, cli, 120);
+    Check(cli->state == MEALY_CLIENT_ACTIVE && NearCurrent(cli, sw) &&
+              trench_body_alive(&cw->bodies, b_null),
+          "SendFull and ClientApply guard NULL ext ring_and_scratch_buf without crashing");
     MealyNetLeave(cli);
     MealyNetLeave(srv);
 
@@ -2629,6 +2741,84 @@ static void TrenchGenSchemaHazardChecks(void)
         Check(system(cmd) != 0, "trench-gen --schema rejects non-multiple-of-64 capacity");
         remove(bad_cap_scm);
     }
+    const char *good_scm = "/tmp/trench_w8_edge_good.schema.scm";
+    const char *dup_field_scm = "/tmp/trench_w8_dup_field.schema.scm";
+    const char *dup_kind_scm = "/tmp/trench_w8_dup_kind.schema.scm";
+    const char *high_id_scm = "/tmp/trench_w8_high_id.schema.scm";
+    const char *bad_ident_scm = "/tmp/trench_w8_bad_ident.schema.scm";
+
+    /* Edge-case valid schema: comments, negative default "-1", all field types, bool #f, field named "field". */
+    f = fopen(good_scm, "w");
+    if (f)
+    {
+        fputs("; leading comment\n"
+              "(kind \"edge_case\" 4 64\n"
+              "  (\"neg\"   i32  #t \"-1\")\n"
+              "  (\"flag\"  bool #t #f)\n"
+              "  (\"v2\"    vec2 #t)\n"
+              "  (\"v3\"    vec3 #t)\n"
+              "  (\"q\"     quat #t)\n"
+              "  (\"col\"   color #t)\n"
+              "  (\"qpos\"  q10  #t \"-256\")\n"
+              "  (\"ref\"   (handle \"body\") #t)\n"
+              "  (field   i32  #f \"7\"))\n", f);
+        fclose(f);
+        char cmd[512];
+        snprintf(cmd, sizeof cmd, "%s --schema %s --header-out %s --source-out %s >/dev/null 2>&1",
+                 gen_bin, good_scm, out_h, out_c);
+        Check(system(cmd) == 0,
+              "trench-gen --schema accepts comments, negative defaults, all types, bool #f, and literal field name");
+        remove(good_scm);
+    }
+
+    f = fopen(dup_field_scm, "w");
+    if (f)
+    {
+        fputs("(kind \"k\" 4 64 (\"x\" i32 #t) (\"x\" f32 #t))\n", f);
+        fclose(f);
+        char cmd[512];
+        snprintf(cmd, sizeof cmd, "%s --schema %s --header-out %s --source-out %s >/dev/null 2>&1",
+                 gen_bin, dup_field_scm, out_h, out_c);
+        Check(system(cmd) != 0, "trench-gen --schema rejects duplicate field names within a kind");
+        remove(dup_field_scm);
+    }
+
+    f = fopen(dup_kind_scm, "w");
+    if (f)
+    {
+        fputs("(kind \"k\" 4 64 (\"x\" i32 #t))\n(kind \"k\" 5 64 (\"y\" i32 #t))\n", f);
+        fclose(f);
+        char cmd[512];
+        snprintf(cmd, sizeof cmd, "%s --schema %s --header-out %s --source-out %s >/dev/null 2>&1",
+                 gen_bin, dup_kind_scm, out_h, out_c);
+        Check(system(cmd) != 0, "trench-gen --schema rejects duplicate kind names");
+        remove(dup_kind_scm);
+    }
+
+    f = fopen(high_id_scm, "w");
+    if (f)
+    {
+        fputs("(kind \"high_id\" 256 64 (\"x\" i32 #t))\n", f);
+        fclose(f);
+        char cmd[512];
+        snprintf(cmd, sizeof cmd, "%s --schema %s --header-out %s --source-out %s >/dev/null 2>&1",
+                 gen_bin, high_id_scm, out_h, out_c);
+        Check(system(cmd) != 0, "trench-gen --schema rejects kindId > 255");
+        remove(high_id_scm);
+    }
+
+    f = fopen(bad_ident_scm, "w");
+    if (f)
+    {
+        fputs("(kind \"1bad\" 4 64 (\"x\" i32 #t))\n", f);
+        fclose(f);
+        char cmd[512];
+        snprintf(cmd, sizeof cmd, "%s --schema %s --header-out %s --source-out %s >/dev/null 2>&1",
+                 gen_bin, bad_ident_scm, out_h, out_c);
+        Check(system(cmd) != 0, "trench-gen --schema rejects invalid C identifier name");
+        remove(bad_ident_scm);
+    }
+
     remove(out_h);
     remove(out_c);
 }

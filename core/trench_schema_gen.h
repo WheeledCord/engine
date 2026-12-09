@@ -17,7 +17,7 @@ extern "C" {
 #define TRENCH_BODY_FIELD_COUNT (13u)
 
 typedef struct TrenchBodyTable {
-    uint64_t live[TRENCH_BODY_WORDS];
+    TRENCH_ALIGN16 uint64_t live[TRENCH_BODY_WORDS];
     uint64_t awake[TRENCH_BODY_WORDS];
     uint64_t teleported[TRENCH_BODY_WORDS];
     uint16_t gen[TRENCH_BODY_CAPACITY];
@@ -57,7 +57,7 @@ bool trench_body_read_delta(const TrenchBodyTable *baseline, TrenchBodyTable *ta
 #define TRENCH_RENDERABLE_FIELD_COUNT (6u)
 
 typedef struct TrenchRenderableTable {
-    uint64_t live[TRENCH_RENDERABLE_WORDS];
+    TRENCH_ALIGN16 uint64_t live[TRENCH_RENDERABLE_WORDS];
     uint64_t awake[TRENCH_RENDERABLE_WORDS];
     uint64_t teleported[TRENCH_RENDERABLE_WORDS];
     uint16_t gen[TRENCH_RENDERABLE_CAPACITY];
@@ -90,7 +90,7 @@ bool trench_renderable_read_delta(const TrenchRenderableTable *baseline, TrenchR
 #define TRENCH_ISO_ACTOR_FIELD_COUNT (7u)
 
 typedef struct TrenchIsoActorTable {
-    uint64_t live[TRENCH_ISO_ACTOR_WORDS];
+    TRENCH_ALIGN16 uint64_t live[TRENCH_ISO_ACTOR_WORDS];
     uint64_t awake[TRENCH_ISO_ACTOR_WORDS];
     uint64_t teleported[TRENCH_ISO_ACTOR_WORDS];
     uint16_t gen[TRENCH_ISO_ACTOR_CAPACITY];

@@ -18,7 +18,7 @@ ships both beside the headers. There is no separate binding table to keep in syn
 
 ## Rows as handles
 
-Every engine row — a body, renderable, iso actor, or one of the generated `tf_*` kinds — is a
+Every engine row — a body, renderable, iso actor, or a registered game extension kind — is a
 packed `trench-handle` c-object. The handle's generation and slot live in the c-object's value
 pointer, so wrapping a row allocates nothing and collecting one frees nothing.
 
@@ -74,6 +74,10 @@ World and rows:
 | `(mark-teleported!)` | mark this row as teleported (stratum 2) |
 | `(ctx-dt-q10)` / `(ctx-inbox-tag)` / `(ctx-input-count)` / `(ctx-input i)` | this tick's context |
 | `(world-bodies)` | every live body handle, ascending slot order |
+| `(ext-spawn! kind-id)` | spawn a row in a registered extension table (outside stratum 2) |
+| `(ext-destroy! h)` | destroy an extension row (outside stratum 2) |
+| `(ext-alive? h)` | whether the extension handle names a live row (safe in stratum 2) |
+| `(world-ext-handles kind-id)` | every live handle of a registered extension kind, ascending slot order |
 
 Canvas (requires `TrenchScriptMealyBindCanvas`; every call errors cleanly when unbound):
 
@@ -102,13 +106,21 @@ constants are defined directly from the C headers instead.
 
 ```c
 TrenchWorld world;
+TrenchUnitTable units;
 trench_world_init(&world);
-TrenchScriptMealy *script = TrenchScriptMealyOpen(&world);   /* installs world.body_handler */
+trench_world_register_table(&world, &trench_unit_vtable, &units, NULL); /* optional game kinds */
+TrenchScriptMealy *script = TrenchScriptMealyOpen(&world);   /* installs world.body_handler & syncs tables */
 TrenchScriptMealyBindCanvas(script, canvas);                 /* optional, any time */
 TrenchScriptMealyLoad(script, "scripts/main.scm");
 /* ... trench_world_step(&world, inputs, count, dt_q10) each fixed update ... */
 TrenchScriptMealyClose(script);
 ```
+
+Extension tables registered before `TrenchScriptMealyOpen` are synced automatically (`TRENCH_<KIND>_KIND_ID`
+constants, kind/field symbols, and cross-table `(handle "<target>")` bindings); if you register more
+tables later, call `TrenchScriptMealySyncTables(script)`. Inside Stratum 2 (`on-body-tick`), scripts
+can read extension fields and call `ext-alive?` / `world-ext-handles`, while mutations (`set!`,
+`ext-spawn!`, `ext-destroy!`) are refused to preserve row isolation.
 
 `TrenchScriptMealyLoad` loads into the game environment, a sublet of the rootlet, so the prelude
 and builtins stay reachable. `TrenchScriptMealyReload` loads into a fresh environment and swaps it

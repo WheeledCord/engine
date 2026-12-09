@@ -111,6 +111,21 @@ and this snapshot does not are named so the receiver drops them. The codecs are 
 same schema as the tables (`core/trench_schema_gen.h`), bit-exact and verified
 (`core/trench_verified.h`).
 
+Game-specific extension tables generated from `schema/*.schema.scm` (`trench-gen --schema`) replicate
+the same way without heap allocation inside the step loop. Allocate a 16-byte aligned
+(`TRENCH_ALIGN16` or `calloc`) buffer of `trench_ext_ring_bytes(&trench_<kind>_vtable)` bytes
+(32 snapshot ring slots + zero baseline + transactional scratch slot) and register each table on
+both host and joiner in the same order before `MealyNetHost` / `MealyNetJoin`:
+
+```c
+uint8_t *unit_ring = calloc(1, trench_ext_ring_bytes(&trench_unit_vtable));
+trench_world_register_table(&world, &trench_unit_vtable, &units, unit_ring);
+```
+
+`SchemaHash` folds every registered extension table's metadata (including whether a replication ring
+buffer is attached), so mismatched schemas are refused at `WELCOME`, and `ClientApply` decodes all
+built-in and extension tables into their scratch slots before swapping the live world.
+
 Two rules keep this safe. A baseline the *sender* no longer holds falls back to a reliable full
 snapshot against a zero baseline, which is always readable. A baseline the *receiver* does not hold
 means the packet cannot be reconstructed, so it is deliberately not applied — the client re-acks

@@ -17,7 +17,7 @@ extern "C" {
 #define TRENCH_GAME_STATE_FIELD_COUNT (5u)
 
 typedef struct TrenchGameStateTable {
-    uint64_t live[TRENCH_GAME_STATE_WORDS];
+    TRENCH_ALIGN16 uint64_t live[TRENCH_GAME_STATE_WORDS];
     uint64_t awake[TRENCH_GAME_STATE_WORDS];
     uint64_t teleported[TRENCH_GAME_STATE_WORDS];
     uint16_t gen[TRENCH_GAME_STATE_CAPACITY];
@@ -49,7 +49,7 @@ bool trench_game_state_read_delta(const TrenchGameStateTable *baseline, TrenchGa
 #define TRENCH_UNIT_FIELD_COUNT (9u)
 
 typedef struct TrenchUnitTable {
-    uint64_t live[TRENCH_UNIT_WORDS];
+    TRENCH_ALIGN16 uint64_t live[TRENCH_UNIT_WORDS];
     uint64_t awake[TRENCH_UNIT_WORDS];
     uint64_t teleported[TRENCH_UNIT_WORDS];
     uint16_t gen[TRENCH_UNIT_CAPACITY];
@@ -85,7 +85,7 @@ bool trench_unit_read_delta(const TrenchUnitTable *baseline, TrenchUnitTable *ta
 #define TRENCH_PROJECTILE_FIELD_COUNT (4u)
 
 typedef struct TrenchProjectileTable {
-    uint64_t live[TRENCH_PROJECTILE_WORDS];
+    TRENCH_ALIGN16 uint64_t live[TRENCH_PROJECTILE_WORDS];
     uint64_t awake[TRENCH_PROJECTILE_WORDS];
     uint64_t teleported[TRENCH_PROJECTILE_WORDS];
     uint16_t gen[TRENCH_PROJECTILE_CAPACITY];

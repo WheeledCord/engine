@@ -33,6 +33,7 @@ static uint32_t SchemaHash(const TrenchWorld *world) {
             for (const char *s = vt->name; s && *s; ++s) { h ^= (uint8_t)*s; h *= 16777619u; }
             h ^= vt->kind_id; h *= 16777619u;
             h ^= vt->capacity; h *= 16777619u;
+            h ^= (world->ext_tables[k].ring_and_scratch_buf != NULL) ? 1u : 0u; h *= 16777619u;
             h ^= vt->field_count; h *= 16777619u;
             for (uint32_t i = 0u; i < vt->field_count; i++) h = HashFieldMeta(h, &vt->fields[i]);
         }

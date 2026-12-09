@@ -18,6 +18,12 @@ extern "C" {
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 #define TRENCH_ALIGN16 _Alignas(16)
+#elif defined(__cplusplus) && __cplusplus >= 201103L
+#define TRENCH_ALIGN16 alignas(16)
+#elif defined(__GNUC__) || defined(__clang__)
+#define TRENCH_ALIGN16 __attribute__((aligned(16)))
+#elif defined(_MSC_VER)
+#define TRENCH_ALIGN16 __declspec(align(16))
 #else
 #define TRENCH_ALIGN16
 #endif

@@ -90,14 +90,31 @@ private def parseSExprs (src : String) : Except String (List SExpr) := do
   let toks ← tokenizeGo src.toList []
   parseTokensGo toks [] []
 
+private def isValidIdent (s : String) : Bool :=
+  match s.toList with
+  | [] => false
+  | c :: cs =>
+    (c.isAlpha || c == '_') &&
+    cs.all fun ch => ch.isAlphanum || ch == '_' || ch == '-'
+
+private def expectIdent : SExpr → Except String String
+  | .str s | .atom s =>
+    if isValidIdent s then .ok s
+    else .error s!"Invalid identifier '{s}' (must start with letter/_ and contain only alphanumerics, _, -)"
+  | .list _ => .error "Expected string or symbol identifier, got list"
+
 private def expectName : SExpr → Except String String
   | .str s => if s.isEmpty then .error "Expected non-empty name string" else .ok s
   | .atom s => if s.isEmpty then .error "Expected non-empty identifier" else .ok s
   | .list _ => .error "Expected string or symbol, got list"
 
 private def expectText : SExpr → Except String String
-  | .str s => .ok s
-  | .atom s => .ok s
+  | .str s =>
+    if s.isEmpty || s.toList.all Char.isWhitespace then .error "Expected non-empty default expression"
+    else .ok s
+  | .atom s =>
+    if s.isEmpty then .error "Expected non-empty default expression"
+    else .ok s
   | .list _ => .error "Expected string or atom, got list"
 
 private def expectNat : SExpr → Except String Nat
@@ -123,19 +140,19 @@ private def parseFieldType : SExpr → Except String FieldType
   | .atom "color" => .ok .color
   | .atom "q10" | .atom "q10_coord" | .atom "q10Coord" => .ok .q10Coord
   | .list [.atom "handle", target] => do
-    let t ← expectName target
+    let t ← expectIdent target
     .ok (.handle t)
   | _ => .error "Unknown field type (expected bool, i32, u32, f32, vec2, vec3, quat, color, q10, or (handle \"target\"))"
 
 private def parseFieldArgs (args : List SExpr) : Except String FieldDecl :=
   match args with
   | [nameExpr, tyExpr, netExpr] => do
-    let name ← expectName nameExpr
+    let name ← expectIdent nameExpr
     let ty ← parseFieldType tyExpr
     let networked ← expectBool netExpr
     .ok { name, ty, networked, defaultC := "0" }
   | [nameExpr, tyExpr, netExpr, defExpr] => do
-    let name ← expectName nameExpr
+    let name ← expectIdent nameExpr
     let ty ← parseFieldType tyExpr
     let networked ← expectBool netExpr
     let defaultC ← expectText defExpr
@@ -144,16 +161,13 @@ private def parseFieldArgs (args : List SExpr) : Except String FieldDecl :=
 
 private def parseField : SExpr → Except String FieldDecl
   | .list (.atom "field" :: rest) =>
-    if rest.length == 3 || rest.length == 4 then
-      match rest with
-      | _ :: tyCandidate :: _ =>
-        -- Distinguish (field name type #t) vs a field literally named "field": ("field" type #t)
-        match parseFieldType tyCandidate with
-        | .ok _ => parseFieldArgs (.atom "field" :: rest)
-        | .error _ => parseFieldArgs rest
-      | _ => parseFieldArgs rest
-    else
-      parseFieldArgs rest
+    match rest with
+    | [tyCandidate, _] | [tyCandidate, _, _] =>
+      -- Distinguish a field literally named "field" (field type #t [def]) from (field name type #t [def])
+      match parseFieldType tyCandidate with
+      | .ok _ => parseFieldArgs (.atom "field" :: rest)
+      | .error _ => parseFieldArgs rest
+    | _ => parseFieldArgs rest
   | .list xs => parseFieldArgs xs
   | _ => .error "Expected field declaration list"
 
@@ -188,7 +202,7 @@ private def parseCapExpr : SExpr → Except String Nat
 private def parseKind (args : List SExpr) : Except String KindSchema :=
   match args with
   | nameExpr :: idExpr :: capExpr :: fieldItems => do
-    let name ← expectName nameExpr
+    let name ← expectIdent nameExpr
     let kindId ← parseIdExpr idExpr
     let capacity ← parseCapExpr capExpr
     if kindId < 4 || kindId > 255 then
@@ -202,12 +216,12 @@ private def parseKind (args : List SExpr) : Except String KindSchema :=
 
 private def parseColRef : SExpr → Except String ColRef
   | .list [.atom "col", kindExpr, fieldExpr] => do
-    let kind ← expectName kindExpr
-    let field ← expectName fieldExpr
+    let kind ← expectIdent kindExpr
+    let field ← expectIdent fieldExpr
     .ok { kind, field }
   | .list [kindExpr, fieldExpr] => do
-    let kind ← expectName kindExpr
-    let field ← expectName fieldExpr
+    let kind ← expectIdent kindExpr
+    let field ← expectIdent fieldExpr
     .ok { kind, field }
   | _ => .error "Expected column reference (<kind> <field>)"
 

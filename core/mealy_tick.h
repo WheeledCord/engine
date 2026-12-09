@@ -181,6 +181,9 @@ bool trench_ctx_emit_fx(TrenchRowCtx *ctx, TrenchFxEvent fx);
 bool trench_world_push_cmd(TrenchWorld *w, TrenchCmd cmd);
 
 size_t trench_ext_ring_bytes(const TrenchTableVTable *vt);
+/* Registers a game extension table (kind_id in 4..255). Both table_storage and
+ * ring_and_scratch_buf (when non-NULL) must be 16-byte aligned (TRENCH_ALIGN16 or calloc),
+ * and vt->byte_size must be a multiple of 16. */
 bool trench_world_register_table(TrenchWorld *w, const TrenchTableVTable *vt,
                                  void *table_storage, void *ring_and_scratch_buf);
 
