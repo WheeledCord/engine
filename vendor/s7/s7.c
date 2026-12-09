@@ -1912,14 +1912,25 @@ static s7_pointer Too_Many_Arguments_String, Not_Enough_Arguments_String, Cant_B
   A_Boolean_String, A_Byte_Vector_String, A_Format_Port_String, A_Let_String, A_List_String, A_Non_Constant_Symbol_String,
   A_Non_Negative_Integer_String, A_Normal_Procedure_String, A_Normal_Real_String, A_Number_String, A_Procedure_String, A_Procedure_Or_A_Macro_String,
   A_Proper_List_String, A_Random_State_Object_String, A_Rational_String, A_Sequence_String, A_Symbol_String, A_Thunk_String, A_Valid_Radix_String,
-  An_Association_List_String, An_Eq_Func_String, An_Input_File_Port_String, An_Input_Port_String, An_Input_String_Port_String, An_Open_Input_Port_String,
-  An_Open_Output_Port_String, An_Output_Port_Or_F_String, An_Output_File_Port_String, An_Output_Port_String, An_Output_String_Port_String,
+  An_Association_List_String, An_Eq_Func_String, An_Input_Port_String, An_Open_Input_Port_String,
+  An_Open_Output_Port_String, An_Output_Port_Or_F_String, An_Output_Port_String,
   An_Unsigned_Byte_String, Caaar_A_List_String, Caadr_A_List_String, Caar_A_List_String, Cadar_A_List_String, Caddr_A_List_String,
   Cadr_A_List_String, Car_A_List_String, Cdaar_A_List_String, Cdadr_A_List_String, Cdar_A_List_String, Cddar_A_List_String,
   Cdddr_A_List_String, Cddr_A_List_String, Cdr_A_List_String, Immutable_Error_String, It_Is_Infinite_String, It_Is_Nan_String,
   It_Is_Negative_String, It_Is_Too_Large_String, It_Is_Too_Small_String, Parameter_Set_Twice_String, Result_Is_Too_Large_String,
   Something_Applicable_String, Too_Many_Indices_String, Intermediate_Too_Large_String,
   Format_String_1, Format_String_2, Format_String_3, Format_String_4, Keyword_Value_Missing_String;
+
+/* Trench patch 3 (see PATCHES.md): these four permanent-string roots are assigned in
+   init_strings but never read anywhere in s7.c. At -O1/-O2 the optimizer drops the dead
+   statics, leaving their Malloc'd cells unreachable at exit (an LSan "direct leak" of
+   4 x 48 bytes). `used` keeps the roots emitted, so the cells stay reachable exactly
+   like every other permanent string; s7 never frees permanent strings by design. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((used))
+#endif
+static s7_pointer An_Input_File_Port_String, An_Input_String_Port_String,
+  An_Output_File_Port_String, An_Output_String_Port_String;
 
 static bool t_number_p[Num_Types], t_small_real_p[Num_Types], t_rational_p[Num_Types], t_real_p[Num_Types], t_big_number_p[Num_Types];
 static bool t_simple_p[Num_Types], t_structure_p[Num_Types], t_immutable_p[Num_Types], t_procedure_p[Num_Types], t_applicable_p[Num_Types];

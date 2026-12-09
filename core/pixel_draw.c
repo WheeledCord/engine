@@ -60,9 +60,10 @@ bool CoreDrawPixelPath(const Vector2 *points, size_t count, bool closed, Color c
 bool PixelDitherDensity(const unsigned char *density, unsigned char *ink, int width, int height)
 {
     if (!density || !ink || width<1 || height<1) return false;
-    float *err=calloc((size_t)(width+2)*(size_t)(height+2),sizeof *err);
+    /* Widen before adding the halo: width+2 in int would overflow for width > INT_MAX-2. */
+    float *err=calloc(((size_t)width+2)*((size_t)height+2),sizeof *err);
     if (!err) return false;
-#define ERR(x, y) err[(size_t)(y)*(size_t)(width+2)+(size_t)(x)]
+#define ERR(x, y) err[(size_t)(y)*((size_t)width+2)+(size_t)(x)]
     for (int y=0;y<height;y++)
         for (int x=0;x<width;x++)
         {

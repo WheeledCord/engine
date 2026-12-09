@@ -63,3 +63,29 @@ load-and-compare on x86, so there is no measurable cost.
 **Compatibility:** identical results for all inputs, including embedded NULs (the compare is
 still over exactly `n` bytes, never stopping at a NUL). Only active when `s7_Aligned` is 0 on
 x86, exactly as before.
+
+## 3. Retain the four never-read permanent-string roots (`An_*_File/String_Port_String`)
+
+**Where:** the `/* these are constants (hence the upper case) */` static declaration block
+(search for `An_Input_File_Port_String`).
+
+**What:** `An_Input_File_Port_String`, `An_Input_String_Port_String`,
+`An_Output_File_Port_String` and `An_Output_String_Port_String` are moved out of the big
+`static s7_pointer` list into their own declaration marked `__attribute__((used))` under
+`#if defined(__GNUC__) || defined(__clang__)`. Nothing else changes; `init_strings` still
+assigns them exactly as upstream.
+
+**Why:** these four roots are written once in `init_strings` and never read anywhere in
+`s7.c`. At `-O1`/`-O2` GCC eliminates the dead statics (the `make_permanent_string` calls
+survive for their side effect), so at process exit the four `Malloc`'d cells — 48 bytes each,
+192 bytes total — are unreachable and LeakSanitizer reports them as direct leaks. Every other
+permanent string survives because its root is read somewhere, keeping its cell reachable.
+`used` forces the four roots to be emitted, so their cells stay reachable like all the others
+and LSan runs clean with no suppression file. s7 never frees permanent-string cells by design
+(they live outside every GC; see the `s7_free` comment), so retention — not freeing — is the
+correct fix.
+
+**Compatibility:** no behavior change; the strings are still created once per process and
+still never freed, exactly as upstream. On compilers without the attribute the declaration is
+plain, as before. Verified with `nm` (the four roots present in `.bss`) and a zero-report
+`detect_leaks=1` run at `-O2` with `--gc-sections`.

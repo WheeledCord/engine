@@ -262,9 +262,11 @@ static bool CullBones(Model *model, ModelAnimation *animations, int animationCou
             if (!keep[b])
                 continue;
             BoneInfo bone = model->bones[b];
-            while (bone.parent >= 0 && !keep[bone.parent])
+            /* Bound the walk like the ancestor closure above: a corrupt file can name a parent
+               past the end of the bone array. */
+            while (bone.parent >= 0 && bone.parent < count && !keep[bone.parent])
                 bone.parent = model->bones[bone.parent].parent;
-            bone.parent = bone.parent >= 0 ? map[bone.parent] : -1;
+            bone.parent = (bone.parent >= 0 && bone.parent < count) ? map[bone.parent] : -1;
             model->bones[to] = bone;
             model->bindPose[to] = model->bindPose[b];
             for (int a = 0; a < animationCount; a++)
@@ -752,6 +754,20 @@ static bool BuildNodeMesh(Builder *builder, const ufbx_node *node, const int *bo
             uint32_t made = ufbx_triangulate_face(triangles, scratch, mesh, face);
             for (uint32_t t = 0; ok && t < made * 3; t++)
             {
+                /* Flush only between triangles, never mid-triangle: a chunk's indexCount must
+                   stay a multiple of 3, or triangleCount truncates the partial triangle and the
+                   next chunk starts index-misaligned. Room for 3 fresh corners is guaranteed at
+                   the flush, so WelderVertex cannot fill the chunk inside a triangle (welding
+                   may reuse indices, making the flush conservative by at most 2 vertices). */
+                if (t % 3 == 0 && welder.count > WELD_CHUNK_LIMIT - 3)
+                {
+                    if (!AddWeldedMesh(builder, &welder, material, boneCount))
+                    {
+                        ok = false;
+                        break;
+                    }
+                    WelderReset(&welder);
+                }
                 uint32_t index = triangles[t];
                 Corner c = {0};
                 ufbx_vec3 p = ufbx_get_vertex_vec3(&mesh->vertex_position, index);
@@ -941,9 +957,12 @@ static bool ImportUfbx(ImportedModel *out, const char *path, const ModelImportOp
     int materials = (int)scene->materials.count + 1;
     if (ok)
     {
-        model->materialCount = materials;
         model->materials = RL_CALLOC((size_t)materials, sizeof(Material));
         ok = model->materials != NULL;
+        /* Publish the count only once the array exists: the failure path runs
+           UnloadModelTextures, which walks materialCount entries of materials. */
+        if (ok)
+            model->materialCount = materials;
         const char *directory = GetDirectoryPath(path);
         int textured = 0;
         for (int i = 0; ok && i < materials; i++)
@@ -1104,7 +1123,10 @@ static void Retarget(const Model *target, const Matrix *bindLocal, const int *so
 {
     Matrix *global = malloc((size_t)target->boneCount * sizeof *global);
     if (!global)
+    {
+        TraceLog(LOG_WARNING, "MODEL: retarget ran out of memory; the frame keeps its bind pose");
         return;
+    }
     for (int b = 0; b < target->boneCount; b++)
     {
         int p = target->bones[b].parent;
@@ -1215,7 +1237,10 @@ int ModelImportAnimations(ImportedModel *m, const char *path, const ModelImportO
         Model other = LoadModel(path);
         int count = 0;
         ModelAnimation *clips = LoadModelAnimations(path, &count);
-        Matrix *local = other.boneCount > 0 ? malloc((size_t)other.boneCount * sizeof *local) : NULL;
+        /* Zeroed, not merely allocated: the per-frame write loop is bounded by the clip's own
+           boneCount, so a clip with fewer bones than the model would otherwise leave slots
+           unwritten that Retarget still reads through the name-match source[] mapping. */
+        Matrix *local = other.boneCount > 0 ? calloc((size_t)other.boneCount, sizeof *local) : NULL;
         Matrix *rest = other.boneCount > 0 ? BindLocals(&other) : NULL;
         for (int b = 0; b < m->model.boneCount; b++)
         {
@@ -1325,8 +1350,17 @@ bool ModelImport(ImportedModel *out, const char *path, const ModelImportOptions 
                 out->animations = clips;
                 out->animationCount = count;
                 out->clipFps = malloc((size_t)count * sizeof *out->clipFps);
-                for (int i = 0; out->clipFps && i < count; i++)
-                    out->clipFps[i] = RAYLIB_GLTF_FPS;
+                if (out->clipFps)
+                    for (int i = 0; i < count; i++)
+                        out->clipFps[i] = RAYLIB_GLTF_FPS;
+                else
+                {
+                    /* clipFps is indexed alongside the animations: without it, drop the clips
+                       rather than publish animations whose rates array is NULL. */
+                    UnloadModelAnimations(clips, count);
+                    out->animations = NULL;
+                    out->animationCount = 0;
+                }
             }
         }
         Report(out, "%s via raylib: %d mesh(es), %d bone(s), %d clip(s). ", Extension(path),
@@ -1407,6 +1441,8 @@ bool ModelImportSetAlbedo(ImportedModel *m, const char *path)
    otherwise; no variable-length array. */
 static void UnloadModelTextures(Model *model)
 {
+    if (!model->materials)
+        return;
     unsigned int fallback = rlGetTextureIdDefault();
     size_t slots = (size_t)model->materialCount * MAX_MATERIAL_MAPS;
     unsigned int local[128];
@@ -1457,7 +1493,7 @@ void ModelImportFree(ImportedModel *m)
         UnloadModelAnimations(m->animations, m->animationCount);
     free(m->clipFps);
     UnloadModelTextures(&m->model);
-    if (m->model.meshCount || m->model.materialCount)
+    if (m->model.meshCount || m->model.materialCount || m->model.boneCount)
         UnloadModel(m->model);
     *m = (ImportedModel){0};
 }

@@ -24,10 +24,10 @@ linked guide explains authoring where one exists.
 | Textures | Surface maps: colour plus height in one texture, normal derived from it | `core/shaders/surface_map.glsl`; [texture baking](../user/texture-baking.md) |
 | Text | Compiled `.font_c` fonts: UTF-8 draw and measure, binary-search glyphs, white-texel rects and nine-slices on one atlas | `core/font.h` |
 | Animation | Skeleton poses, clips, blending, aim, GPU skinning | `core/skeleton.h`, `core/animation.h`, `core/playback.h` |
-| Animation | Load a binary `.rig` file (bones, rest matrices, per-vertex weights, pose clips) into skeleton/animation data an Actor can play | `core/rig_file.h` |
-| Sprites | Grid atlases, animation, ground anchors | `core/sprite_sheet.h` |
+| Animation | Load a binary `.rig` file (bones, rest matrices, per-vertex weights, pose clips) into skeleton/animation data an Actor can play; a sibling `.rig_c` compiled container is preferred automatically | `core/rig_file.h`, `core/bin_assets.h` |
+| Sprites | Grid atlases, animation, ground anchors; a sibling `.spr_c` compiled atlas loads directly, with no text parsing or image decode | `core/sprite_sheet.h`, `core/bin_assets.h` |
 | Sprites | Anchored scale/tint/flip/rotation presentation and deterministic draw ordering | `core/sprite_sheet.h` |
-| Isometric | Trimetric tile/hex conversion, ordering, neighbours | `core/iso_grid.h` |
+| Isometric | Trimetric tile/hex conversion, ordering, neighbours; `.map_c` binary map cache (`IsoMapSaveBinary`/`IsoMapLoadBinary`) | `core/iso_grid.h`, `core/iso_map.h` |
 | Camera | FPS camera and viewmodel helpers | `core/fps_camera.h`, `core/viewmodel.h` |
 | Camera | Optional 2D follow, bounds, interpolation, and world/screen conversion | `core/camera2d.h`; [2D guide](../user/2d-space.md) |
 | Transforms | 2D/3D movement, conversion, bounded turns | `core/transform.h` |

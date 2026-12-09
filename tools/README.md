@@ -6,7 +6,8 @@ and `uv_bake` may include each other or vendor/ufbx and vendor/tinyfiledialogs. 
 before compiling anything.
 
 `write_engine_pc.py` writes the modular `.pc` files for an SDK tree — one per module archive, plus
-the `engine` runtime umbrella — with the paths that tree was put at and the engine revision it was
+the `engine-core` runtime umbrella (core without the gameplay modules) and the full `engine`
+umbrella — with the paths that tree was put at and the engine revision it was
 built from, so anything built against it can name the engine it used. `make sdk` and `make install`
 both call it, which is why an SDK works from wherever it is.
 

@@ -2862,6 +2862,98 @@ static void ModelIndexedMeshChecks(void)
     Check(glIsTexture(fallback) == GL_TRUE, "the default texture still lives after freeing a textured model");
 }
 
+// ---- a >65535-vertex mesh splits at a triangle boundary, never mid-triangle ----------------------
+static void ModelChunkSeamChecks(void)
+{
+    /* A fan of 65599 triangles around one shared centre: 65601 unique positions, so the welder
+       must split into two uint16 chunks. The sharing is the point: with wholly disjoint triangles
+       the unique-vertex count only ever reaches 65535 at a triangle start, but here every triangle
+       after the first adds exactly one new corner, so the chunk fills at a triangle's THIRD corner
+       -- the old mid-triangle flush truncated that triangle and index-misaligned every triangle
+       after it in chunk 1. Triangle i is (centre, a_i, a_{i+1}) with a_i = (i+1, 1, 0): planar,
+       consistent -Z winding, integer coordinates that survive the import bit-exactly. */
+    enum { RING = 65600, TRIS = RING - 1, SEAM = 65531 };
+    char objPathBuf[256];
+    snprintf(objPathBuf, sizeof objPathBuf, "%s", Scratch("regression_seam.obj"));
+    FILE *f = fopen(objPathBuf, "w");
+    Check(f != NULL, "the 65601-vertex fan OBJ fixture opens");
+    if (f)
+    {
+        fputs("v 0 0 0\n", f); /* the shared centre, OBJ index 1 */
+        for (int i = 0; i < RING; i++)
+            fprintf(f, "v %d 1 0\n", i + 1);
+        for (int i = 0; i < TRIS; i++)
+            fprintf(f, "f 1 %d %d\n", i + 2, i + 3);
+        fclose(f);
+    }
+    ImportedModel m = {0};
+    bool loaded = ModelImport(&m, objPathBuf, NULL);
+    Check(loaded, "the >65535-vertex fan imports");
+    if (loaded)
+    {
+        Check(m.model.meshCount == 2, "the fan splits into exactly two welded chunks");
+        int total = 0;
+        bool sane = m.model.meshCount == 2;
+        for (int c = 0; c < m.model.meshCount; c++)
+        {
+            const Mesh *mesh = &m.model.meshes[c];
+            total += mesh->triangleCount;
+            if (!mesh->indices || mesh->vertexCount > 65535 || mesh->triangleCount <= 0)
+                sane = false;
+            else
+                for (int k = 0; k < mesh->triangleCount * 3; k++)
+                    if (mesh->indices[k] >= mesh->vertexCount)
+                        sane = false;
+        }
+        Check(sane, "every chunk is indexed, holds <=65535 vertices, and every index names its own chunk");
+        Check(total == TRIS, "no triangle is dropped or truncated across the 65535 seam");
+        if (sane)
+        {
+            const Mesh *a = &m.model.meshes[0], *b = &m.model.meshes[1];
+            /* The boundary flush fires at the first triangle start with count > 65532; the fan's
+               count is triangles+2, so chunk 0 holds 65531 triangles and 65533 vertices. */
+            Check(a->triangleCount == SEAM && a->vertexCount == SEAM + 2,
+                  "chunk 0 flushes at a triangle boundary, 65531 whole triangles");
+            Check(b->triangleCount == TRIS - SEAM, "chunk 1 holds exactly the remaining triangles");
+            /* Spot-check the actual coordinates of chunk 1's first triangle: fan triangle SEAM,
+                       corner for corner. Any mid-triangle split shifts these by one or two corners. */
+            const float seamWant[9] = {0, 0, 0, 65532, 1, 0, 65533, 1, 0};
+            bool seamExact = true;
+            for (int k = 0; k < 3; k++)
+            {
+                const float *p = &b->vertices[b->indices[k] * 3];
+                for (int j = 0; j < 3; j++)
+                    if (p[j] != seamWant[k * 3 + j])
+                        seamExact = false;
+            }
+            Check(seamExact, "chunk 1's first triangle is fan triangle 65531 corner-for-corner (zero seam shift)");
+            /* And the whole stream: every triangle of both chunks against the generator, so a
+               misalignment anywhere -- not just at the seam -- fails. */
+            bool aligned = true;
+            for (int c = 0; c < 2 && aligned; c++)
+            {
+                const Mesh *mesh = &m.model.meshes[c];
+                int base = c == 0 ? 0 : SEAM;
+                for (int t = 0; t < mesh->triangleCount && aligned; t++)
+                {
+                    int g = base + t;
+                    const float want[9] = {0, 0, 0, (float)(g + 1), 1, 0, (float)(g + 2), 1, 0};
+                    for (int k = 0; k < 3; k++)
+                    {
+                        const float *p = &mesh->vertices[mesh->indices[t * 3 + k] * 3];
+                        for (int j = 0; j < 3; j++)
+                            if (p[j] != want[k * 3 + j])
+                                aligned = false;
+                    }
+                }
+            }
+            Check(aligned, "every triangle in both chunks matches the generated fan exactly");
+        }
+    }
+    ModelImportFree(&m);
+    remove(objPathBuf);
+}
+
 // ---- the skinned vertex shader links with both its own and a minimal fragment shader -------------
 static void SkinnedShaderLinkChecks(void)
 {
@@ -2946,6 +3038,7 @@ int main(int argc, char **argv)
     PixelBresenhamChecks();
     ModelTextureChecks();
     ModelIndexedMeshChecks();
+    ModelChunkSeamChecks();
     PlaybackChecks();
     SpriteSheetChecks();
     SpriteTrimChecks();
