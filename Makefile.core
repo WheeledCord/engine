@@ -23,14 +23,15 @@ GAMEPLAY_OBJ := $(patsubst gameplay/%.c,$(BUILD)/gameplay_%.o,$(GAMEPLAY_SRC))
 SCRIPT_SRC := $(wildcard gameplay/script/*.c)
 SCRIPT_OBJ := $(patsubst gameplay/%.c,$(BUILD)/gameplay_%.o,$(SCRIPT_SRC)) $(BUILD)/vendor/s7.o
 CFLAGS := -std=c99 -O2 -g -Wall -Wextra -Wpedantic -Werror -DGRAPHICS_API_OPENGL_21 \
+	-ffunction-sections -fdata-sections \
 	-Ivendor/enet/include -Ivendor/ufbx -Ivendor/tinyfiledialogs
-LDLIBS := -lm -lpthread -ldl -lGL -lX11
+LDLIBS := -Wl,--gc-sections -lm -lpthread -ldl -lGL -lX11
 RAYLIB_CFLAGS := -DSUPPORT_FILEFORMAT_BDF
 RAYLIB_REV := $(shell git -C raylib rev-parse HEAD 2>/dev/null)
 # What the SDK says it is: the revision it was built from, and whether that tree had uncommitted
 # changes, so a build can always be traced back to an engine someone can check out.
 ENGINE_REV := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)$(shell git diff --quiet 2>/dev/null || echo -dirty)
-.PHONY: sdk install sdk-example run-authoring all run test-gameplay test-regression integration smoke full-check api-docs-update docs-check script-api clean boundary FORCE
+.PHONY: sdk install all run test-gameplay test-regression integration smoke full-check api-docs-update docs-check script-api clean boundary FORCE
 # A normal build produces the engine and its authoring tools. Tests are opt-in commands below.
 all: $(BUILD)/libcore.a $(BUILD)/libgameplay.a $(BUILD)/libscript.a
 # Re-export whenever the raylib checkout moves: the stamp only changes when the revision does, and
@@ -131,14 +132,6 @@ install: sdk
 	cp -r $(SDK)/include $(SDK)/lib $(SDK)/bin $(SDK)/share $(PREFIX)/
 	python3 tools/write_engine_pc.py --prefix "$(abspath $(PREFIX))" --revision "$(ENGINE_REV)" --out $(PREFIX)/lib/pkgconfig/engine.pc
 	@echo "Installed to $(PREFIX). PKG_CONFIG_PATH=$(PREFIX)/lib/pkgconfig"
-# A project outside this repository, built the way any of them is. The games and the editor live
-# in the workspace beside the engine, so this is where they are unless told otherwise.
-WORKSPACE ?= ..
-sdk-example: sdk
-	$(SDK)/bin/engine-build $(WORKSPACE)/Games/authoring-demo --sdk $(SDK)
-
-run-authoring: sdk
-	$(SDK)/bin/engine-build $(WORKSPACE)/Games/authoring-demo --sdk $(SDK) --run
 run: $(BUILD)/core_integration
 	./$(BUILD)/core_integration
 test-gameplay: $(BUILD)/gameplay_integration

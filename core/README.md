@@ -107,20 +107,6 @@ Modules are ordinary C translation units, built into `build/core/libcore.a`. Pub
   `UiNextId` gives a widget an identity of the caller's choosing, so a press survives relabelling. A normal button creates its compact indent automatically;
   `UiButtonBare` is the explicit escape hatch for flush button stacks already inside one indent.
 - `ui_layout`: standard-gap row and column cursors, equal cells and conventional grouped indents.
-- `ui_document`: a saved layout — a sized, styled surface plus its elements — with versioned
-  plain-text load/save, drawn by editor and runtime through one call so it looks the same in both.
-  Chrome and elements are separable for editors that draw between them. Every element names its
-  container outright, so moving or resizing one never changes what holds it; contents are drawn over
-  their container and clipped to it. Elements carry anchors, minimum and maximum sizes and an
-  optional container flow; `UiDocumentResolve` places them for any other content size in one integer
-  pass, leaving the authored rectangles alone. Siblings that stretch divide the change and stop at
-  their own minimums without ever overlapping, and `UiDocumentMinimumSize` reports the size that
-  actually fits. An element can carry a name, and `UiDocumentActivated` tells a game which one was
-  used, so one layout can hold more than one button.
-- `ui_editor`: topmost rectangle picking, eight-handle move/resize, selection handles, and snapping
-  to a grid, to other rectangles' edges and centres, to the conventional gap and to whole rows,
-  reporting the guide lines it matched. Snap distances, grid pitch and what counts as conventional
-  are the caller's policy.
 - `ui_menu`: right-click menus with screen-clamped cascading submenus and visible chain movement when
   space is made at a screen edge.
 - `ui_browser`: a folder as a grid to pick from, images as thumbnails loaded a few a frame, with a
@@ -165,10 +151,10 @@ different codepoint list, or pass a loaded `Font` whose lifetime they own.
 
 `EngineRun` sets the data root from `EngineConfig.engine_path`, or the executable's directory when
 that is null, walking up until the engine's own `core/` data is in reach — an executable in a build
-directory sits several levels below it. Shader, font and layout loads resolve through it; writes
+directory sits several levels below it. Shader and font loads resolve through it; writes
 never redirect, since the caller is naming where the file should go.
 
-Ownership: shader tables own loaded shaders; the uniform registry copies names but borrows shaders. MB transfers buffers to raylib when uploaded. Actor borrows its model, clips and aim-joint list, and owns its pose state. Call `ActorUploadPose` immediately before drawing each instance when models are shared. Models load through raylib's loaders; the engine's own formats are the sprite-sheet sidecar, UI documents, scenes, saves and input maps.
+Ownership: shader tables own loaded shaders; the uniform registry copies names but borrows shaders. MB transfers buffers to raylib when uploaded. Actor borrows its model, clips and aim-joint list, and owns its pose state. Call `ActorUploadPose` immediately before drawing each instance when models are shared. Models load through raylib's loaders; the engine's own formats are the sprite-sheet sidecar, scenes and script save files.
 
 `make` always runs `tools/check_core_dependencies.py` on compiler-produced dependency lists for core sources and headers before compilation/linking. Relative, absolute and transitive includes escaping the allowed roots fail the build. The executable project includes only core headers and system C headers. This is build enforcement, not a sandbox against deliberately disabling the build rules.
 

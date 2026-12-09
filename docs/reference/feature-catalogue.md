@@ -11,8 +11,6 @@ linked guide explains authoring where one exists.
 | Runtime | GPU capability contract | `core/capabilities.h` |
 | Input | Raw input, actions, axes, vectors, and focus-safe relative pointer capture | `core/input.h`; [mouse capture](../user/mouse-capture.md) |
 | Files | Data-root resolution, checked reads, atomic writes | `core/file.h` |
-| Files | Versioned named-field save files with migration | `core/save.h` |
-| Input | Named actions with saved, rebindable bindings | `core/input_map.h` |
 | Networking | ENet-backed client/server endpoints, peer events, reliable messages and replaceable snapshots | `core/network.h`; [networking](../user/networking.md) |
 | Networking | Declarative replicated-object schemas, stable identities, ownership checks, full snapshots, stale-snapshot rejection, and interpolation against server time | `core/net_sync.h`; [networking](../user/networking.md) |
 | Networking | Fixed server tick, a separate snapshot rate, and the client clock that draws the world in the past | `core/net_clock.h`; [networking](../user/networking.md) |
@@ -33,7 +31,7 @@ linked guide explains authoring where one exists.
 | Transforms | 2D/3D movement, conversion, bounded turns | `core/transform.h` |
 | Collision | Optional circles/AABBs, layer/mask filtering, overlap and sweep queries, spatial hash | `core/collision2d.h`; [2D guide](../user/2d-space.md) |
 | UI | Immediate widgets, text input, clipping, menus, panels | `core/ui.h`, `core/ui_menu.h`, `core/ui_containers.h` |
-| UI authoring | Layout/document load-save-resolve and editing helpers | `core/ui_document.h`, `core/ui_editor.h`, `core/ui_layout.h` |
+| UI authoring | Row/column layout cursors, equal cells and conventional grouped indents | `core/ui_layout.h` |
 | Gameplay | Generational entity world and lifecycle | `gameplay/entity.h`; [gameplay guide](../user/gameplay.md) |
 | Gameplay | Typed entity fields and scene files | `gameplay/fields.h`, `gameplay/scene.h` |
 | Gameplay | Ordered update/draw system registry | `gameplay/systems.h` |

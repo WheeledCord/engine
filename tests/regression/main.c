@@ -31,25 +31,19 @@
 #include "core/animation.h"
 #include "core/rig_file.h"
 #include "core/file.h"
-#include "core/save.h"
-#include "core/input_map.h"
 #include "core/waypoints.h"
 #include "gameplay/iso_move.h"
 #include "core/transform.h"
 #include "core/ui.h"
-#include "core/ui_document.h"
 #include "core/ui_containers.h"
 #include "gameplay/runtime.h"
 #include "gameplay/script/script_s7.h"
 #include "gameplay/scene.h"
 #include "rlgl.h"
 #include <GL/gl.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/resource.h>
-#include <sys/stat.h>
 #include <math.h>
 #include <time.h>
 #include <unistd.h>
@@ -290,158 +284,7 @@ static void InputChecks(void)
           "a missing relative pointer owner fails without camera motion");
 }
 
-// ---- documents ------------------------------------------------------------------------------------
-#define LRTB (UI_ANCHOR_LEFT | UI_ANCHOR_RIGHT | UI_ANCHOR_TOP | UI_ANCHOR_BOTTOM)
-#define LRT (UI_ANCHOR_LEFT | UI_ANCHOR_RIGHT | UI_ANCHOR_TOP)
-
-static UiElement *Add(UiDocument *d, UiElementType type, UiRect r, unsigned anchors)
-{
-    UiElement *e = UiDocumentAdd(d, type, r, type == UI_ELEMENT_BUTTON ? "B" : "");
-    e->anchors = anchors;
-    return e;
-}
-
-static void DrawingChecks(void)
-{
-    RenderTexture2D target = LoadRenderTexture(200, 100);
-    // A container stored after its contents must still be drawn under them.
-    UiDocument d = {0};
-    UiDocumentInit(&d, 200, 100, UI_SURFACE_SCREEN, "");
-    UiRect well = {10, 10, 100, 40}, button = {11, 11, 98, 38};
-    Add(&d, UI_ELEMENT_BUTTON, button, LRT);
-    Add(&d, UI_ELEMENT_INDENT, well, LRTB);
-    UiDocumentSetParent(&d, 0, 1);
-    EngineInput idle = Mouse(190, 90, false, false, false);
-    BeginTextureMode(target);
-    ClearBackground(BLACK);
-    UiBeginFrame(&ui, &idle, (UiRect){0, 0, 200, 100});
-    UiDocumentDraw(&ui, &d, (Vector2){0, 0}, false);
-    UiEndFrame(&ui);
-    EndTextureMode();
-    Check(Same(Pixel(target, 11, 11), WHITE), "contents are drawn over the container that holds them");
-    UiDocumentFree(&d);
-
-    // A child that cannot shrink with its container is clipped by it, not drawn across the surface.
-    UiDocumentInit(&d, 200, 100, UI_SURFACE_SCREEN, "");
-    UiElement *region = Add(&d, UI_ELEMENT_INDENT, (UiRect){10, 10, 100, 40}, LRTB);
-    region->flow = UI_FLOW_FREE;
-    region->maxWidth = 50; // narrower than the button it holds, which therefore has to be clipped
-    Add(&d, UI_ELEMENT_BUTTON, (UiRect){11, 11, 98, 38}, UI_ANCHOR_LEFT | UI_ANCHOR_TOP);
-    BeginTextureMode(target);
-    ClearBackground(BLACK);
-    UiBeginFrame(&ui, &idle, (UiRect){0, 0, 200, 100});
-    UiDocumentDrawSized(&ui, &d, (Vector2){0, 0}, 200, 100, false);
-    UiEndFrame(&ui);
-    EndTextureMode();
-    const UiRect *r = UiDocumentResolve(&ui, &d, 200, 100);
-    Check(r[0].width == 50 && r[1].width > 50 && Same(Pixel(target, 80, 30), BLACK),
-          "a container clips what it holds, however big the contents are");
-    UiDocumentFree(&d);
-    UnloadRenderTexture(target);
-}
-
-static void ResolveStack(bool bottomUp, UiRect out[3])
-{
-    UiDocument d = {0};
-    UiDocumentInit(&d, 100, 90, UI_SURFACE_SCREEN, "");
-    UiElement *well = Add(&d, UI_ELEMENT_INDENT, (UiRect){0, 0, 100, 90}, LRTB);
-    well->flow = UI_FLOW_AUTO;
-    int ys[3] = {1, 31, 61};
-    for (int i = 0; i < 3; i++)
-        Add(&d, UI_ELEMENT_BUTTON, (UiRect){1, ys[bottomUp ? 2 - i : i], 98, 28}, LRT);
-    const UiRect *r = UiDocumentResolve(&ui, &d, 100, 150);
-    for (int i = 0; i < 3; i++)
-        out[i] = r[1 + i];
-    UiDocumentFree(&d);
-}
-
-static void LayoutChecks(void)
-{
-    UiRect down[3], up[3];
-    ResolveStack(false, down);
-    ResolveStack(true, up);
-    Check(down[0].x == down[1].x && down[0].y != down[1].y && up[0].x == up[1].x &&
-              up[0].y != up[1].y,
-          "a stack divides downwards whichever order its contents were added in");
-
-    // Siblings that both stretch must never end up on top of each other.
-    UiDocument d = {0};
-    UiDocumentInit(&d, 210, 40, UI_SURFACE_SCREEN, "");
-    UiElement *a = Add(&d, UI_ELEMENT_BUTTON, (UiRect){0, 0, 100, 24}, LRT);
-    UiElement *b = Add(&d, UI_ELEMENT_BUTTON, (UiRect){110, 0, 100, 24}, LRT);
-    a->minWidth = 60;
-    b->minWidth = 60;
-    int minWidth = 0, minHeight = 0;
-    UiDocumentMinimumSize(&ui, &d, &minWidth, &minHeight);
-    bool tidy = minWidth == 130; // 60 + the authored 10px gap + 60, and nothing kept in reserve
-    for (int width = 210; width >= 40; width--)
-    {
-        const UiRect *r = UiDocumentResolve(&ui, &d, width, 40);
-        tidy &= r[0].x + r[0].width <= r[1].x && r[0].width >= 60 && r[1].width >= 60;
-    }
-    Check(tidy, "shrinking stops at each minimum without the siblings overlapping");
-    UiDocumentFree(&d);
-
-    // Identical containers cannot adopt each other, and a move never changes a parent.
-    UiDocumentInit(&d, 200, 100, UI_SURFACE_SCREEN, "");
-    Add(&d, UI_ELEMENT_INDENT, (UiRect){10, 10, 100, 50}, LRTB);
-    Add(&d, UI_ELEMENT_INDENT, (UiRect){10, 10, 100, 50}, LRTB);
-    const UiRect *twin = UiDocumentResolve(&ui, &d, 300, 100);
-    Check(UiDocumentContainerOf(&d, 0) == -1 && twin[0].width == 200,
-          "two containers with the same rectangle do not contain each other");
-    UiDocumentFree(&d);
-
-    UiDocumentInit(&d, 200, 100, UI_SURFACE_SCREEN, "");
-    Add(&d, UI_ELEMENT_INDENT, (UiRect){10, 10, 100, 50}, LRTB);
-    Add(&d, UI_ELEMENT_BUTTON, (UiRect){12, 12, 60, 20}, UI_ANCHOR_LEFT | UI_ANCHOR_TOP);
-    bool adopted = UiDocumentContainerOf(&d, 1) == 0;
-    d.elements[1].rect.x = 150; // dragged out of the indent by hand
-    Check(adopted && UiDocumentContainerOf(&d, 1) == 0 && !UiDocumentSetParent(&d, 0, 1),
-          "parents are explicit: moving an element does not silently reparent it");
-    UiDocumentFree(&d);
-
-    // Resolving a document has to stay cheap enough to run every frame.
-    UiDocumentInit(&d, 1000, 1000, UI_SURFACE_SCREEN, "");
-    for (int i = 0; i < 200; i++)
-        Add(&d, UI_ELEMENT_BUTTON, (UiRect){(i % 10) * 100, (i / 10) * 30, 90, 24}, LRT);
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int i = 0; i < 10; i++)
-        UiDocumentResolve(&ui, &d, 1100 + i, 1000);
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double ms = ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6) / 10;
-    printf("  resolve of 200 elements: %.3f ms\n", ms);
-    Check(ms < 1.0, "a 200 element layout resolves in well under a frame");
-    UiDocumentFree(&d);
-}
-
-static void ActivationChecks(void)
-{
-    UiDocument d = {0};
-    UiDocumentInit(&d, 200, 60, UI_SURFACE_SCREEN, "");
-    UiElement *first = Add(&d, UI_ELEMENT_BUTTON, (UiRect){10, 10, 80, 24}, UI_ANCHOR_LEFT | UI_ANCHOR_TOP);
-    snprintf(first->name, sizeof first->name, "start");
-    UiElement *second = Add(&d, UI_ELEMENT_BUTTON, (UiRect){10, 40, 80, 24}, UI_ANCHOR_LEFT | UI_ANCHOR_TOP);
-    snprintf(second->name, sizeof second->name, "quit");
-    for (int frame = 0; frame < 2; frame++)
-    {
-        Begin(Mouse(50, 52, frame == 0, frame == 0, frame == 1));
-        UiDocumentDraw(&ui, &d, (Vector2){0, 0}, true);
-        End();
-    }
-    const UiElement *hit = UiDocumentActivated(&d);
-    Check(hit && !strcmp(hit->name, "quit") && UiDocumentFind(&d, "start") == &d.elements[0],
-          "a document says which of its elements was used");
-    UiDocumentFree(&d);
-}
-
 // ---- files ----------------------------------------------------------------------------------------
-static long FileSize(const char *path)
-{
-    struct stat s;
-    return stat(path, &s) ? -1 : (long)s.st_size;
-}
-
 static bool KeyValue(EntityContext *e, const char *k, const char *v)
 {
     (void)e;
@@ -467,17 +310,6 @@ static void FileChecks(void)
     binary = CoreReadData(Scratch("missing_binary.dat"), &binarySize);
     Check(!binary && binarySize == 0, "a missing binary file fails with an empty result");
 
-    snprintf(path, sizeof path, "%s", Scratch("regression_malformed.ui"));
-    f = fopen(path, "w");
-    fprintf(f, "core_ui_document 6\nsurface 200 100 0\t\n"
-               "0 10 10 80 24 0 0 7 0 0 0 0 0 1 1 -1 -\tGood\n"
-               "this line is not an element at all\n");
-    fclose(f);
-    UiDocument d = {0};
-    Check(!UiDocumentLoad(&d, path) && d.count == 0,
-          "a layout with a line that cannot be read refuses to load");
-    UiDocumentFree(&d);
-
     GameplayWorld world = {0};
     GameplayWorldInit(&world, (GameplayWorldConfig){8, 0.1});
     EntityRegister(&world, (EntityClass){.classname = "thing", .size = 16, .KeyValue = KeyValue});
@@ -488,28 +320,6 @@ static void FileChecks(void)
     Check(!GameplaySceneLoad(&world, path, true),
           "a scene with an unterminated token fails instead of stopping early");
     GameplayWorldFree(&world);
-
-    // A save that runs out of room must leave the file that was there.
-    snprintf(path, sizeof path, "%s", Scratch("regression_layout.ui"));
-    UiDocumentInit(&d, 400, 400, UI_SURFACE_SCREEN, "big");
-    for (int i = 0; i < 300; i++)
-        Add(&d, UI_ELEMENT_BUTTON, (UiRect){i % 300, i % 300, 50, 20}, LRT);
-    bool first = UiDocumentSave(&d, path);
-    long good = FileSize(path);
-    signal(SIGXFSZ, SIG_IGN);
-    struct rlimit old, limit;
-    getrlimit(RLIMIT_FSIZE, &old);
-    limit = old;
-    limit.rlim_cur = 4096;
-    setrlimit(RLIMIT_FSIZE, &limit);
-    bool second = UiDocumentSave(&d, path);
-    setrlimit(RLIMIT_FSIZE, &old);
-    UiDocument reloaded = {0};
-    bool back = UiDocumentLoad(&reloaded, path);
-    Check(first && !second && FileSize(path) == good && back && reloaded.count == d.count,
-          "a save that fails part way leaves the previous file untouched");
-    UiDocumentFree(&reloaded);
-    UiDocumentFree(&d);
 }
 
 static void TextureChecks(void)
@@ -1153,110 +963,6 @@ static void StorageChecks(void)
     ScriptS7Close();
     ScriptHostFree(&host);
     GameplayWorldFree(&world);
-}
-
-// ---- save files and input maps: an empty string, and a load that must not half-apply -------------
-typedef struct SaveThing
-{
-    char name[32];
-    int amount;
-} SaveThing;
-
-static void SaveAndInputMapChecks(void)
-{
-    CoreSaveField fields[] = {
-        {"name", CORE_SAVE_STRING, offsetof(SaveThing, name), sizeof(((SaveThing *)0)->name)},
-        {"amount", CORE_SAVE_INT, offsetof(SaveThing, amount), sizeof(int)},
-    };
-
-    // Bug: a written empty string could not be read back at all.
-    SaveThing emptyThing = {.name = "", .amount = 7};
-    const char *emptyPath = Scratch("regression_save_empty.txt");
-    SaveThing emptyLoaded;
-    memset(&emptyLoaded, 0xaa, sizeof emptyLoaded);
-    bool emptyRoundTrip = CoreSaveWrite(emptyPath, 1, &emptyThing, fields, 2) &&
-                          CoreSaveRead(emptyPath, 1, &emptyLoaded, fields, 2, NULL, NULL);
-    Check(emptyRoundTrip && emptyLoaded.name[0] == '\0' && emptyLoaded.amount == 7,
-          "a saved empty string loads back empty, with the rest of the record intact");
-
-    // A non-empty string must still round-trip the same way.
-    SaveThing fullThing = {.name = "Fionn", .amount = 99};
-    const char *fullPath = Scratch("regression_save_string.txt");
-    SaveThing fullLoaded;
-    memset(&fullLoaded, 0xaa, sizeof fullLoaded);
-    bool fullRoundTrip = CoreSaveWrite(fullPath, 1, &fullThing, fields, 2) &&
-                         CoreSaveRead(fullPath, 1, &fullLoaded, fields, 2, NULL, NULL);
-    Check(fullRoundTrip && !strcmp(fullLoaded.name, "Fionn") && fullLoaded.amount == 99,
-          "a non-empty saved string still round-trips");
-
-    // Two actions, currently jump=Enter and fire=Space.
-    InputBinding jumpDefault[] = {{INPUT_KEY, KEY_ENTER}};
-    InputBinding fireDefault[] = {{INPUT_KEY, KEY_SPACE}};
-    InputMapDefinition defs[] = {
-        {"jump", jumpDefault, 1},
-        {"fire", fireDefault, 1},
-    };
-    InputMap map = {0};
-    bool mapInit = InputMapInit(&map, defs, 2);
-
-    // A file with the same two actions but their keys swapped: jump=Space, fire=Enter.
-    InputBinding jumpSwapped[] = {{INPUT_KEY, KEY_SPACE}};
-    InputBinding fireSwapped[] = {{INPUT_KEY, KEY_ENTER}};
-    InputMapDefinition swappedDefs[] = {
-        {"jump", jumpSwapped, 1},
-        {"fire", fireSwapped, 1},
-    };
-    InputMap swapped = {0};
-    bool swappedInit = InputMapInit(&swapped, swappedDefs, 2);
-    const char *swappedPath = Scratch("regression_input_swapped.txt");
-    bool swappedWritten = swappedInit && InputMapWrite(&swapped, swappedPath);
-    InputMapFree(&swapped);
-
-    // Bug: applying line by line always conflicted on a plain swap.
-    bool loadedSwap = mapInit && swappedWritten && InputMapRead(&map, swappedPath);
-    InputBinding jumpAfterSwap = InputMapActionGet(&map, "jump").bindings[0];
-    InputBinding fireAfterSwap = InputMapActionGet(&map, "fire").bindings[0];
-    Check(loadedSwap && jumpAfterSwap.type == INPUT_KEY && jumpAfterSwap.code == KEY_SPACE &&
-              fireAfterSwap.type == INPUT_KEY && fireAfterSwap.code == KEY_ENTER,
-          "a file with two bindings swapped relative to the map loads in one pass");
-
-    // A file whose own two lines collide with each other must fail, and change nothing.
-    InputBinding jumpBefore = InputMapActionGet(&map, "jump").bindings[0];
-    InputBinding fireBefore = InputMapActionGet(&map, "fire").bindings[0];
-    const char *conflictPath = Scratch("regression_input_conflict.txt");
-    FILE *conflictFile = fopen(conflictPath, "w");
-    bool conflictWritten = conflictFile != NULL;
-    if (conflictFile)
-    {
-        fprintf(conflictFile, "input-map 1\njump 0 0 %d\nfire 0 0 %d\n", KEY_A, KEY_A);
-        fclose(conflictFile);
-    }
-    bool conflictFailed = conflictWritten && !InputMapRead(&map, conflictPath);
-    InputBinding jumpAfterConflict = InputMapActionGet(&map, "jump").bindings[0];
-    InputBinding fireAfterConflict = InputMapActionGet(&map, "fire").bindings[0];
-    Check(conflictFailed && jumpAfterConflict.type == jumpBefore.type &&
-              jumpAfterConflict.code == jumpBefore.code && fireAfterConflict.type == fireBefore.type &&
-              fireAfterConflict.code == fireBefore.code,
-          "a file whose own bindings collide fails to load, and leaves the map untouched");
-
-    // A file naming an action the map does not have must fail the same way.
-    const char *unknownPath = Scratch("regression_input_unknown.txt");
-    FILE *unknownFile = fopen(unknownPath, "w");
-    bool unknownWritten = unknownFile != NULL;
-    if (unknownFile)
-    {
-        fprintf(unknownFile, "input-map 1\ngrapple 0 0 %d\n", KEY_A);
-        fclose(unknownFile);
-    }
-    bool unknownFailed = unknownWritten && !InputMapRead(&map, unknownPath);
-    InputBinding jumpAfterUnknown = InputMapActionGet(&map, "jump").bindings[0];
-    InputBinding fireAfterUnknown = InputMapActionGet(&map, "fire").bindings[0];
-    Check(unknownFailed && jumpAfterUnknown.type == jumpBefore.type &&
-              jumpAfterUnknown.code == jumpBefore.code && fireAfterUnknown.type == fireBefore.type &&
-              fireAfterUnknown.code == fireBefore.code,
-          "a file naming an unknown action fails to load, and leaves the map untouched");
-
-    InputMapFree(&map);
 }
 
 // ---- the runner: its own window, so it runs as a second pass -------------------------------------
@@ -4528,9 +4234,6 @@ int main(int argc, char **argv)
     scratch = LoadRenderTexture(320, 240);
     FrameTextureChecks();
     InputChecks();
-    DrawingChecks();
-    LayoutChecks();
-    ActivationChecks();
     FileChecks();
     TextureChecks();
     SourcePaletteChecks();
@@ -4544,7 +4247,6 @@ int main(int argc, char **argv)
     NetObjectsChecks();
     ElapsedChecks();
     StorageChecks();
-    SaveAndInputMapChecks();
     GameCallChecks();
     PlaybackChecks();
     SpriteSheetChecks();

@@ -126,10 +126,6 @@ atomic save: a failed or interrupted write leaves the old file intact. `debug-li
 seconds as asked; `ScriptHostUpdate`, called from Draw, draws and ages them. Mouse state joins the
 keyboard through `mouse-position`, `mouse-delta`, `mouse-wheel`, `mouse-down?` and `mouse-pressed?`.
 
-`InputMap` is not bound yet: its public API takes an up-front definition table and its rebind dialog
-needs a `UiContext`. The raw key and mouse calls cover what a script asks input for until it is
-described as an engine type.
-
 ## Adding to the engine
 
 - A thing a script makes, holds and changes is an engine type: describe its properties, methods and

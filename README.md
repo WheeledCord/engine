@@ -43,7 +43,6 @@ and cached after that. If you cloned without `--recurse-submodules`, run
     make integration   # graphical rendering and runner integration checks
     make full-check    # smoke plus all integration checks
     make sdk           # the SDK games are built against
-    make run-authoring # build and run a game from the workspace, through the SDK
 
 Binaries locate the engine's own files relative to themselves, so they can be run from any working
 directory.
