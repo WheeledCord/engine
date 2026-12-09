@@ -19,7 +19,10 @@ import sys
 
 MANIFEST = 'engine.project'
 # What a manifest may say. Anything else is a mistake worth stopping for.
-KEYS = {'name', 'engine', 'source', 'script', 'assets', 'scenes', 'shaders'}
+KEYS = {'name', 'engine', 'source', 'script', 'assets', 'scenes', 'shaders', 'module'}
+# The engine's module archives, each a pkg-config package. A project names the parts it uses;
+# without a module line it gets the whole runtime (authoring tools stay out unless asked for).
+VALID_MODULES = {'sim', 'ui', 'audio', 'render', 'core', 'fps', 'iso', 'gameplay', 'script', 'authoring'}
 
 
 def fail(message):
@@ -31,20 +34,18 @@ def read_manifest(path):
     if not path.is_file():
         fail(f'no {MANIFEST} in {path.parent}')
     project = {'name': None, 'engine': None, 'source': [], 'script': [],
-               'assets': [], 'scenes': [], 'shaders': []}
+               'assets': [], 'scenes': [], 'shaders': [], 'module': []}
     for number, line in enumerate(path.read_text().splitlines(), 1):
         line = line.split('#', 1)[0].strip()
         if not line:
             continue
         key, _, value = line.partition(' ')
         value = value.strip()
-        if key == 'module':
-            # Every project gets the whole engine; the linker keeps only what the game calls.
-            print(f'engine-build: {path}:{number}: `module {value}` is no longer needed, every project '
-                  f'gets the whole engine; delete the line', file=sys.stderr)
-            continue
         if key not in KEYS or not value:
             fail(f'{path}:{number}: expected one of {" ".join(sorted(KEYS))} and a value')
+        if key == 'module' and value not in VALID_MODULES:
+            fail(f'{path}:{number}: unknown module `{value}`; expected one of '
+                 f'{" ".join(sorted(VALID_MODULES))}')
         if key in ('name', 'engine'):
             project[key] = value
         else:
@@ -56,11 +57,25 @@ def read_manifest(path):
     return project
 
 
-def pkg_config(sdk, *arguments):
+def pc_packages(project):
+    """Which pkg-config packages the manifest asks for, in the order they were named.
+
+    No module lines: the runtime umbrella. Authoring alone: the umbrella plus the authoring tools,
+    whose headers live apart in include-authoring. Explicit modules: exactly those packages, so a
+    sim-only project links no raylib, GL or X11 at all."""
+    modules = project['module']
+    if not modules:
+        return ['engine']
+    if set(modules) == {'authoring'}:
+        return ['engine', 'engine-authoring']
+    return [f'engine-{m}' for m in modules]
+
+
+def pkg_config(sdk, packages, *arguments):
     environment = dict(os.environ)
     if sdk:
         environment['PKG_CONFIG_PATH'] = str(pathlib.Path(sdk).resolve() / 'lib' / 'pkgconfig')
-    result = subprocess.run(['pkg-config', *arguments, 'engine'], capture_output=True, text=True,
+    result = subprocess.run(['pkg-config', *arguments, *packages], capture_output=True, text=True,
                             env=environment)
     if result.returncode:
         where = f'the SDK at {sdk}' if sdk else 'pkg-config'
@@ -69,16 +84,20 @@ def pkg_config(sdk, *arguments):
 
 
 def find_sdk(project_dir, named):
-    """Named outright, in the environment, vendored beside the project, or installed."""
-    for candidate in (named, os.environ.get('ENGINE_SDK'), project_dir / 'sdk'):
+    """Named outright, in the environment, vendored beside the project, beside this tool, or installed."""
+    own_prefix = pathlib.Path(__file__).resolve().parent.parent
+    for candidate in (named, os.environ.get('ENGINE_SDK'), project_dir / 'sdk', own_prefix):
         if candidate and pathlib.Path(candidate).joinpath('lib/pkgconfig/engine.pc').is_file():
             return pathlib.Path(candidate).resolve()
     if shutil.which('pkg-config') and subprocess.run(['pkg-config', '--exists', 'engine']).returncode == 0:
         return None  # installed: pkg-config knows where everything is
+    default_prefix = pathlib.Path.home() / '.local'
+    if default_prefix.joinpath('lib/pkgconfig/engine.pc').is_file():
+        return default_prefix.resolve()
     fail('no SDK found. Pass --sdk, set ENGINE_SDK, vendor one at ./sdk, or install one')
 
 
-def warn_if_stale(sdk, revision):
+def warn_if_stale(project_dir, sdk, revision):
     """An SDK built from an older checkout than the engine sitting beside it.
 
     A stale SDK does not announce itself: the headers are simply older, so the failure arrives as a
@@ -90,8 +109,9 @@ def warn_if_stale(sdk, revision):
         return (directory / 'Makefile.core').is_file() and (directory / '.git').exists()
 
     engine = None
-    starts = [pathlib.Path(sdk)] if sdk else []
-    starts.append(pathlib.Path.cwd())
+    starts = [pathlib.Path(project_dir), pathlib.Path.cwd()]
+    if sdk:
+        starts.append(pathlib.Path(sdk))
     for start in starts:
         for directory in (start, *start.parents):
             # The checkout is an ancestor when building inside it, and a sibling from a workspace
@@ -147,6 +167,7 @@ def write_stamp(path, project, version, revision, sdk, compiler, cflags, libs, s
              f'libs {" ".join(libs)}',
              f'built {datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}']
     lines += [f'source {s}' for s in sources]
+    lines += [f'module {m}' for m in project['module']]
     lines += [f'script {s}' for s in project['script']]
     path.write_text('\n'.join(lines) + '\n')
 
@@ -273,23 +294,25 @@ def main():
 
     project_dir = args.project.resolve()
     project = read_manifest(project_dir / MANIFEST)
+    packages = pc_packages(project)
     sdk = find_sdk(project_dir, args.sdk)
     out = pathlib.Path(args.out).resolve() if args.out else project_dir / 'build'
     objects_dir = out / 'objects'
     objects_dir.mkdir(parents=True, exist_ok=True)
 
-    cflags = pkg_config(sdk, '--cflags') + ['-I' + str(project_dir)]
-    libs = pkg_config(sdk, '--libs', '--static')
-    datadir = pkg_config(sdk, '--variable=datadir')[0]
-    version = pkg_config(sdk, '--modversion')[0]
-    revision = (pkg_config(sdk, '--variable=revision') or ['unknown'])[0]
+    cflags = pkg_config(sdk, packages, '--cflags') + ['-I' + str(project_dir)]
+    libs = pkg_config(sdk, packages, '--libs', '--static')
+    datadir = pkg_config(sdk, packages, '--variable=datadir')[0]
+    version = pkg_config(sdk, packages, '--modversion')[0]
+    revision = (pkg_config(sdk, packages, '--variable=revision') or ['unknown'])[0]
     check_engine(project, version, revision)
     sdk_includes = [pathlib.Path(flag[2:]).resolve() for flag in cflags if flag.startswith('-I')]
 
     sources = sources_of(project, project_dir)
     check_includes(args.cc, cflags, sources, project_dir, sdk_includes)
 
-    # The standard main lives in libcore: the linker takes it only when the project has none.
+    # The standard main lives in libtrench_render_gl21: the linker takes it only when the project
+    # has none. A sim-only project links no renderer at all and provides its own main.
     warnings = ['-std=c99', '-O2', '-g', '-Wall', '-Wextra']
     _, objects = compile_sources(args.cc, warnings, cflags, sources, project_dir, objects_dir)
     binary = out / project['name']
@@ -316,7 +339,7 @@ def main():
 
     write_stamp(out / 'engine-build.stamp', project, version, revision, sdk, args.cc, cflags, libs,
                 [str(s.relative_to(project_dir)) for s in sources if project_dir in s.parents])
-    warn_if_stale(sdk, revision)
+    warn_if_stale(project_dir, sdk, revision)
     where = sdk if sdk else 'installed, via pkg-config'
     print(f'engine-build: {binary} (engine {version}, sdk: {where})')
     if args.run:

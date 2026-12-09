@@ -1,11 +1,14 @@
 # Tools
 
-`check_core_dependencies.py` keeps core's includes inside core, raylib and the system. The build runs
-it before compiling anything.
+`check_core_dependencies.py` keeps core's includes inside core, raylib and the system, and keeps the
+runtime out of the authoring tools: only `model_import`, `file_dialog`, `ui_browser`, `sprite_bake`
+and `uv_bake` may include each other or vendor/ufbx and vendor/tinyfiledialogs. The build runs it
+before compiling anything.
 
-`write_engine_pc.py` writes the `engine.pc` for an SDK tree, with the paths that tree was put at and
-the engine revision it was built from, so anything built against it can name the engine it used.
-`make sdk` and `make install` both call it, which is why an SDK works from wherever it is.
+`write_engine_pc.py` writes the modular `.pc` files for an SDK tree — one per module archive, plus
+the `engine` runtime umbrella — with the paths that tree was put at and the engine revision it was
+built from, so anything built against it can name the engine it used. `make sdk` and `make install`
+both call it, which is why an SDK works from wherever it is.
 
 `engine_build.py` and `engine_new.py` are installed into an SDK as `engine-build` and `engine-new`.
 They are the whole of a project's build: `engine-new` starts one, `engine-build` reads its manifest,

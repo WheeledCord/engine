@@ -314,7 +314,7 @@ void IsoGroundFree(IsoGround *ground);
 /* Fog at the map's edge, built from the map's bounds alone: clear `depthTiles`
    tiles inside the edge of its tile parallelogram, thickening (smoothstep) to
    solid black at that edge and over the 160 px around IsoMapBounds, dithered by
-   SpriteDitherDensity and blended 94% density, 6% dither. Black with alpha, in
+   PixelDitherDensity and blended 94% density, 6% dither. Black with alpha, in
    chunk textures like the ground but GL_ALPHA8 (a byte a texel; read back with
    glGetTexImage(GL_ALPHA), which raylib cannot do); drawn last over the scene,
    skipping its clear middle. */

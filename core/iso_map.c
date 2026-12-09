@@ -6,8 +6,8 @@
 #include "capabilities.h"
 #include "file.h"
 #include "iso_wall_internal.h"
+#include "pixel_draw.h"
 #include "raymath.h"
-#include "sprite_bake.h"
 #include <GL/gl.h>
 #include <ctype.h>
 #include <math.h>
@@ -1515,6 +1515,7 @@ static Texture2D AlphaTexture(const unsigned char *alpha, int width, int height)
     glBindTexture(GL_TEXTURE_2D, id);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA8, width, height, 0, GL_ALPHA, GL_UNSIGNED_BYTE, alpha);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4); /* back to the default: the next upload is not byte-packed */
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
@@ -1562,7 +1563,7 @@ bool IsoFogBuild(IsoFog *fog, const IsoMap *map, float depthTiles)
             field[i] = (float)f;
             density[i] = (unsigned char)rint(f * 255);
         }
-    ok = ok && SpriteDitherDensity(density, density + count, w, h);
+    ok = ok && PixelDitherDensity(density, density + count, w, h);
     unsigned char *alpha = density; /* the density is spent once dithered; the alpha replaces it */
     for (size_t i = 0; ok && i < count; i++)
         alpha[i] = (unsigned char)rint(fmin(field[i] * .94 + density[count + i] / 255.0 * .06, 1) * 255);

@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Focused regression checks for engine-build's filesystem and compile contracts."""
-import contextlib
-import io
 import os
 import pathlib
 import shutil
+import subprocess
+import sys
 import tempfile
 import time
 
 import engine_build
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 def check(condition, message):
@@ -28,16 +30,31 @@ def sync_tree_replaces_stale_files(root):
     check(not (output / 'assets' / 'stale.txt').exists(), 'stale file removed')
 
 
-def module_lines_are_ignored_with_a_warning(root):
+def module_lines_select_packages(root):
     manifest = root / 'engine.project'
-    manifest.write_text('name demo\nmodule entry\nmodule gameplay\nsource src/*.c\n')
-    err = io.StringIO()
-    with contextlib.redirect_stderr(err):
-        project = engine_build.read_manifest(manifest)
-    check(project['name'] == 'demo', 'a manifest with module lines still reads')
-    check('module' in err.getvalue() and 'whole engine' in err.getvalue(),
-          'module lines are reported as no longer needed')
-    check('module' not in project, 'module lines leave nothing behind for the build to act on')
+    manifest.write_text('name demo\nmodule sim\nsource src/*.c\n')
+    project = engine_build.read_manifest(manifest)
+    check(project['module'] == ['sim'], 'a module line is read into the project')
+    check(engine_build.pc_packages(project) == ['engine-sim'], 'a sim project asks for engine-sim alone')
+    manifest.write_text('name demo\nsource src/*.c\n')
+    project = engine_build.read_manifest(manifest)
+    check(engine_build.pc_packages(project) == ['engine'], 'no module lines get the runtime umbrella')
+    manifest.write_text('name demo\nmodule authoring\nsource src/*.c\n')
+    project = engine_build.read_manifest(manifest)
+    check(engine_build.pc_packages(project) == ['engine', 'engine-authoring'],
+          'authoring alone gets the umbrella plus the authoring tools')
+    manifest.write_text('name demo\nmodule gameplay\nmodule script\nsource src/*.c\n')
+    project = engine_build.read_manifest(manifest)
+    check(engine_build.pc_packages(project) == ['engine-gameplay', 'engine-script'],
+          'explicit modules are queried in the order they were named')
+    manifest.write_text('name demo\nmodule nonsense\nsource src/*.c\n')
+    try:
+        engine_build.read_manifest(manifest)
+    except SystemExit as error:
+        check('unknown module' in str(error.code) and 'nonsense' in str(error.code),
+              'an unknown module fails with a clear message')
+    else:
+        check(False, 'an unknown module is refused')
 
 
 def same_named_sources_get_separate_objects(root):
@@ -78,9 +95,92 @@ def compiles_only_what_changed(root):
     check(built == 2, 'changing the compile flags recompiles everything')
 
 
+def build_sdk():
+    """A current SDK to build real projects against: the modular archives and their .pc files."""
+    result = subprocess.run(['make', '-f', 'Makefile.core', 'sdk'], cwd=ROOT,
+                            capture_output=True, text=True)
+    check(result.returncode == 0, f'make sdk failed: {result.stderr[-2000:]}')
+    return ROOT / 'build' / 'core' / 'sdk'
+
+
+def run_engine_build(project, sdk, *extra):
+    environment = dict(os.environ)
+    environment.pop('DISPLAY', None)  # a sim project must not need a display even by accident
+    return subprocess.run([sys.executable, str(ROOT / 'tools' / 'engine_build.py'), str(project),
+                           '--sdk', str(sdk), *extra],
+                          capture_output=True, text=True, env=environment)
+
+
+def sim_project_builds_and_runs_headless(root):
+    if not all(shutil.which(tool) for tool in ('make', 'pkg-config', 'ldd', os.environ.get('CC', 'cc'))):
+        print('engine-build tests: skipping headless sim check, missing build tools')
+        return
+    sdk = build_sdk()
+    project = root / 'sim_project'
+    (project / 'src').mkdir(parents=True)
+    (project / 'engine.project').write_text('name sim_demo\nmodule sim\nsource src/*.c\n')
+    (project / 'src' / 'main.c').write_text(
+        '#include "core/iso_grid.h"\n'
+        '#include "core/object.h"\n'
+        '#include <stdio.h>\n'
+        'int main(void)\n'
+        '{\n'
+        '    EngineObjects objects;\n'
+        '    if (!EngineObjectsInit(&objects)) return 1;\n'
+        '    EngineObjectsFree(&objects);\n'
+        '    IsoHex origin = {0, 0};\n'
+        '    if (IsoHexDistance(origin, IsoHexNeighbour(origin, ISO_E)) != 1) return 1;\n'
+        '    printf("sim project ran headlessly\\n");\n'
+        '    return 0;\n'
+        '}\n')
+    result = run_engine_build(project, sdk, '--run')
+    check(result.returncode == 0,
+          f'a module sim project builds and runs without DISPLAY: {result.stdout} {result.stderr}')
+    binary = project / 'build' / 'sim_demo'
+    ldd = subprocess.run(['ldd', str(binary)], capture_output=True, text=True)
+    check(ldd.returncode == 0 and 'libGL' not in ldd.stdout and 'libX11' not in ldd.stdout,
+          f'a sim binary links no GL or X11: {ldd.stdout}')
+
+
+def authoring_module_gates_authoring_headers(root):
+    if not all(shutil.which(tool) for tool in ('make', 'pkg-config', os.environ.get('CC', 'cc'))):
+        print('engine-build tests: skipping authoring gate check, missing build tools')
+        return
+    sdk = build_sdk()
+    check(not (sdk / 'include' / 'core' / 'file_dialog.h').exists(),
+          'authoring headers are not in the runtime include tree')
+    check((sdk / 'include-authoring' / 'core' / 'file_dialog.h').is_file(),
+          'authoring headers live apart in include-authoring')
+    project = root / 'authoring_project'
+    (project / 'src').mkdir(parents=True)
+    (project / 'src' / 'main.c').write_text(
+        '#include "core/file_dialog.h"\n'
+        '#include "core/model_import.h"\n'
+        '#include "core/sprite_bake.h"\n'
+        '#include "core/ui_browser.h"\n'
+        '#include "core/uv_bake.h"\n'
+        'int main(void)\n'
+        '{\n'
+        '    char out[64];\n'
+        '    (void)ModelImportDefaults();\n'
+        '    CoreFileDialogQueueAnswer("/tmp/engine-build-test");\n'
+        '    return CoreOpenFileDialog(out, sizeof out, "pick", NULL, NULL, 0, NULL) ? 0 : 1;\n'
+        '}\n')
+    manifest = project / 'engine.project'
+    manifest.write_text('name authoring_demo\nsource src/*.c\n')
+    result = run_engine_build(project, sdk)
+    check(result.returncode != 0,
+          'a project including core/file_dialog.h fails without module authoring')
+    manifest.write_text('name authoring_demo\nmodule authoring\nsource src/*.c\n')
+    result = run_engine_build(project, sdk)
+    check(result.returncode == 0,
+          f'the same project builds with module authoring: {result.stdout} {result.stderr}')
+
+
 def main():
-    for test in (sync_tree_replaces_stale_files, module_lines_are_ignored_with_a_warning,
-                 same_named_sources_get_separate_objects, compiles_only_what_changed):
+    for test in (sync_tree_replaces_stale_files, module_lines_select_packages,
+                 same_named_sources_get_separate_objects, compiles_only_what_changed,
+                 sim_project_builds_and_runs_headless, authoring_module_gates_authoring_headers):
         with tempfile.TemporaryDirectory() as temporary:
             test(pathlib.Path(temporary))
     print('engine-build tests: PASS')

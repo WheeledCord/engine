@@ -79,20 +79,30 @@ See the complete authoring example in the sibling workspace at `../Games/authori
 
 ## Building a game with it
 
-The engine builds an SDK: headers, static libraries, its runtime data, and a pkg-config file
-describing them.
+The engine builds an SDK: headers, nine modular static libraries, its runtime data, and a pkg-config
+package per module describing them.
 
     make sdk                  # build/core/sdk
     make install PREFIX=~/.local
 
-A project lives anywhere and says only what it is, in an `engine.project` manifest — no build rules,
-no path into the engine, and no list of engine parts. Every project gets the whole engine; the linker
-keeps only what the game calls, and a game that defines no `main` of its own gets the standard one:
+A project lives anywhere and says only what it is, in an `engine.project` manifest — no build rules
+and no path into the engine. By default it gets the whole runtime; the linker keeps only what the
+game calls, and a game that defines no `main` of its own gets the standard one:
 
     name authoring_demo
 
     source src/*.c
     scenes scenes
+
+`module` lines name the parts a project uses instead: `sim`, `ui`, `audio`, `render`, `core`, `fps`,
+`iso`, `gameplay`, `script`, `authoring`. A `module sim` project links no raylib, GL or X11 at all and
+runs headlessly; the authoring tools (model import, file dialogs, sprite and UV bakes) stay out of
+every build unless `module authoring` asks for them, and their headers live apart in
+`include-authoring/`:
+
+    name dedicated_server
+    module sim
+    source src/*.c
 
 `engine-build` reads it, finds the SDK (named with `--sdk`, in `ENGINE_SDK`, vendored at `./sdk`, or
 installed and found through pkg-config), compiles in parallel only the sources that changed since the

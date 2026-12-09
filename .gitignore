@@ -2,6 +2,8 @@
 build/
 *.o
 *.d
+tools/trench-gen/.lake/
+tools/trench-gen/generated/
 
 # Python bytecode from tools/
 __pycache__/

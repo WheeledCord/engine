@@ -1,6 +1,12 @@
 # Core
 
-Modules are ordinary C translation units, built into `build/core/libcore.a`. Public headers expose raylib-native types. Core includes only its own files, raylib and system headers.
+Modules are ordinary C translation units, built into nine modular archives in `build/core/`
+(`libtrench_sim.a`, `libtrench_ui.a`, `libtrench_audio.a`, `libtrench_render_gl21.a`,
+`libtrench_fps.a`, `libtrench_iso.a`, `libtrench_gameplay.a`, `libtrench_script.a`,
+`libtrench_authoring.a`). Public headers expose raylib-native types. Core includes only its own
+files, raylib and system headers; only the authoring tools (`model_import`, `file_dialog`,
+`ui_browser`, `sprite_bake`, `uv_bake`) may reach each other or vendor/ufbx and
+vendor/tinyfiledialogs, and `libtrench_sim` links with no raylib, GL or X11 at all.
 
 - `engine`: window lifetime, accumulator loop, project callback signatures and input buffering.
 - `object`: engine types described once — properties, methods and signals in a table beside the
@@ -73,7 +79,7 @@ Modules are ordinary C translation units, built into `build/core/libcore.a`. Pub
   and objects are left for a game to spawn. A tileset names the kinds; maps store them by name. The ground is
   composited once into point-filtered chunk textures (512 texels, 256 where the device's texture
   limit is under 1024) and refreshed only where edited; `IsoFog` is the map's edge fog, built the same
-  way from the bounds alone (clear a given number of tiles in, dithered by `SpriteDitherDensity`) and
+  way from the bounds alone (clear a given number of tiles in, dithered by `PixelDitherDensity`) and
   drawn around its exactly computed clear middle; blocks come as
   two slices (as do walls) sorted on their own hexes so characters beside them sort correctly. `Tools/map-editor`
   edits these.
@@ -186,7 +192,7 @@ returns NULL. This avoids rebuilding collision or flood-filling a stationary act
 
 `EngineApplicationDefault()` combines config, callbacks, context and clear colour. Run it with
 `EngineRunApplication` from your own `main`, or define only `EngineApplicationMain(argc, argv)`: the
-standard `main` in `core/entry.c` is part of libcore, and the linker takes it only when a program has
+standard `main` in `core/entry.c` is part of libtrench_render_gl21, and the linker takes it only when a program has
 no `main` of its own. Returning a descriptor
 does not extend the lifetime of its pointers: use static state or otherwise retain it for the run.
 Games are built with `engine-build` from an `engine.project` manifest; see the root README.

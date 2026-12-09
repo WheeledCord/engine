@@ -4,7 +4,7 @@
 
 #ifndef CORE_UI_BROWSER_H
 #define CORE_UI_BROWSER_H
-#include "ui.h"
+#include "core/ui.h"
 
 /* A folder shown as a grid to pick from, the way Hammer's texture browser shows a whole texture set
    at once: images as thumbnails, anything else by name, a filter box, Up, and Folder... for the

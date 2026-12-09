@@ -7,8 +7,8 @@ AR ?= ar
 BUILD := build/core
 RLSRC := $(BUILD)/raylib/src
 RLLIB := $(RLSRC)/libraylib.a
-# entry.c is the standard main. It sits in libcore like everything else: the linker takes it only
-# when a program has no main of its own.
+# entry.c is the standard main. It sits in libtrench_render_gl21 like everything else: the linker
+# takes it only when a program has no main of its own.
 CORE_SRC := $(wildcard core/*.c)
 CORE_OBJ := $(patsubst core/%.c,$(BUILD)/%.o,$(CORE_SRC))
 ENET_SRC := vendor/enet/callbacks.c vendor/enet/compress.c vendor/enet/host.c vendor/enet/list.c \
@@ -19,12 +19,50 @@ UFBX_OBJ := $(BUILD)/vendor/ufbx.o
 # The system's file dialogs for core/file_dialog: likewise one file, built as its author ships it.
 TFD_OBJ := $(BUILD)/vendor/tinyfiledialogs.o
 GAMEPLAY_SRC := $(wildcard gameplay/*.c)
-GAMEPLAY_OBJ := $(patsubst gameplay/%.c,$(BUILD)/gameplay_%.o,$(GAMEPLAY_SRC))
+GAMEPLAY_OBJ_ALL := $(patsubst gameplay/%.c,$(BUILD)/gameplay_%.o,$(GAMEPLAY_SRC))
 SCRIPT_SRC := $(wildcard gameplay/script/*.c)
-SCRIPT_OBJ := $(patsubst gameplay/%.c,$(BUILD)/gameplay_%.o,$(SCRIPT_SRC)) $(BUILD)/vendor/s7.o
+SCRIPT_SRC_OBJ := $(patsubst gameplay/%.c,$(BUILD)/gameplay_%.o,$(SCRIPT_SRC))
+
+# ---- the nine module archives -------------------------------------------------------------------
+# The runtime is split from the authoring tools and from the graphics backend, so a program takes
+# only the parts it calls. libtrench_sim is 100% headless C99: no raylib, GL, X11, ufbx,
+# tinyfiledialogs or s7 at link time. The order below is the static-linker order: a module comes
+# before everything it depends on.
+SIM_CORE_OBJ := $(addprefix $(BUILD)/,file.o object.o node.o transform.o timer.o playback.o \
+	camera2d.o collision2d.o fps_camera.o iso_grid.o waypoints.o rig_file.o network.o net_clock.o \
+	net_sync.o net_session.o)
+SIM_OBJ := $(SIM_CORE_OBJ) $(ENET_OBJ)
+UI_OBJ := $(addprefix $(BUILD)/,ui.o ui_containers.o ui_deferred.o ui_layout.o ui_menu.o)
+AUDIO_OBJ := $(BUILD)/audio.o
+RENDER_OBJ := $(addprefix $(BUILD)/,capabilities.o shader.o frame_uniforms.o render_target.o \
+	texture.o sprite_sheet.o pixel_draw.o mesh_builder.o skeleton.o animation.o collision3d.o \
+	particles.o world_draw.o diagnostics.o engine.o entry.o input.o)
+FPS_OBJ := $(BUILD)/viewmodel.o
+ISO_OBJ := $(addprefix $(BUILD)/,iso_map.o iso_wall.o gameplay_iso_move.o gameplay_iso_map_spawn.o)
+GAMEPLAY_OBJ := $(filter-out $(BUILD)/gameplay_iso_move.o $(BUILD)/gameplay_iso_map_spawn.o,$(GAMEPLAY_OBJ_ALL))
+SCRIPT_OBJ := $(SCRIPT_SRC_OBJ) $(BUILD)/vendor/s7.o
+AUTHORING_OBJ := $(addprefix $(BUILD)/,model_import.o file_dialog.o ui_browser.o sprite_bake.o \
+	uv_bake.o) $(UFBX_OBJ) $(TFD_OBJ)
+# Every engine source lands in exactly one module archive: a new file nobody assigned stops the
+# build here instead of going missing at link time.
+MODULE_OBJ := $(SIM_OBJ) $(UI_OBJ) $(AUDIO_OBJ) $(RENDER_OBJ) $(FPS_OBJ) $(ISO_OBJ) $(GAMEPLAY_OBJ) \
+	$(SCRIPT_OBJ) $(AUTHORING_OBJ)
+ENGINE_OBJ := $(CORE_OBJ) $(GAMEPLAY_OBJ_ALL) $(SCRIPT_SRC_OBJ)
+UNASSIGNED_OBJ := $(filter-out $(MODULE_OBJ),$(ENGINE_OBJ))
+ifneq ($(UNASSIGNED_OBJ),)
+$(error engine sources assigned to no module archive (partition them in Makefile.core): $(UNASSIGNED_OBJ))
+endif
+ASSIGNED_ENGINE_OBJ := $(filter $(ENGINE_OBJ),$(MODULE_OBJ))
+ifneq ($(words $(ASSIGNED_ENGINE_OBJ)),$(words $(sort $(ASSIGNED_ENGINE_OBJ))))
+$(error engine sources assigned to more than one module archive)
+endif
+MODULE_LIBS := $(BUILD)/libtrench_authoring.a $(BUILD)/libtrench_script.a $(BUILD)/libtrench_gameplay.a \
+	$(BUILD)/libtrench_iso.a $(BUILD)/libtrench_fps.a $(BUILD)/libtrench_render_gl21.a \
+	$(BUILD)/libtrench_ui.a $(BUILD)/libtrench_audio.a $(BUILD)/libtrench_sim.a
+
 CFLAGS := -std=c99 -O2 -g -Wall -Wextra -Wpedantic -Werror -DGRAPHICS_API_OPENGL_21 \
 	-ffunction-sections -fdata-sections \
-	-Ivendor/enet/include -Ivendor/ufbx -Ivendor/tinyfiledialogs
+	-I. -Ivendor/enet/include -Ivendor/ufbx -Ivendor/tinyfiledialogs
 LDLIBS := -Wl,--gc-sections -lm -lpthread -ldl -lGL -lX11
 RAYLIB_CFLAGS := -DSUPPORT_FILEFORMAT_BDF
 RAYLIB_REV := $(shell git -C raylib rev-parse HEAD 2>/dev/null)
@@ -32,8 +70,8 @@ RAYLIB_REV := $(shell git -C raylib rev-parse HEAD 2>/dev/null)
 # changes, so a build can always be traced back to an engine someone can check out.
 ENGINE_REV := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)$(shell git diff --quiet 2>/dev/null || echo -dirty)
 .PHONY: sdk install all run test-gameplay test-regression integration smoke full-check api-docs-update docs-check script-api clean boundary FORCE
-# A normal build produces the engine and its authoring tools. Tests are opt-in commands below.
-all: $(BUILD)/libcore.a $(BUILD)/libgameplay.a $(BUILD)/libscript.a
+# A normal build produces the engine's nine module archives. Tests are opt-in commands below.
+all: $(MODULE_LIBS)
 # Re-export whenever the raylib checkout moves: the stamp only changes when the revision does, and
 # the export is of that revision, so a submodule update cannot leave stale sources behind.
 FORCE:
@@ -51,6 +89,10 @@ boundary: $(RLSRC)/.exported
 	python3 tools/check_core_dependencies.py --cc '$(CC)' --cflags '$(CFLAGS)' --raylib $(RLSRC)
 $(BUILD)/%.o: core/%.c $(RLSRC)/.exported | boundary
 	$(CC) $(CFLAGS) -I$(RLSRC) -MMD -MP -c $< -o $@
+# raymath's default C99 `inline` leaves external definitions to libraylib; the sim archive has no
+# libraylib, so it compiles raymath static inline and stands entirely on its own.
+$(SIM_CORE_OBJ): $(BUILD)/%.o: core/%.c $(RLSRC)/.exported | boundary
+	$(CC) $(CFLAGS) -DRAYMATH_STATIC_INLINE -I$(RLSRC) -MMD -MP -c $< -o $@
 $(BUILD)/vendor/enet_%.o: vendor/enet/%.c
 	@mkdir -p $(@D)
 	$(CC) -std=c99 -O2 -w -D_DEFAULT_SOURCE -Ivendor/enet/include -DHAS_SOCKLEN_T -DHAS_POLL -DHAS_FCNTL \
@@ -62,9 +104,6 @@ $(UFBX_OBJ): vendor/ufbx/ufbx.c vendor/ufbx/ufbx.h
 $(TFD_OBJ): vendor/tinyfiledialogs/tinyfiledialogs.c vendor/tinyfiledialogs/tinyfiledialogs.h
 	@mkdir -p $(@D)
 	$(CC) -std=gnu11 -O2 -w -c $< -o $@
-$(BUILD)/libcore.a: $(CORE_OBJ) $(ENET_OBJ) $(UFBX_OBJ) $(TFD_OBJ) Makefile.core
-	rm -f $@
-	$(AR) rcs $@ $(CORE_OBJ) $(ENET_OBJ) $(UFBX_OBJ) $(TFD_OBJ)
 $(BUILD)/gameplay_%.o: gameplay/%.c $(RLSRC)/.exported | boundary
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -I. -I$(RLSRC) -Ivendor/s7 -MMD -MP -c $< -o $@
@@ -72,6 +111,20 @@ $(BUILD)/gameplay_%.o: gameplay/%.c $(RLSRC)/.exported | boundary
 $(BUILD)/vendor/s7.o: vendor/s7/s7.c $(RLSRC)/.exported
 	@mkdir -p $(@D)
 	$(CC) -std=gnu11 -O2 -g -w -DWITH_SYSTEM_EXTRAS=0 -DWITH_C_LOADER=0 -c $< -o $@
+define module_archive
+$(BUILD)/libtrench_$(1).a: $($(2)) Makefile.core
+	rm -f $$@
+	$(AR) rcs $$@ $($(2))
+endef
+$(eval $(call module_archive,sim,SIM_OBJ))
+$(eval $(call module_archive,ui,UI_OBJ))
+$(eval $(call module_archive,audio,AUDIO_OBJ))
+$(eval $(call module_archive,render_gl21,RENDER_OBJ))
+$(eval $(call module_archive,fps,FPS_OBJ))
+$(eval $(call module_archive,iso,ISO_OBJ))
+$(eval $(call module_archive,gameplay,GAMEPLAY_OBJ))
+$(eval $(call module_archive,script,SCRIPT_OBJ))
+$(eval $(call module_archive,authoring,AUTHORING_OBJ))
 $(BUILD)/script-api.md: gameplay/script/script_api.def tools/write_script_api.py
 	python3 tools/write_script_api.py --input $< --format markdown --out $@
 $(BUILD)/script-api.json: gameplay/script/script_api.def tools/write_script_api.py
@@ -80,12 +133,6 @@ $(BUILD)/script-api.json: gameplay/script/script_api.def tools/write_script_api.
 $(BUILD)/script-objects.md: $(BUILD)/describe_types
 	./$(BUILD)/describe_types $@
 script-api: $(BUILD)/script-api.md $(BUILD)/script-api.json $(BUILD)/script-objects.md
-$(BUILD)/libgameplay.a: $(GAMEPLAY_OBJ) Makefile.core
-	rm -f $@
-	$(AR) rcs $@ $(GAMEPLAY_OBJ)
-$(BUILD)/libscript.a: $(SCRIPT_OBJ) Makefile.core
-	rm -f $@
-	$(AR) rcs $@ $(SCRIPT_OBJ)
 # One declaration per executable test: target name, source root. Every program links the whole
 # engine, as a game does; the linker keeps only what it calls. Test sources deliberately live
 # outside the engine's project-facing API.
@@ -93,7 +140,7 @@ define core_project
 $(BUILD)/$(2)/%.o: $(2)/%.c $(RLSRC)/.exported | boundary
 	mkdir -p $$(@D)
 	$(CC) $(CFLAGS) -I. -I$(RLSRC) -MMD -MP -c $$< -o $$@
-$(BUILD)/$(1): $(patsubst $(2)/%.c,$(BUILD)/$(2)/%.o,$(wildcard $(2)/*.c)) $(BUILD)/libscript.a $(BUILD)/libgameplay.a $(BUILD)/libcore.a $(RLLIB) | boundary
+$(BUILD)/$(1): $(patsubst $(2)/%.c,$(BUILD)/$(2)/%.o,$(wildcard $(2)/*.c)) $(MODULE_LIBS) $(RLLIB) | boundary
 	$(CC) $$^ $(LDLIBS) -o $$@
 endef
 
@@ -102,35 +149,51 @@ $(eval $(call core_project,gameplay_integration,tests/integration/gameplay))
 $(eval $(call core_project,regression_test,tests/regression))
 $(eval $(call core_project,describe_types,tools/describe_types))
 
+# A truly headless program: the sim archive alone, no raylib, no GL, no X11, no dl. It proves the
+# runtime stands on its own by linking and running with nothing else.
+$(BUILD)/headless_sim/%.o: tests/headless_sim/%.c $(RLSRC)/.exported | boundary
+	mkdir -p $(@D)
+	$(CC) $(CFLAGS) -I. -I$(RLSRC) -MMD -MP -c $< -o $@
+$(BUILD)/headless_sim_test: $(BUILD)/headless_sim/main.o $(BUILD)/libtrench_sim.a
+	$(CC) $^ -Wl,--gc-sections -lm -lpthread -o $@
+
 # ---- the SDK a project outside this repository builds against --------------------------------
 # Everything a project needs and nothing of this repository's own layout: headers, static libraries,
 # the runtime data the engine loads, and the tools that build a project. It is written somewhere of
-# its own, never into a project's own directory.
+# its own, never into a project's own directory. Runtime headers live in include/, the authoring
+# tools' headers apart in include-authoring/, so a runtime project cannot reach them by accident.
 SDK ?= $(BUILD)/sdk
 PREFIX ?= $(HOME)/.local
+AUTHORING_HEADERS := $(addprefix core/,model_import.h file_dialog.h ui_browser.h sprite_bake.h uv_bake.h)
 SDK_HEADERS := $(filter-out core/ui_internal.h core/iso_wall_internal.h,$(wildcard core/*.h)) $(wildcard gameplay/*.h) \
 	$(wildcard gameplay/script/*.h)
-sdk: $(BUILD)/libcore.a $(BUILD)/libgameplay.a $(BUILD)/libscript.a $(RLLIB) script-api
+RUNTIME_HEADERS := $(filter-out $(AUTHORING_HEADERS),$(filter core/%,$(SDK_HEADERS)))
+sdk: $(MODULE_LIBS) $(RLLIB) script-api
 	rm -rf $(SDK)
-	mkdir -p $(SDK)/include/core $(SDK)/include/gameplay/script $(SDK)/lib/pkgconfig $(SDK)/bin \
+	mkdir -p $(SDK)/include/core $(SDK)/include-authoring/core $(SDK)/include/gameplay/script $(SDK)/lib/pkgconfig $(SDK)/bin \
 		$(SDK)/share/engine/docs
-	cp $(filter core/%,$(SDK_HEADERS)) $(SDK)/include/core/
+	cp $(RUNTIME_HEADERS) $(SDK)/include/core/
+	cp $(AUTHORING_HEADERS) $(SDK)/include-authoring/core/
 	cp $(filter gameplay/%.h,$(SDK_HEADERS)) $(SDK)/include/gameplay/ 2>/dev/null || true
 	cp gameplay/script/*.h gameplay/script/script_api.def $(SDK)/include/gameplay/script/
 	cp $(RLSRC)/raylib.h $(RLSRC)/raymath.h $(RLSRC)/rlgl.h $(SDK)/include/
-	cp $(BUILD)/libcore.a $(BUILD)/libgameplay.a $(BUILD)/libscript.a $(RLLIB) $(SDK)/lib/
+	cp $(MODULE_LIBS) $(RLLIB) $(SDK)/lib/
 	cp -r core/fonts core/shaders $(SDK)/share/engine/
 	cp $(BUILD)/script-api.md $(BUILD)/script-api.json $(BUILD)/script-objects.md $(SDK)/share/engine/docs/
 	cp tools/engine_build.py $(SDK)/bin/engine-build
 	cp tools/engine_new.py $(SDK)/bin/engine-new
 	chmod +x $(SDK)/bin/engine-build $(SDK)/bin/engine-new
-	python3 tools/write_engine_pc.py --prefix "$(abspath $(SDK))" --revision "$(ENGINE_REV)" --out $(SDK)/lib/pkgconfig/engine.pc
+	python3 tools/write_engine_pc.py --prefix "$(abspath $(SDK))" --revision "$(ENGINE_REV)" --out-dir $(SDK)/lib/pkgconfig
 	@echo "SDK $(ENGINE_REV) in $(SDK); build a project with $(SDK)/bin/engine-build <project dir>"
-# Installing is the same tree somewhere lasting, with the paths inside engine.pc pointing there.
+# Installing is the same tree somewhere lasting, with the paths inside the .pc files pointing there.
+# The old header trees go first, so a header that moved or left the engine never lingers behind.
 install: sdk
 	mkdir -p $(PREFIX)
-	cp -r $(SDK)/include $(SDK)/lib $(SDK)/bin $(SDK)/share $(PREFIX)/
-	python3 tools/write_engine_pc.py --prefix "$(abspath $(PREFIX))" --revision "$(ENGINE_REV)" --out $(PREFIX)/lib/pkgconfig/engine.pc
+	rm -rf $(PREFIX)/include/core $(PREFIX)/include-authoring
+	rm -f $(PREFIX)/lib/libcore.a $(PREFIX)/lib/libgameplay.a $(PREFIX)/lib/libscript.a \
+		$(PREFIX)/lib/libtrench_*.a $(PREFIX)/lib/pkgconfig/engine*.pc
+	cp -r $(SDK)/include $(SDK)/include-authoring $(SDK)/lib $(SDK)/bin $(SDK)/share $(PREFIX)/
+	python3 tools/write_engine_pc.py --prefix "$(abspath $(PREFIX))" --revision "$(ENGINE_REV)" --out-dir $(PREFIX)/lib/pkgconfig
 	@echo "Installed to $(PREFIX). PKG_CONFIG_PATH=$(PREFIX)/lib/pkgconfig"
 run: $(BUILD)/core_integration
 	./$(BUILD)/core_integration
@@ -141,7 +204,8 @@ test-regression: $(BUILD)/regression_test
 integration: $(BUILD)/core_integration $(BUILD)/regression_test
 	./$(BUILD)/core_integration --smoke
 	./$(BUILD)/regression_test --runner
-smoke: test-gameplay test-regression
+smoke: test-gameplay test-regression $(BUILD)/headless_sim_test
+	DISPLAY= ./$(BUILD)/headless_sim_test
 	python3 tools/test_engine_build.py
 	$(MAKE) -f Makefile.core docs-check
 full-check: smoke integration

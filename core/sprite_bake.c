@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 #include "sprite_bake.h"
+#include "pixel_draw.h"
 #include "render_target.h"
 #include "shader.h"
 #include "world_draw.h"
@@ -136,33 +137,7 @@ void SpriteDither(Color *colour, const Color *normal, int width, int height, con
 }
 bool SpriteDitherDensity(const unsigned char *density, unsigned char *ink, int width, int height)
 {
-    if (!density || !ink || width < 1 || height < 1)
-        return false;
-    size_t count = (size_t)width * (size_t)height;
-    Color *colour = malloc(count * sizeof *colour), *normal = malloc(count * sizeof *normal);
-    if (!colour || !normal)
-    {
-        free(colour);
-        free(normal);
-        return false;
-    }
-    for (size_t i = 0; i < count; i++)
-    {
-        float z = density[i] == 0 ? 0 : density[i] == 255 ? -1 : -(.25f + .5f * density[i] / 255.0f);
-        colour[i] = WHITE;
-        normal[i] = (Color){(unsigned char)roundf((sqrtf(fmaxf(0, 1 - z * z)) * .5f + .5f) * 255), 128,
-                            (unsigned char)roundf((z * .5f + .5f) * 255), 255};
-    }
-    DitherFrame(colour, normal, width, height, (Vector3){0, 0, 1}, .25f, .75f, 2, 3);
-    for (size_t i = 0; i < count; i++)
-    {
-        bool black = colour[i].r == 0 && colour[i].g == 0 && colour[i].b == 0;
-        // Endpoints must stay exact even after normal-buffer quantization.
-        ink[i] = density[i] == 255 || (density[i] > 0 && black) ? 255 : 0;
-    }
-    free(colour);
-    free(normal);
-    return true;
+    return PixelDitherDensity(density, ink, width, height);
 }
 /* The same projection drives the colour image, pivot and ground-plane shadow. No image-space
    silhouette shear: a point at ground height stays at exactly the same screen coordinate. */

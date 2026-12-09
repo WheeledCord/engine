@@ -4,7 +4,7 @@
 
 #ifndef CORE_SPRITE_BAKE_H
 #define CORE_SPRITE_BAKE_H
-#include "frame_uniforms.h"
+#include "core/frame_uniforms.h"
 #include "raylib.h"
 #include <stdbool.h>
 

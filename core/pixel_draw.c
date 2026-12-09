@@ -36,3 +36,45 @@ bool CoreDrawPixelPath(const Vector2 *points, size_t count, bool closed, Color c
     for (size_t i=0;i<segments;i++) Segment(points[i],points[(i+1)%count],!closed && i==segments-1,colour);
     return true;
 }
+/* The density dither the sprite bake and the iso fog share, on plain bytes and with no raylib or
+   GL call: the same Floyd-Steinberg the bake's DitherFrame runs, specialised to a light straight
+   ahead (0,0,1) and the soft shadow band .25 .. .75 (the highlight band 2 .. 3 can never fire on a
+   unit normal). The density becomes a normal exactly as the bake quantises it into its byte
+   buffer, so the band thresholds land on the same pixels. */
+bool PixelDitherDensity(const unsigned char *density, unsigned char *ink, int width, int height)
+{
+    if (!density || !ink || width<1 || height<1) return false;
+    float *err=calloc((size_t)(width+2)*(size_t)(height+2),sizeof *err);
+    if (!err) return false;
+#define ERR(x, y) err[(size_t)(y)*(size_t)(width+2)+(size_t)(x)]
+    for (int y=0;y<height;y++)
+        for (int x=0;x<width;x++)
+        {
+            size_t i=(size_t)y*(size_t)width+(size_t)x;
+            float z=density[i]==0?0:density[i]==255?-1:-(.25f+.5f*density[i]/255.0f);
+            float nx=(unsigned char)roundf((sqrtf(fmaxf(0,1-z*z))*.5f+.5f)*255)/255.0f*2-1;
+            float ny=128/255.0f*2-1;
+            float nz=(unsigned char)roundf((z*.5f+.5f)*255)/255.0f*2-1;
+            float length=sqrtf(nx*nx+ny*ny+nz*nz);
+            float dotL=length!=0?nz*(1.0f/length):nz; /* dot(N,(0,0,1)) after normalising */
+            bool black=-dotL>=.75f;                  /* hard shadow: flat black, no error carried */
+            if (!black && -dotL>=.25f)
+            {
+                float v=(-dotL-.25f)/(.75f-.25f);
+                v=v<0?0:(v>1?1:v);
+                float old=v+ERR(x+1,y+1);
+                int q=old>=.5f?1:0;
+                float e=old-(float)q;
+                ERR(x+2,y+1)+=e*7.0f/16.0f;
+                ERR(x,y+2)+=e*3.0f/16.0f;
+                ERR(x+1,y+2)+=e*5.0f/16.0f;
+                ERR(x+2,y+2)+=e*1.0f/16.0f;
+                black=q==1;
+            }
+            /* Endpoints must stay exact even after normal-buffer quantization. */
+            ink[i]=density[i]==255||(density[i]>0&&black)?255:0;
+        }
+#undef ERR
+    free(err);
+    return true;
+}
