@@ -46421,11 +46421,17 @@ static hash_entry_t *hash_equal_syntax(s7_scheme *sc, s7_pointer table, s7_point
 }
 
 /* ---------------- hash symbols ---------------- */
-static s7_uint hash_map_symbol(s7_scheme *unused_sc, s7_pointer unused_table, s7_pointer key)  {return(pointer_map(key));}
+/* TRENCH: hash a symbol by its name, not by the address of its cell, so a symbol-keyed hash table
+ * iterates in the same order in every process (see PATCHES.md). */
+static s7_uint hash_map_symbol(s7_scheme *unused_sc, s7_pointer unused_table, s7_pointer key)  {return(raw_string_hash((const uint8_t *)symbol_name(key), symbol_name_length(key)));}
 
 static hash_entry_t *hash_symbol(s7_scheme *sc, s7_pointer table, s7_pointer key)
 {
-  const s7_uint loc = pointer_map(key) % hash_table_mask(table);
+  /* TRENCH: the is_symbol guard matters. s7_hash_table_set looks the key up with the table's current
+   * checker *before* it transitions the table to hash_equal, so inserting the first non-symbol key
+   * into a symbol table calls this function with a non-symbol key; fall back to the address hash for
+   * those rather than reading symbol_name off a cell that is not a symbol (see PATCHES.md). */
+  const s7_uint loc = (is_symbol(key) ? hash_map_symbol(sc, table, key) : pointer_map(key)) % hash_table_mask(table);
   for (hash_entry_t *entry = hash_table_element(table, loc); entry; entry = hash_entry_next(entry))
     if (key == hash_entry_key(entry))
       return(entry);

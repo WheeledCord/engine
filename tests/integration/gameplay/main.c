@@ -8,6 +8,8 @@
 #include "core/collision2d.h"
 #include "gameplay/scene.h"
 #include "gameplay/systems.h"
+#include "gameplay/script/script.h"
+#include "gameplay/script/script_s7.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -306,6 +308,131 @@ static void QueryAndCameraChecks(Test *test)
           "camera follow smoothing keeps interpolation opt-in and deterministic");
 }
 
+// ---- scripting: packed handles, a robust eval, hot reload, deterministic symbol hashing --------
+// A game call of its own, added before the frontend opens, to prove a wide integer reaches a
+// SCRIPT_INT row without overflow.
+SCRIPT_CALL(int_echo, "int-echo", SCRIPT_INT, "echo an integer back", (SCRIPT_NONE, SCRIPT_INT))
+{
+    return a[0];
+}
+
+static bool ScriptEvalIs(const char *expression, const char *expected)
+{
+    char *answer = NULL;
+    bool ok = ScriptS7Eval(expression, &answer);
+    bool same = ok && answer && !strcmp(answer, expected);
+    if (!same)
+        printf("  %s => %s (wanted %s)\n", expression, answer ? answer : "(error)", expected);
+    free(answer);
+    return same;
+}
+
+static bool WriteFile(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return false;
+    fputs(text, f);
+    fclose(f);
+    return true;
+}
+
+static void ScriptChecks(Test *test)
+{
+    GameplayWorld world = {0};
+    ScriptHost host;
+    bool ok = GameplayWorldInit(&world, (GameplayWorldConfig){16, 0.1}) &&
+              ScriptHostInit(&host, &world) &&
+              ScriptAddBinding(&host, &int_echo_binding) && ScriptS7Open(&host);
+    Check(test, ok, "the Scheme frontend opens with the binding table and a game call");
+    if (!ok)
+    {
+        ScriptS7Close();
+        ScriptHostFree(&host);
+        GameplayWorldFree(&world);
+        return;
+    }
+
+    // Zero-malloc handles: identity, equal?, and stale rejection by generation.
+    Check(test, ScriptS7Eval("(define t1 (make 'timer 1.0))", NULL) &&
+                ScriptEvalIs("(object? t1)", "#t") && ScriptEvalIs("(object-type t1)", "timer") &&
+                ScriptEvalIs("(alive? t1)", "#t"),
+          "a packed handle is an engine object, alive and of its type");
+    Check(test, ScriptS7Eval("(define t2 t1)", NULL) && ScriptEvalIs("(equal? t1 t2)", "#t") &&
+                ScriptS7Eval("(define t3 (make 'timer 2.0))", NULL) &&
+                ScriptEvalIs("(equal? t1 t3)", "#f"),
+          "the same handle is equal? to its alias, a different object is not");
+    Check(test, ScriptEvalIs("(free! t1)", "#t") && ScriptEvalIs("(alive? t1)", "#f") &&
+                ScriptEvalIs("(object? t1)", "#t") && !ScriptS7Eval("(t1 'wait)", NULL) &&
+                ScriptEvalIs("(free! t1)", "#f"),
+          "a freed handle is stale: refused by name, still a wrapper, and free! twice is #f");
+    Check(test, ScriptS7Eval("(define t4 (make 'timer 3.0))", NULL) &&
+                ScriptEvalIs("(equal? t1 t4)", "#f") && ScriptEvalIs("(alive? t1)", "#f") &&
+                ScriptEvalIs("(alive? t4)", "#t"),
+          "a reused slot is a new generation, not the old handle");
+
+    // A robust eval: a trailing comment, several forms, and input longer than the old splice.
+    Check(test, ScriptEvalIs("(+ 40 2) ; trailing comment", "42"),
+          "a trailing comment with no newline reads");
+    Check(test, ScriptEvalIs("(define zz 5) (+ zz 37)", "42"),
+          "several forms evaluate in order in the game environment");
+    {
+        char longExpr[4096];
+        int n = snprintf(longExpr, sizeof longExpr, "(+ 40 2) ; ");
+        for (int i = n; i < 3000; i++)
+            longExpr[i] = 'x';
+        longExpr[3000] = '\0';
+        Check(test, ScriptEvalIs(longExpr, "42"),
+              "input longer than the old 1024-byte splice reads");
+    }
+
+    // An integer larger than INT32_MAX reaches a SCRIPT_INT call without overflow UB.
+    Check(test, ScriptEvalIs("(int-echo 42)", "42") &&
+                ScriptEvalIs("(int-echo #xff0000ff)", "-16776961"),
+          "a wide hex integer reinterprets to its two's-complement int, not undefined overflow");
+
+    // Hot reload: a redefined handler takes over while the entity's C state carries on.
+    const char *reloadPath = "build/core/s7-reload.scm";
+    bool declared = ScriptS7Eval(
+        "(begin"
+        " (define (r-spawn self) (self 'think-next!))"
+        " (define (r-think self) (set! (self 'n) (+ (self 'n) 1)) (self 'think-next!))"
+        " (define-entity \"reloader\" '((\"n\" \"int\"))"
+        "   '((\"spawn\" \"r-spawn\") (\"think\" \"r-think\"))))",
+        NULL);
+    EntityHandle ent = EntitySpawn(&world, "reloader");
+    ScriptEntity *body = EntityData(&world, ent);
+    GameplayWorldStep(&world);
+    Check(test, declared && body && body->slots[0].as.integer == 1,
+          "reload setup: a scripted entity thinks once");
+    bool wroteV2 = WriteFile(reloadPath,
+        "(define (r-think self) (set! (self 'n) (+ (self 'n) 10)) (self 'think-next!))\n");
+    bool reloaded = ScriptS7Reload(&host, reloadPath);
+    GameplayWorldStep(&world);
+    Check(test, wroteV2 && reloaded && body && body->slots[0].as.integer == 11,
+          "a reload redefines the handler and the entity's state carries on");
+    bool wroteBroken = WriteFile(reloadPath, "(+ 1 \"not-a-number\")\n");
+    bool brokenReload = ScriptS7Reload(&host, reloadPath);
+    GameplayWorldStep(&world);
+    Check(test, wroteBroken && !brokenReload && body && body->slots[0].as.integer == 21,
+          "a broken reload fails and keeps the previous handler and environment");
+    remove(reloadPath);
+
+    // Deterministic symbol hashing: a symbol-keyed table iterates in a fixed, name-derived order.
+    Check(test, ScriptEvalIs(
+        "(let ((h (make-hash-table 8)))"
+        "  (for-each (lambda (k) (hash-table-set! h k 0)) '(alpha beta gamma delta epsilon zeta))"
+        "  (let ((acc '()))"
+        "    (for-each (lambda (e) (set! acc (cons (car e) acc))) h)"
+        "    (reverse acc)))",
+        "(zeta gamma epsilon beta delta alpha)"),
+        "symbol hash tables iterate in a fixed, name-derived order");
+
+    ScriptS7Close();
+    ScriptHostFree(&host);
+    GameplayWorldFree(&world);
+}
+
 int main(void)
 {
     Test test = {0};
@@ -350,6 +477,7 @@ int main(void)
     AuthoringChecks(&test);
     TransformChecks(&test);
     QueryAndCameraChecks(&test);
+    ScriptChecks(&test);
     printf("GAMEPLAY TEST failures=%d\n", test.failures);
     return test.failures ? 1 : 0;
 }

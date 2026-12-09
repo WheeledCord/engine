@@ -3,9 +3,98 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 #include "world_draw.h"
-#include <config.h> /* raylib build configuration: material map array size */
-void DrawWorldSurfaces(const WorldSurf *s, int count, const Shader *override)
+#include "raymath.h"
+#include "rlgl.h"
+#include <math.h>
+#include <stddef.h>
+
+enum
 {
+    WORLD_DRAW_STACK_CAP = 256
+};
+
+static bool MeshWorldSphere(const Mesh *mesh, Matrix transform, Vector3 *center_out, float *radius_out)
+{
+    if (!mesh || !mesh->vertices || mesh->vertexCount <= 0)
+        return false;
+
+    const float *v = mesh->vertices;
+    float minx = v[0], miny = v[1], minz = v[2];
+    float maxx = minx, maxy = miny, maxz = minz;
+    for (int i = 1; i < mesh->vertexCount; i++)
+    {
+        float x = v[i * 3 + 0];
+        float y = v[i * 3 + 1];
+        float z = v[i * 3 + 2];
+        if (x < minx) minx = x;
+        if (y < miny) miny = y;
+        if (z < minz) minz = z;
+        if (x > maxx) maxx = x;
+        if (y > maxy) maxy = y;
+        if (z > maxz) maxz = z;
+    }
+
+    Vector3 local_center = {
+        0.5f * (minx + maxx),
+        0.5f * (miny + maxy),
+        0.5f * (minz + maxz)
+    };
+    float dx = maxx - minx;
+    float dy = maxy - miny;
+    float dz = maxz - minz;
+    float local_radius = 0.5f * sqrtf(dx * dx + dy * dy + dz * dz);
+
+    float sx = sqrtf(transform.m0 * transform.m0 + transform.m1 * transform.m1 + transform.m2 * transform.m2);
+    float sy = sqrtf(transform.m4 * transform.m4 + transform.m5 * transform.m5 + transform.m6 * transform.m6);
+    float sz = sqrtf(transform.m8 * transform.m8 + transform.m9 * transform.m9 + transform.m10 * transform.m10);
+    float max_scale = sx > sy ? sx : sy;
+    if (sz > max_scale)
+        max_scale = sz;
+
+    *center_out = Vector3Transform(local_center, transform);
+    *radius_out = local_radius * max_scale;
+    return isfinite(center_out->x) && isfinite(center_out->y) && isfinite(center_out->z) &&
+           isfinite(*radius_out);
+}
+
+void DrawWorldSurfacesCulled(const WorldSurf *s, int count, const Shader *override,
+                             const TrenchFrustum *frustum)
+{
+    if (!s || count <= 0)
+        return;
+
+    size_t total_meshes = 0;
+    for (int i = 0; i < count; i++)
+    {
+        if (s[i].model && s[i].model->meshCount > 0)
+            total_meshes += (size_t)s[i].model->meshCount;
+    }
+    if (total_meshes == 0)
+        return;
+
+    TrenchDrawCmd stack_cmds[WORLD_DRAW_STACK_CAP];
+    TrenchDrawCmd stack_scratch[WORLD_DRAW_STACK_CAP];
+    TrenchRenderQueue q = {0};
+    bool using_heap = false;
+
+    if (total_meshes <= WORLD_DRAW_STACK_CAP)
+    {
+        q.cmds = stack_cmds;
+        q.scratch = stack_scratch;
+        q.capacity = WORLD_DRAW_STACK_CAP;
+    }
+    else
+    {
+        if (!TrenchRenderQueueInit(&q, total_meshes))
+            return;
+        using_heap = true;
+    }
+
+    Matrix view = rlGetMatrixModelview();
+    float max_depth = (float)rlGetCullDistanceFar();
+    if (!isfinite(max_depth) || max_depth <= 0.0f)
+        max_depth = 1000.0f;
+
     for (int i = 0; i < count; i++)
     {
         const Model *m = s[i].model;
@@ -16,17 +105,50 @@ void DrawWorldSurfaces(const WorldSurf *s, int count, const Shader *override)
             int k = m->meshMaterial[j];
             if (k < 0 || k >= m->materialCount)
                 continue;
+
+            const Mesh *mesh = &m->meshes[j];
+            Vector3 ref_point = {s[i].transform.m12, s[i].transform.m13, s[i].transform.m14};
+
+            if (frustum && mesh->boneCount == 0)
+            {
+                Vector3 center;
+                float radius = 0.0f;
+                if (MeshWorldSphere(mesh, s[i].transform, &center, &radius))
+                {
+                    if (!TrenchFrustumSphereVisible(frustum, center, radius))
+                    {
+                        q.stats.culled++;
+                        continue;
+                    }
+                    ref_point = center;
+                }
+            }
+
             Material material = m->materials[k];
-            MaterialMap maps[MAX_MATERIAL_MAPS];
-            for (int a = 0; a < MAX_MATERIAL_MAPS; a++)
-                maps[a] = material.maps[a];
-            material.maps = maps;
-            Color c = maps[MATERIAL_MAP_DIFFUSE].color, t = s[i].tint;
-            maps[MATERIAL_MAP_DIFFUSE].color =
-                (Color){c.r * t.r / 255, c.g * t.g / 255, c.b * t.b / 255, c.a * t.a / 255};
             if (override)
                 material.shader = *override;
-            DrawMesh(m->meshes[j], material, s[i].transform);
+
+            bool translucent = (s[i].tint.a < 255) ||
+                               (material.maps && material.maps[MATERIAL_MAP_DIFFUSE].color.a < 255);
+            uint8_t pass = translucent ? TRENCH_PASS_WORLD_TRANS : TRENCH_PASS_WORLD_OPAQUE;
+
+            Vector3 view_pos = Vector3Transform(ref_point, view);
+            float cam_depth = -view_pos.z;
+            if (cam_depth < 0.0f)
+                cam_depth = 0.0f;
+
+            TrenchRenderQueueSubmit(&q, pass, 0, mesh, material, s[i].transform, s[i].tint,
+                                    cam_depth, max_depth);
         }
     }
+
+    TrenchRenderQueueFlush(&q, NULL);
+
+    if (using_heap)
+        TrenchRenderQueueFree(&q);
+}
+
+void DrawWorldSurfaces(const WorldSurf *s, int count, const Shader *override)
+{
+    DrawWorldSurfacesCulled(s, count, override, NULL);
 }

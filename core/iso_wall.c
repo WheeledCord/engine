@@ -348,6 +348,129 @@ void IsoWallDraw(const IsoMapPiece *p, Color tint)
         Quad(&material, d, a, tint);
     }
 }
+/* One wall face or cap for the 2.5D pass: no x = -8 clipping, and every vertex carries its own
+   eye-space Z from the exact sightline scalar of the (u, v, height) it pictures, so the depth
+   buffer resolves intersections per pixel instead of the paint order guessing them. */
+static void Quad25D(const IsoMapPiece *p, const Vector2 dst[4], const Vector2 src[4], const Vector2 tileUV[4],
+                    const float lift[4], Color tint)
+{
+    Rectangle cell = SpriteSheetFrameRect(p->sheet, p->frame);
+    float gx = roundf(p->ground.x), gy = roundf(p->ground.y);
+    rlSetTexture(p->sheet->atlas.id);
+    rlBegin(RL_TRIANGLES);
+    rlColor4ub(tint.r, tint.g, tint.b, tint.a);
+    for (int i = 1; i < 3; i++)
+    {
+        int order[3] = {0, i, i + 1};
+        /* rlgl's default 2D projection expects counter-clockwise screen-space triangles. */
+        Vector2 ab = Vector2Subtract(dst[i], dst[0]), ac = Vector2Subtract(dst[i + 1], dst[0]);
+        if (ab.x * ac.y - ab.y * ac.x > 0)
+        {
+            order[1] = i + 1;
+            order[2] = i;
+        }
+        for (int j = 0; j < 3; j++)
+        {
+            int k = order[j];
+            rlTexCoord2f((cell.x + p->sheet->meta.anchorX + src[k].x) / p->sheet->atlas.width,
+                         (cell.y + p->sheet->meta.anchorY + src[k].y) / p->sheet->atlas.height);
+            rlVertex3f(gx + dst[k].x, gy + dst[k].y,
+                       IsoDepthEyeZ(IsoDepthScalar((float)p->tile.x + tileUV[k].x, (float)p->tile.y + tileUV[k].y,
+                                                   p->baseHeight + lift[k])));
+        }
+    }
+    rlEnd();
+    rlSetTexture(0);
+}
+void IsoWallDraw25D(const IsoMapPiece *p, Color tint)
+{
+    const IsoWallShape *s = &p->wallShape;
+    float h = ISO_MAP_BLOCK_HEIGHT;
+    /* The same merged exposed sides and caps as IsoWallDraw, emitted whole. */
+    for (int level = 0; level < s->levels; level++)
+        for (int axis = 0; axis < 2; axis++)
+            for (int fixed = 0; fixed < 3; fixed++)
+            {
+                int along = 0;
+                while (along < 3)
+                {
+                    int x = axis ? along : fixed, y = axis ? fixed : along;
+                    bool boundary = Cell(s, x, y) && !Cell(s, x + (axis ? 0 : 1), y + (axis ? 1 : 0));
+                    if (!boundary)
+                    {
+                        along++;
+                        continue;
+                    }
+                    int first = along++;
+                    while (along < 3)
+                    {
+                        x = axis ? along : fixed;
+                        y = axis ? fixed : along;
+                        if (!Cell(s, x, y) || Cell(s, x + (axis ? 0 : 1), y + (axis ? 1 : 0)))
+                            break;
+                        along++;
+                    }
+                    float z = level * h;
+                    Vector2 dst[4], src[4], tileUV[4];
+                    float lift[4];
+                    if (!axis)
+                    {
+                        float u = s->u[fixed + 1], v0 = s->v[first], v1 = s->v[along];
+                        dst[0] = Project(u, v0, z);
+                        dst[1] = Project(u, v1, z);
+                        dst[2] = Project(u, v1, z + h);
+                        dst[3] = Project(u, v0, z + h);
+                        src[0] = Project(1, v0, 0);
+                        src[1] = Project(1, v1, 0);
+                        src[2] = Project(1, v1, h);
+                        src[3] = Project(1, v0, h);
+                        tileUV[0] = (Vector2){u, v0};
+                        tileUV[1] = (Vector2){u, v1};
+                        tileUV[2] = (Vector2){u, v1};
+                        tileUV[3] = (Vector2){u, v0};
+                        lift[0] = lift[1] = z;
+                        lift[2] = lift[3] = z + h;
+                    }
+                    else
+                    {
+                        float v = s->v[fixed + 1], u0 = s->u[first], u1 = s->u[along];
+                        dst[0] = Project(u0, v, z);
+                        dst[1] = Project(u1, v, z);
+                        dst[2] = Project(u1, v, z + h);
+                        dst[3] = Project(u0, v, z + h);
+                        src[0] = Project(u0, 1, 0);
+                        src[1] = Project(u1, 1, 0);
+                        src[2] = Project(u1, 1, h);
+                        src[3] = Project(u0, 1, h);
+                        tileUV[0] = (Vector2){u0, v};
+                        tileUV[1] = (Vector2){u1, v};
+                        tileUV[2] = (Vector2){u1, v};
+                        tileUV[3] = (Vector2){u0, v};
+                        lift[0] = lift[1] = z;
+                        lift[2] = lift[3] = z + h;
+                    }
+                    IsoMapPiece material = *p;
+                    if (level > 0 && p->sheet->meta.frameCount >= 2)
+                        material.frame = 1;
+                    Quad25D(&material, dst, src, tileUV, lift, tint);
+                }
+            }
+    Rectangle caps[9];
+    int count = Caps(s, caps);
+    for (int i = 0; i < count; i++)
+    {
+        float u0 = caps[i].x, u1 = u0 + caps[i].width, v0 = caps[i].y, v1 = v0 + caps[i].height;
+        float top = h * s->levels;
+        Vector2 d[4] = {Project(u0, v0, top), Project(u1, v0, top), Project(u1, v1, top), Project(u0, v1, top)};
+        Vector2 a[4] = {Project(u0, v0, h), Project(u1, v0, h), Project(u1, v1, h), Project(u0, v1, h)};
+        Vector2 tileUV[4] = {{u0, v0}, {u1, v0}, {u1, v1}, {u0, v1}};
+        float lift[4] = {top, top, top, top};
+        IsoMapPiece material = *p;
+        if (s->levels > 1 && p->sheet->meta.frameCount >= 2)
+            material.frame = 1;
+        Quad25D(&material, d, a, tileUV, lift, tint);
+    }
+}
 void IsoWallDrawShadow(const IsoMapPiece *p)
 {
     if (p->wallShadowStep.x == 0 && p->wallShadowStep.y == 0)

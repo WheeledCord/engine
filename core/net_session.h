@@ -95,6 +95,8 @@ typedef struct CoreNetSessionActor
     CoreNetPeer peer;
     uint32_t acked;       /* newest snapshot tick this actor said it holds */
     uint32_t lastCommand; /* highest command sequence handled for it */
+    double handshakeElapsed; /* seconds connected without finishing HELLO + READY; a slot that
+                                never finishes the handshake is freed after the connect timeout */
     bool connected, welcomed, active;
 } CoreNetSessionActor;
 

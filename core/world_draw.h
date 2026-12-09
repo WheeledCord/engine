@@ -4,6 +4,7 @@
 
 #ifndef CORE_WORLD_DRAW_H
 #define CORE_WORLD_DRAW_H
+#include "core/render_queue.h"
 #include "raylib.h"
 typedef struct WorldSurf
 {
@@ -13,4 +14,6 @@ typedef struct WorldSurf
 } WorldSurf;
 /* transform is the complete model-to-world transform; models/materials are not mutated. */
 void DrawWorldSurfaces(const WorldSurf *surfaces, int count, const Shader *override);
+void DrawWorldSurfacesCulled(const WorldSurf *surfaces, int count, const Shader *override,
+                             const TrenchFrustum *frustum);
 #endif

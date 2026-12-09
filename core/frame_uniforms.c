@@ -83,13 +83,16 @@ bool FrameUniformsAdd(FrameUniforms *r, Shader shader)
 }
 void FrameUniformsBind(const FrameUniforms *r, const void *const *v)
 {
-    static const int types[] = {SHADER_UNIFORM_FLOAT, SHADER_UNIFORM_VEC2, SHADER_UNIFORM_VEC3,
-                                SHADER_UNIFORM_VEC4,  SHADER_UNIFORM_INT,  SHADER_UNIFORM_IVEC2,
-                                SHADER_UNIFORM_IVEC3, SHADER_UNIFORM_IVEC4};
+    static const int types[] = {RL_SHADER_UNIFORM_FLOAT, RL_SHADER_UNIFORM_VEC2, RL_SHADER_UNIFORM_VEC3,
+                                RL_SHADER_UNIFORM_VEC4,  RL_SHADER_UNIFORM_INT,  RL_SHADER_UNIFORM_IVEC2,
+                                RL_SHADER_UNIFORM_IVEC3, RL_SHADER_UNIFORM_IVEC4};
+    if (!r || !v)
+        return;
     rlDrawRenderBatchActive();
     for (int i = 0; i < r->shaderCount; i++)
     {
         int textureSlot = 0;
+        rlEnableShader(r->shaders[i].id);
         for (int j = 0; j < r->count; j++)
         {
             int loc = r->locations[i * r->count + j];
@@ -98,9 +101,7 @@ void FrameUniformsBind(const FrameUniforms *r, const void *const *v)
             FrameUniformDecl d = r->decls[j];
             if (d.type == FRAME_MATRIX)
             {
-                rlEnableShader(r->shaders[i].id);
                 rlSetUniformMatrices(loc, v[j], d.count);
-                rlDisableShader();
             }
             else if (d.type == FRAME_TEXTURE)
             {
@@ -112,12 +113,14 @@ void FrameUniformsBind(const FrameUniforms *r, const void *const *v)
                 rlActiveTextureSlot(unit);
                 rlEnableTexture(((const Texture *)v[j])->id);
                 rlActiveTextureSlot(0);
-                rlEnableShader(r->shaders[i].id);
                 rlSetUniform(loc, &unit, RL_SHADER_UNIFORM_INT, 1);
             }
             else
-                SetShaderValueV(r->shaders[i], loc, v[j], types[d.type], d.count);
+            {
+                rlSetUniform(loc, v[j], types[d.type], d.count);
+            }
         }
+        rlDisableShader();
     }
 }
 void FrameUniformsFree(FrameUniforms *r)

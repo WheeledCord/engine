@@ -334,6 +334,21 @@ static void ServerStep(CoreNetSession *session, double dt, uint32_t waitMs)
         ServerHandle(session, &event);
         CoreNetEventFree(&event);
     }
+    /* A peer that connects but never finishes HELLO + READY holds a player slot forever otherwise:
+       a half-open or hostile client could fill the server with connections that never play. Give
+       each handshake the same deadline a joiner gives the server, then free the slot. */
+    for (int a = 1; a < CORE_NET_SESSION_ACTORS; a++)
+    {
+        CoreNetSessionActor *who = &session->actors[a];
+        if (!who->connected || who->active)
+            continue;
+        who->handshakeElapsed += dt;
+        if (who->handshakeElapsed >= CORE_NET_CONNECT_TIMEOUT)
+        {
+            CoreNetDisconnect(&session->endpoint, who->peer, false);
+            RemoveActor(session, a);
+        }
+    }
     int ticks = CoreNetClockAdvance(&session->clock, dt, 16);
     for (int i = 0; i < ticks; i++)
         CoreNetClockTicked(&session->clock);

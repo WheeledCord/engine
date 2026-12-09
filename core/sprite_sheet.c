@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 #include "sprite_sheet.h"
+#include "core/trench_verified.h"
 #include "file.h"
 #include <limits.h>
 #include "texture.h"
@@ -104,13 +105,25 @@ static bool ParseMeta(const char *text, SpriteSheetMeta *out)
         return false;
     if (out->anchorX > out->cellWidth || out->anchorY > out->cellHeight)
         return false;
-    return out->frameCount <= out->columns * out->rows;
+    /* 64-bit: columns and rows each reach 100000, whose 32-bit product overflows. */
+    return (uint64_t)out->frameCount <= (uint64_t)out->columns * (uint64_t)out->rows;
 }
 /* Each frame's bounding box of pixels with any alpha, in atlas coordinates. NULL (draw whole cells)
    when the image does not cover the grid, since a cell past its edge samples wrapped texels. */
 static Rectangle *OpaqueRects(Image image, const SpriteSheetMeta *m)
 {
-    if (image.width < m->columns * m->cellWidth || image.height < m->rows * m->cellHeight)
+    if (image.width <= 0 || image.height <= 0)
+        return NULL;
+    /* The grid must fit the decoded buffer, checked in 64-bit: columns*cellWidth and rows*cellHeight
+       each reach 10^10, and a wrapped 32-bit product would let the scan below read past the pixels. */
+    uint64_t gridW = (uint64_t)m->columns * (uint64_t)m->cellWidth;
+    uint64_t gridH = (uint64_t)m->rows * (uint64_t)m->cellHeight;
+    uint64_t bufLen = (uint64_t)image.width * (uint64_t)image.height * 4ULL;
+    if (gridW > UINT32_MAX || gridH > UINT32_MAX || bufLen > UINT32_MAX)
+        return NULL;
+    if (!trench_check_image_subrect_rgba((uint32_t)bufLen, (uint32_t)image.width,
+                                         (uint32_t)image.height, 0u, 0u, (uint32_t)gridW,
+                                         (uint32_t)gridH))
         return NULL;
     Color *pixels = LoadImageColors(image);
     Rectangle *rects = calloc((size_t)m->frameCount, sizeof *rects);
@@ -257,14 +270,19 @@ void SpriteSheetDraw(const SpriteSheet *sheet, int frame, SpritePresentation p)
                        (Vector2){0}, 0, p.tint);
         return;
     }
-    /* shortcut: flipped frames draw whole cells, because the flip below shifts the source a cell over
-       (raylib already mirrors a negative width) and so samples the next cell; trim them once fixed. */
+    /* Flipped or rotated frames draw whole cells. DrawTexturePro already mirrors texcoords within
+       [source.x, source.x + fabs(source.width)] for a negative source size, so a flip is only a
+       sign change; shifting source.x by the width would sample the neighbouring cell instead. */
     float width = source.width * p.scale, height = source.height * p.scale;
     float anchorX = p.flipX ? source.width - sheet->meta.anchorX : sheet->meta.anchorX;
     float anchorY = p.flipY ? source.height - sheet->meta.anchorY : sheet->meta.anchorY;
-    if (p.flipX) { source.x += source.width; source.width = -source.width; }
-    if (p.flipY) { source.y += source.height; source.height = -source.height; }
-    DrawTexturePro(sheet->atlas, source, (Rectangle){p.ground.x-anchorX*p.scale,p.ground.y-anchorY*p.scale,width,height}, (Vector2){0}, p.rotation, p.tint);
+    if (p.flipX) source.width = -source.width;
+    if (p.flipY) source.height = -source.height;
+    /* dest is the rotation pivot and origin the anchor offset from it, so a rotation turns around
+       p.ground. At rotation zero DrawTexturePro draws at dest - origin: the same top-left corner
+       as an unrotated draw, pixel for pixel. */
+    DrawTexturePro(sheet->atlas, source, (Rectangle){p.ground.x, p.ground.y, width, height},
+                   (Vector2){anchorX * p.scale, anchorY * p.scale}, p.rotation, p.tint);
 }
 void SpriteAnimDraw(const SpriteAnim *anim, SpritePresentation p) { if(anim && anim->sheet) SpriteSheetDraw(anim->sheet, SpriteAnimFrame(anim), p); }
 int SpriteDrawItemCompare(const void *left, const void *right)
@@ -277,7 +295,9 @@ int SpriteDrawItemCompare(const void *left, const void *right)
 bool SpriteSheetWriteMeta(const char *sheetPath, const SpriteSheetMeta *meta)
 {
     if (meta->cellWidth < 1 || meta->cellHeight < 1 || meta->columns < 1 || meta->rows < 1 ||
-        meta->frameCount < 1 || meta->frameCount > meta->columns * meta->rows || !isfinite(meta->fps) ||
+        meta->frameCount < 1 ||
+        (uint64_t)meta->frameCount > (uint64_t)meta->columns * (uint64_t)meta->rows ||
+        !isfinite(meta->fps) ||
         meta->fps <= 0 || meta->anchorX < 0 || meta->anchorY < 0 || meta->anchorX > meta->cellWidth ||
         meta->anchorY > meta->cellHeight)
         return false;

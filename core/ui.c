@@ -2,13 +2,17 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+#include "core/bin_assets.h"
 #include "file.h"
 #include "ui_internal.h"
 #include "rlgl.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define UI_FRAME_ARENA_SIZE (64u * 1024u)
 
 static int MinInt(int a, int b) { return a < b ? a : b; }
 static int MaxInt(int a, int b) { return a > b ? a : b; }
@@ -96,16 +100,345 @@ static bool ThemeValid(const UiTheme *theme)
            isfinite(theme->menuSlideSpeed) && theme->menuSlideSpeed > 0;
 }
 
-static bool ResolveThemeFont(UiTheme *theme, bool *owned)
+static bool IsWhitePixel2x2(const unsigned char *rgba, int width, int height, int x, int y)
+{
+    if (!rgba || x < 0 || y < 0 || x + 1 >= width || y + 1 >= height)
+        return false;
+    for (int dy = 0; dy < 2; dy++)
+    {
+        for (int dx = 0; dx < 2; dx++)
+        {
+            size_t idx = ((size_t)(y + dy) * (size_t)width + (size_t)(x + dx)) * 4u;
+            if (rgba[idx] != 255 || rgba[idx + 1] != 255 || rgba[idx + 2] != 255 ||
+                rgba[idx + 3] != 255)
+                return false;
+        }
+    }
+    return true;
+}
+
+static void StampWhitePixel2x2(unsigned char *rgba, int width, int height, int x, int y)
+{
+    if (!rgba || x < 0 || y < 0 || x + 1 >= width || y + 1 >= height)
+        return;
+    for (int dy = 0; dy < 2; dy++)
+    {
+        for (int dx = 0; dx < 2; dx++)
+        {
+            size_t idx = ((size_t)(y + dy) * (size_t)width + (size_t)(x + dx)) * 4u;
+            rgba[idx] = 255;
+            rgba[idx + 1] = 255;
+            rgba[idx + 2] = 255;
+            rgba[idx + 3] = 255;
+        }
+    }
+}
+
+static bool RectOverlapsGlyph(const Font *font, int x, int y, int w, int h)
+{
+    if (!font || !font->recs)
+        return false;
+    int pad = font->glyphPadding > 0 ? font->glyphPadding : 0;
+    for (int i = 0; i < font->glyphCount; i++)
+    {
+        int gx0 = (int)floorf(font->recs[i].x) - pad;
+        int gy0 = (int)floorf(font->recs[i].y) - pad;
+        int gx1 = (int)ceilf(font->recs[i].x + font->recs[i].width) + pad;
+        int gy1 = (int)ceilf(font->recs[i].y + font->recs[i].height) + pad;
+        if (x < gx1 && x + w > gx0 && y < gy1 && y + h > gy0)
+            return true;
+    }
+    return false;
+}
+
+static bool FindWhite2x2InAtlas(const Font *font, const unsigned char *rgba, int width, int height,
+                                bool allowGlyphOverlap, int *outX, int *outY)
+{
+    if (!rgba || width < 2 || height < 2)
+        return false;
+    const int candidates[2][2] = {{width - 2, height - 2}, {width - 3, height - 3}};
+    for (int c = 0; c < 2; c++)
+    {
+        int cx = candidates[c][0];
+        int cy = candidates[c][1];
+        if (cx >= 0 && cy >= 0 && IsWhitePixel2x2(rgba, width, height, cx, cy) &&
+            (allowGlyphOverlap || !RectOverlapsGlyph(font, cx, cy, 2, 2)))
+        {
+            *outX = cx;
+            *outY = cy;
+            return true;
+        }
+    }
+    for (int y = height - 2; y >= 0; y--)
+    {
+        for (int x = width - 2; x >= 0; x--)
+        {
+            if (IsWhitePixel2x2(rgba, width, height, x, y) &&
+                (allowGlyphOverlap || !RectOverlapsGlyph(font, x, y, 2, 2)))
+            {
+                *outX = x;
+                *outY = y;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool FindFree2x2InAtlas(const Font *font, int width, int height, int *outX, int *outY)
+{
+    if (width < 2 || height < 2)
+        return false;
+    for (int y = height - 2; y >= 0; y--)
+    {
+        for (int x = width - 2; x >= 0; x--)
+        {
+            if (!RectOverlapsGlyph(font, x, y, 2, 2))
+            {
+                *outX = x;
+                *outY = y;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void EnsureFontWhitePixel(Font *font, bool owned, bool *hasWhitePixel, Rectangle *whiteTexRect)
+{
+    *hasWhitePixel = false;
+    *whiteTexRect = (Rectangle){0};
+    if (!font || font->texture.id == 0 || font->texture.width < 2 || font->texture.height < 2)
+        return;
+
+    Image atlas = LoadImageFromTexture(font->texture);
+    if (!atlas.data)
+        return;
+    ImageFormat(&atlas, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+    if (atlas.format != PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 || !atlas.data ||
+        atlas.width < 2 || atlas.height < 2)
+    {
+        UnloadImage(atlas);
+        return;
+    }
+
+    int wx = 0;
+    int wy = 0;
+    if (FindWhite2x2InAtlas(font, (const unsigned char *)atlas.data, atlas.width, atlas.height,
+                            false, &wx, &wy))
+    {
+        *hasWhitePixel = true;
+        *whiteTexRect = (Rectangle){(float)wx, (float)wy, 1.0f, 1.0f};
+        UnloadImage(atlas);
+        return;
+    }
+
+    if (!owned)
+    {
+        if (FindWhite2x2InAtlas(font, (const unsigned char *)atlas.data, atlas.width, atlas.height,
+                                true, &wx, &wy))
+        {
+            *hasWhitePixel = true;
+            *whiteTexRect = (Rectangle){(float)wx, (float)wy, 1.0f, 1.0f};
+        }
+        UnloadImage(atlas);
+        return;
+    }
+
+    if (!FindFree2x2InAtlas(font, atlas.width, atlas.height, &wx, &wy))
+    {
+        int oldHeight = atlas.height;
+        ImageResizeCanvas(&atlas, atlas.width, oldHeight + 2, 0, 0, BLANK);
+        if (!atlas.data || atlas.height < oldHeight + 2)
+        {
+            UnloadImage(atlas);
+            return;
+        }
+        wx = 0;
+        wy = oldHeight;
+    }
+    StampWhitePixel2x2((unsigned char *)atlas.data, atlas.width, atlas.height, wx, wy);
+    Texture2D updated = LoadTextureFromImage(atlas);
+    if (updated.id != 0)
+    {
+        UnloadTexture(font->texture);
+        SetTextureFilter(updated, TEXTURE_FILTER_POINT);
+        font->texture = updated;
+        *hasWhitePixel = true;
+        *whiteTexRect = (Rectangle){(float)wx, (float)wy, 1.0f, 1.0f};
+    }
+    UnloadImage(atlas);
+}
+
+static bool FontHasCodepoint(const Font *font, int codepoint)
+{
+    for (int i = 0; i < font->glyphCount; i++)
+        if (font->glyphs[i].value == codepoint)
+            return true;
+    return false;
+}
+
+static bool FontCoversCodepoints(const Font *font, const int *codepoints, int count)
+{
+    if (!codepoints || count <= 0)
+        return true;
+    for (int i = 0; i < count; i++)
+    {
+        int cp = codepoints[i];
+        if (cp < 32 || (cp >= 127 && cp < 160))
+            continue;
+        if (!FontHasCodepoint(font, cp))
+            return false;
+    }
+    return true;
+}
+
+static bool LoadFontCFile(const char *path, Font *outFont, bool *hasWhitePixel,
+                          Rectangle *whiteTexRect)
+{
+    *outFont = (Font){0};
+    *hasWhitePixel = false;
+    *whiteTexRect = (Rectangle){0};
+
+    size_t fileSize = 0;
+    unsigned char *fileData = CoreReadData(path, &fileSize);
+    if (!fileData || fileSize == 0 || fileSize > UINT32_MAX)
+    {
+        CoreFreeData(fileData);
+        return false;
+    }
+
+    TrenchBinView view;
+    TrenchFontCData fc = {0};
+    if (!TrenchBinViewOpen(&view, fileData, (uint32_t)fileSize, TRENCH_MAGIC_FNTC) ||
+        !TrenchFontCRead(&view, &fc))
+    {
+        CoreFreeData(fileData);
+        return false;
+    }
+    if (fc.header.base_size == 0 || fc.glyphCount == 0 || fc.glyphCount > (uint32_t)INT_MAX ||
+        (uint64_t)fc.glyphCount * sizeof(*outFont->glyphs) > UINT32_MAX)
+    {
+        CoreFreeData(fileData);
+        return false;
+    }
+
+    Image img = {0};
+    img.data = (void *)(uintptr_t)fc.pixels;
+    img.width = (int)fc.header.atlas_width;
+    img.height = (int)fc.header.atlas_height;
+    img.mipmaps = 1;
+    img.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+
+    Texture2D tex = LoadTextureFromImage(img);
+    if (tex.id == 0)
+    {
+        CoreFreeData(fileData);
+        return false;
+    }
+    SetTextureFilter(tex, TEXTURE_FILTER_POINT);
+
+    Font font = {0};
+    font.baseSize = (int)fc.header.base_size;
+    font.glyphCount = (int)fc.glyphCount;
+    font.glyphPadding = 0;
+    font.texture = tex;
+    font.recs = MemAlloc((unsigned int)(fc.glyphCount * sizeof(*font.recs)));
+    font.glyphs = MemAlloc((unsigned int)(fc.glyphCount * sizeof(*font.glyphs)));
+    if (!font.recs || !font.glyphs)
+    {
+        MemFree(font.recs);
+        MemFree(font.glyphs);
+        UnloadTexture(tex);
+        CoreFreeData(fileData);
+        return false;
+    }
+
+    for (uint32_t i = 0; i < fc.glyphCount; i++)
+    {
+        const TrenchFontCGlyph *g = &fc.glyphs[i];
+        font.recs[i] = (Rectangle){(float)g->x, (float)g->y, (float)g->w, (float)g->h};
+        font.glyphs[i].value = (int)g->codepoint;
+        font.glyphs[i].offsetX = g->xoff;
+        font.glyphs[i].offsetY = g->yoff;
+        font.glyphs[i].advanceX = g->xadvance;
+        font.glyphs[i].image = (Image){0};
+    }
+
+    *outFont = font;
+    *hasWhitePixel = true;
+    *whiteTexRect = (Rectangle){(float)fc.header.white_x, (float)fc.header.white_y, 1.0f, 1.0f};
+    CoreFreeData(fileData);
+    return true;
+}
+
+static bool ResolveThemeFont(UiTheme *theme, bool *owned, bool *hasWhitePixel,
+                             Rectangle *whiteTexRect)
 {
     *owned = false;
+    *hasWhitePixel = false;
+    *whiteTexRect = (Rectangle){0};
     if (theme->font.texture.id)
     {
         SetTextureFilter(theme->font.texture, TEXTURE_FILTER_POINT);
+        EnsureFontWhitePixel(&theme->font, false, hasWhitePixel, whiteTexRect);
         return true;
     }
     char fontbuf[1024];
     const char *resolvedFont = theme->fontPath ? CoreResolvePath(theme->fontPath, fontbuf, sizeof fontbuf) : NULL;
+    if (resolvedFont && IsFileExtension(resolvedFont, ".font_c"))
+    {
+        if (!FileExists(resolvedFont))
+        {
+            TraceLog(LOG_ERROR, "UI: Bitmap font file not found: %s (looked for %s)",
+                     theme->fontPath ? theme->fontPath : "(null)", resolvedFont);
+            return false;
+        }
+        if (!LoadFontCFile(resolvedFont, &theme->font, hasWhitePixel, whiteTexRect))
+        {
+            TraceLog(LOG_ERROR, "UI: Failed to load .font_c font: %s", resolvedFont);
+            return false;
+        }
+        *owned = true;
+        return true;
+    }
+
+    char compRaw[1024];
+    char compBuf[1024];
+    const char *companion = NULL;
+    if (theme->fontPath &&
+        (size_t)snprintf(compRaw, sizeof compRaw, "%s.font_c", theme->fontPath) < sizeof compRaw)
+    {
+        const char *c = CoreResolvePath(compRaw, compBuf, sizeof compBuf);
+        if (c && FileExists(c))
+            companion = c;
+    }
+    if (!companion && resolvedFont &&
+        (size_t)snprintf(compBuf, sizeof compBuf, "%s.font_c", resolvedFont) < sizeof compBuf &&
+        FileExists(compBuf))
+    {
+        companion = compBuf;
+    }
+    if (companion)
+    {
+        Font fontC = {0};
+        bool whiteOk = false;
+        Rectangle whiteRect = {0};
+        if (LoadFontCFile(companion, &fontC, &whiteOk, &whiteRect))
+        {
+            bool hasSource = resolvedFont && FileExists(resolvedFont);
+            if (!hasSource || FontCoversCodepoints(&fontC, theme->fontCodepoints, theme->fontGlyphCount))
+            {
+                theme->font = fontC;
+                *owned = true;
+                *hasWhitePixel = whiteOk;
+                *whiteTexRect = whiteRect;
+                return true;
+            }
+            UnloadFont(fontC);
+        }
+    }
+
     if (!resolvedFont || !FileExists(resolvedFont))
     {
         // Report where it actually looked, which is rarely the path that was asked for.
@@ -168,6 +501,7 @@ static bool ResolveThemeFont(UiTheme *theme, bool *owned)
         }
 
     SetTextureFilter(font.texture, TEXTURE_FILTER_POINT);
+    EnsureFontWhitePixel(&font, true, hasWhitePixel, whiteTexRect);
     theme->font = font;
     *owned = true;
     return true;
@@ -212,12 +546,16 @@ static void EnsureTextGlyphs(UiContext *ui, const char *text)
     expanded.fontCodepoints = state->fontCodepoints;
     expanded.fontGlyphCount = state->fontGlyphCount;
     bool owned = false;
-    if (!ResolveThemeFont(&expanded, &owned))
+    bool hasWhitePixel = false;
+    Rectangle whiteTexRect = {0};
+    if (!ResolveThemeFont(&expanded, &owned, &hasWhitePixel, &whiteTexRect))
         return;
     // Earlier widgets in this frame may still reference the old atlas in raylib's draw batch.
     rlDrawRenderBatchActive();
     UnloadFont(ui->theme.font);
     ui->theme.font = expanded.font;
+    state->hasWhitePixel = hasWhitePixel;
+    state->whiteTexRect = whiteTexRect;
 }
 
 bool UiInit(UiContext *ui, UiTheme theme)
@@ -226,7 +564,9 @@ bool UiInit(UiContext *ui, UiTheme theme)
         return false;
     *ui = (UiContext){0};
     bool ownsFont = false;
-    if (!ResolveThemeFont(&theme, &ownsFont))
+    bool hasWhitePixel = false;
+    Rectangle whiteTexRect = {0};
+    if (!ResolveThemeFont(&theme, &ownsFont, &hasWhitePixel, &whiteTexRect))
         return false;
     ui->state = calloc(1, sizeof(*ui->state));
     if (!ui->state)
@@ -235,8 +575,24 @@ bool UiInit(UiContext *ui, UiTheme theme)
             UnloadFont(theme.font);
         return false;
     }
+    ui->state->arena.data = malloc(UI_FRAME_ARENA_SIZE);
+    ui->state->prevArena.data = malloc(UI_FRAME_ARENA_SIZE);
+    if (!ui->state->arena.data || !ui->state->prevArena.data)
+    {
+        free(ui->state->arena.data);
+        free(ui->state->prevArena.data);
+        free(ui->state);
+        ui->state = NULL;
+        if (ownsFont)
+            UnloadFont(theme.font);
+        return false;
+    }
+    ui->state->arena.capacity = UI_FRAME_ARENA_SIZE;
+    ui->state->prevArena.capacity = UI_FRAME_ARENA_SIZE;
     ui->theme = theme;
     ui->state->ownsFont = ownsFont;
+    ui->state->hasWhitePixel = hasWhitePixel;
+    ui->state->whiteTexRect = whiteTexRect;
     return true;
 }
 
@@ -248,6 +604,8 @@ void UiFree(UiContext *ui)
     {
         if (ui->state->ownsFont)
             UnloadFont(ui->theme.font);
+        free(ui->state->arena.data);
+        free(ui->state->prevArena.data);
         free(ui->state->fontCodepoints);
         free(ui->state->menuPath);
         free(ui->state->menuRects);
@@ -266,9 +624,15 @@ bool UiSetTheme(UiContext *ui, UiTheme theme)
         return false;
 
     bool ownsFont = false;
+    bool hasWhitePixel = false;
+    Rectangle whiteTexRect = {0};
     if (theme.font.texture.id == ui->theme.font.texture.id)
+    {
         ownsFont = ui->state->ownsFont;
-    else if (!ResolveThemeFont(&theme, &ownsFont))
+        hasWhitePixel = ui->state->hasWhitePixel;
+        whiteTexRect = ui->state->whiteTexRect;
+    }
+    else if (!ResolveThemeFont(&theme, &ownsFont, &hasWhitePixel, &whiteTexRect))
         return false;
 
     if (ui->theme.font.texture.id != theme.font.texture.id)
@@ -284,13 +648,175 @@ bool UiSetTheme(UiContext *ui, UiTheme theme)
     }
     ui->theme = theme;
     ui->state->ownsFont = ownsFont;
+    ui->state->hasWhitePixel = hasWhitePixel;
+    ui->state->whiteTexRect = whiteTexRect;
     return true;
+}
+
+bool UiSaveFontC(const UiContext *ui, const char *outPath)
+{
+    if (!ui || !ui->state || !outPath || !outPath[0] || !IsFontValid(ui->theme.font) ||
+        ui->theme.font.texture.id == 0)
+        return false;
+
+    const Font font = ui->theme.font;
+    Image atlas = LoadImageFromTexture(font.texture);
+    if (!atlas.data)
+        return false;
+    ImageFormat(&atlas, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+    if (atlas.format != PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 || !atlas.data ||
+        atlas.width <= 0 || atlas.height <= 0)
+    {
+        UnloadImage(atlas);
+        return false;
+    }
+
+    uint32_t whiteX = 0;
+    uint32_t whiteY = 0;
+    bool haveWhite = false;
+    if (ui->state->hasWhitePixel)
+    {
+        int wx = (int)ui->state->whiteTexRect.x;
+        int wy = (int)ui->state->whiteTexRect.y;
+        if (wx >= 0 && wy >= 0 && wx < atlas.width && wy < atlas.height)
+        {
+            whiteX = (uint32_t)wx;
+            whiteY = (uint32_t)wy;
+            haveWhite = true;
+        }
+    }
+    if (!haveWhite)
+    {
+        int wx = 0;
+        int wy = 0;
+        if (FindWhite2x2InAtlas(&font, (const unsigned char *)atlas.data, atlas.width, atlas.height,
+                                false, &wx, &wy))
+        {
+            whiteX = (uint32_t)wx;
+            whiteY = (uint32_t)wy;
+            haveWhite = true;
+        }
+        else if (FindFree2x2InAtlas(&font, atlas.width, atlas.height, &wx, &wy))
+        {
+            StampWhitePixel2x2((unsigned char *)atlas.data, atlas.width, atlas.height, wx, wy);
+            whiteX = (uint32_t)wx;
+            whiteY = (uint32_t)wy;
+            haveWhite = true;
+        }
+        else
+        {
+            int oldHeight = atlas.height;
+            ImageResizeCanvas(&atlas, atlas.width, oldHeight + 2, 0, 0, BLANK);
+            if (atlas.data && atlas.height >= oldHeight + 2)
+            {
+                StampWhitePixel2x2((unsigned char *)atlas.data, atlas.width, atlas.height, 0,
+                                   oldHeight);
+                whiteX = 0u;
+                whiteY = (uint32_t)oldHeight;
+                haveWhite = true;
+            }
+        }
+    }
+    if (!haveWhite)
+    {
+        UnloadImage(atlas);
+        return false;
+    }
+
+    TrenchFontCGlyph *glyphs = calloc((size_t)font.glyphCount, sizeof(*glyphs));
+    if (!glyphs)
+    {
+        UnloadImage(atlas);
+        return false;
+    }
+    for (int i = 0; i < font.glyphCount; i++)
+    {
+        Rectangle r = font.recs[i];
+        const GlyphInfo *g = &font.glyphs[i];
+        int rx = (int)r.x;
+        int ry = (int)r.y;
+        int rw = (int)r.width;
+        int rh = (int)r.height;
+        if (rx < 0)
+            rx = 0;
+        if (ry < 0)
+            ry = 0;
+        if (rw < 0)
+            rw = 0;
+        if (rh < 0)
+            rh = 0;
+        glyphs[i].codepoint = (uint32_t)g->value;
+        glyphs[i].x = (uint16_t)rx;
+        glyphs[i].y = (uint16_t)ry;
+        glyphs[i].w = (uint16_t)rw;
+        glyphs[i].h = (uint16_t)rh;
+        glyphs[i].xoff = (int16_t)g->offsetX;
+        glyphs[i].yoff = (int16_t)g->offsetY;
+        glyphs[i].xadvance = (int16_t)g->advanceX;
+        glyphs[i].pad = (int16_t)font.glyphPadding;
+    }
+
+    TrenchFontCData data = {0};
+    data.header.atlas_width = (uint32_t)atlas.width;
+    data.header.atlas_height = (uint32_t)atlas.height;
+    data.header.line_height = (uint32_t)font.baseSize;
+    data.header.base_size = (uint32_t)font.baseSize;
+    data.header.white_x = whiteX;
+    data.header.white_y = whiteY;
+    data.glyphCount = (uint32_t)font.glyphCount;
+    data.glyphs = glyphs;
+    data.pixels = (const unsigned char *)atlas.data;
+
+    unsigned char *bytes = NULL;
+    uint32_t size = 0;
+    bool ok = TrenchFontCWrite(&data, &bytes, &size);
+    if (ok)
+    {
+        CoreAtomicFile atomic;
+        FILE *f = CoreAtomicBegin(&atomic, outPath);
+        ok = f != NULL && fwrite(bytes, 1, size, f) == size;
+        ok = CoreAtomicCommit(&atomic, ok);
+    }
+
+    free(bytes);
+    free(glyphs);
+    UnloadImage(atlas);
+    return ok;
+}
+
+void *UiArenaAlloc(UiContext *ui, size_t size, size_t align)
+{
+    if (!ui || !ui->state || !ui->state->arena.data || size == 0)
+        return NULL;
+    size_t a = align ? align : sizeof(void *);
+    UiArena *arena = &ui->state->arena;
+    size_t rem = arena->offset % a;
+    size_t pad = rem ? (a - rem) : 0;
+    if (pad > arena->capacity - arena->offset)
+        return NULL;
+    size_t start = arena->offset + pad;
+    if (size > arena->capacity - start)
+        return NULL;
+    arena->offset = start + size;
+    void *ptr = arena->data + start;
+    memset(ptr, 0, size);
+    return ptr;
 }
 
 void UiBeginFrame(UiContext *ui, const EngineInput *input, UiRect screen)
 {
     if (!ui || !ui->state || !input)
         return;
+    UiArena tmp = ui->state->prevArena;
+    ui->state->prevArena = ui->state->arena;
+    ui->state->arena = tmp;
+    ui->state->arena.offset = 0;
+    ui->state->prevBoxRoot = ui->state->boxRootFirst;
+    ui->state->boxRootFirst = NULL;
+    ui->state->boxRootLast = NULL;
+    ui->state->boxCurrent = NULL;
+    ui->state->boxCount = 0;
+    ui->state->boxFrameEnded = false;
     ui->state->deferred = false;
     ui->state->keyboardConsumed = ui->state->focusedId != 0 || ui->state->menuRoot != NULL;
     ui->state->input = *input;
@@ -308,6 +834,8 @@ void UiEndFrame(UiContext *ui)
 {
     if (!ui || !ui->state)
         return;
+    ui->state->boxCurrent = NULL;
+    ui->state->boxFrameEnded = true;
     if (ui->state->clip.active)
     {
         if (!ui->state->deferred) EndScissorMode();

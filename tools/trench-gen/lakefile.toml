@@ -1,0 +1,10 @@
+name = "trench_gen"
+version = "0.1.0"
+defaultTargets = ["trench_gen"]
+
+[[lean_lib]]
+name = "TrenchGen"
+
+[[lean_exe]]
+name = "trench_gen"
+root = "Main"

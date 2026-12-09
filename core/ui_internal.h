@@ -10,7 +10,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct UiBox;
 struct UiMenu;
+
+typedef struct UiArena
+{
+    unsigned char *data;
+    size_t capacity;
+    size_t offset;
+} UiArena;
 
 typedef struct UiClipState
 {
@@ -26,6 +34,16 @@ struct UiState
     char *commandText;
     size_t textCount, textCapacity;
     bool ownsFont;
+    bool hasWhitePixel;
+    Rectangle whiteTexRect;
+    UiArena arena;
+    UiArena prevArena;
+    struct UiBox *boxRootFirst;
+    struct UiBox *boxRootLast;
+    struct UiBox *boxCurrent;
+    struct UiBox *prevBoxRoot;
+    uint32_t boxCount;
+    bool boxFrameEnded;
     int *fontCodepoints; // Requested glyphs, including misses, so absent glyphs are tried only once.
     int fontGlyphCount;
     EngineInput input;

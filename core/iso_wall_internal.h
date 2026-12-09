@@ -10,5 +10,7 @@ bool IsoWallPrepare(const IsoMap *map);
 IsoWallShape IsoWallShapeAt(const IsoMap *map, IsoTile tile, const IsoPiece *kind);
 bool IsoWallBlocks(const IsoMap *map, const IsoTileset *tileset, IsoHex hex);
 void IsoWallDraw(const IsoMapPiece *piece, Color tint);
+/* The 2.5D hardware-depth twin of IsoWallDraw: whole faces and caps, per-vertex eye-space Z. */
+void IsoWallDraw25D(const IsoMapPiece *piece, Color tint);
 void IsoWallDrawShadow(const IsoMapPiece *piece);
 #endif

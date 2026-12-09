@@ -30,13 +30,14 @@ SCRIPT_SRC_OBJ := $(patsubst gameplay/%.c,$(BUILD)/gameplay_%.o,$(SCRIPT_SRC))
 # before everything it depends on.
 SIM_CORE_OBJ := $(addprefix $(BUILD)/,file.o object.o node.o transform.o timer.o playback.o \
 	camera2d.o collision2d.o fps_camera.o iso_grid.o waypoints.o rig_file.o network.o net_clock.o \
-	net_sync.o net_session.o)
+	net_sync.o net_session.o trench_schema_gen.o bin_assets.o mealy_tick.o store.o store_save.o \
+	store_net.o store_net_enet.o)
 SIM_OBJ := $(SIM_CORE_OBJ) $(ENET_OBJ)
 UI_OBJ := $(addprefix $(BUILD)/,ui.o ui_containers.o ui_deferred.o ui_layout.o ui_menu.o)
 AUDIO_OBJ := $(BUILD)/audio.o
 RENDER_OBJ := $(addprefix $(BUILD)/,capabilities.o shader.o frame_uniforms.o render_target.o \
 	texture.o sprite_sheet.o pixel_draw.o mesh_builder.o skeleton.o animation.o collision3d.o \
-	particles.o world_draw.o diagnostics.o engine.o entry.o input.o)
+	particles.o render_queue.o world_draw.o diagnostics.o engine.o entry.o input.o)
 FPS_OBJ := $(BUILD)/viewmodel.o
 ISO_OBJ := $(addprefix $(BUILD)/,iso_map.o iso_wall.o gameplay_iso_move.o gameplay_iso_map_spawn.o)
 GAMEPLAY_OBJ := $(filter-out $(BUILD)/gameplay_iso_move.o $(BUILD)/gameplay_iso_map_spawn.o,$(GAMEPLAY_OBJ_ALL))
@@ -69,9 +70,15 @@ RAYLIB_REV := $(shell git -C raylib rev-parse HEAD 2>/dev/null)
 # What the SDK says it is: the revision it was built from, and whether that tree had uncommitted
 # changes, so a build can always be traced back to an engine someone can check out.
 ENGINE_REV := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)$(shell git diff --quiet 2>/dev/null || echo -dirty)
-.PHONY: sdk install all run test-gameplay test-regression integration smoke full-check api-docs-update docs-check script-api clean boundary FORCE
+.PHONY: sdk install all run test-gameplay test-regression integration smoke full-check api-docs-update docs-check script-api codegen clean boundary FORCE
 # A normal build produces the engine's nine module archives. Tests are opt-in commands below.
 all: $(MODULE_LIBS)
+# Regenerate the verified schema (core/trench_verified.h, core/trench_schema_gen.{h,c} and
+# gameplay/script/trench_schema_gen.scm) from the Lean specification in tools/trench-gen. Opt-in:
+# it needs the elan/Lake toolchain, and the generated files are checked in, so a normal build
+# never runs it.
+codegen:
+	cd tools/trench-gen && $(HOME)/.elan/bin/lake build && ./.lake/build/bin/trench_gen --core-dir ../../core --scm-out ../../gameplay/script/trench_schema_gen.scm
 # Re-export whenever the raylib checkout moves: the stamp only changes when the revision does, and
 # the export is of that revision, so a submodule update cannot leave stale sources behind.
 FORCE:
@@ -165,10 +172,10 @@ $(BUILD)/headless_sim_test: $(BUILD)/headless_sim/main.o $(BUILD)/libtrench_sim.
 SDK ?= $(BUILD)/sdk
 PREFIX ?= $(HOME)/.local
 AUTHORING_HEADERS := $(addprefix core/,model_import.h file_dialog.h ui_browser.h sprite_bake.h uv_bake.h)
-SDK_HEADERS := $(filter-out core/ui_internal.h core/iso_wall_internal.h,$(wildcard core/*.h)) $(wildcard gameplay/*.h) \
+SDK_HEADERS := $(filter-out core/ui_internal.h core/iso_wall_internal.h core/store_internal.h,$(wildcard core/*.h)) $(wildcard gameplay/*.h) \
 	$(wildcard gameplay/script/*.h)
 RUNTIME_HEADERS := $(filter-out $(AUTHORING_HEADERS),$(filter core/%,$(SDK_HEADERS)))
-sdk: $(MODULE_LIBS) $(RLLIB) script-api
+sdk: $(MODULE_LIBS) $(RLLIB) script-api gameplay/script/trench_schema_gen.scm
 	rm -rf $(SDK)
 	mkdir -p $(SDK)/include/core $(SDK)/include-authoring/core $(SDK)/include/gameplay/script $(SDK)/lib/pkgconfig $(SDK)/bin \
 		$(SDK)/share/engine/docs
@@ -179,6 +186,7 @@ sdk: $(MODULE_LIBS) $(RLLIB) script-api
 	cp $(RLSRC)/raylib.h $(RLSRC)/raymath.h $(RLSRC)/rlgl.h $(SDK)/include/
 	cp $(MODULE_LIBS) $(RLLIB) $(SDK)/lib/
 	cp -r core/fonts core/shaders $(SDK)/share/engine/
+	cp gameplay/script/trench_schema_gen.scm $(SDK)/share/engine/
 	cp $(BUILD)/script-api.md $(BUILD)/script-api.json $(BUILD)/script-objects.md $(SDK)/share/engine/docs/
 	cp tools/engine_build.py $(SDK)/bin/engine-build
 	cp tools/engine_new.py $(SDK)/bin/engine-new

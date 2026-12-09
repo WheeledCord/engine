@@ -1361,8 +1361,8 @@ static void TrimWholeCell(const SpriteSheet *sheet, int which)
     Rectangle at = SpriteSheetGroundRect(sheet, (Vector2){100, 100});
     if (which < 4)
         DrawTexturePro(sheet->atlas, cell, at, (Vector2){0}, 0, WHITE);
-    else /* scaled 3x and turned 30 degrees about the cell corner, as SpriteSheetDraw places it */
-        DrawTexturePro(sheet->atlas, cell, (Rectangle){100 - 4 * 3, 100 - 8 * 3, 8 * 3, 8 * 3}, (Vector2){0}, 30, WHITE);
+    else /* scaled 3x and turned 30 degrees about the ground anchor, as SpriteSheetDraw places it */
+        DrawTexturePro(sheet->atlas, cell, (Rectangle){100, 100, 8 * 3, 8 * 3}, (Vector2){4 * 3, 8 * 3}, 30, WHITE);
 }
 static void TrimSprite(const SpriteSheet *sheet, int which)
 {

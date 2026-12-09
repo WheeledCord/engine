@@ -369,6 +369,10 @@ typedef struct IsoMapPiece
                                  to the anchor */
     IsoWallShape wallShape;   /* cells != 0: clipped surfaces from a full block sheet */
     Vector2 wallShadowStep;
+    IsoTile tile;      /* the map tile the piece stands on: the 2.5D depth pass reads it */
+    float baseHeight;  /* pixels the piece's base is lifted by: level * ISO_MAP_BLOCK_HEIGHT
+                          for blocks and roofs, 0 for walls and props. The 2.5D depth pass
+                          adds it to the sightline scalar. */
     int index; /* into the map's props, or the tile index for blocks, walls and
                   roofs */
 } IsoMapPiece;
@@ -384,4 +388,48 @@ int IsoMapCollectRoofs(const IsoMap *map, const IsoTileset *tileset, Rectangle v
                        const unsigned char *hidden, IsoMapPiece *out, int capacity);
 void IsoMapPieceDraw(const IsoMapPiece *piece, Color tint);
 void IsoMapPieceDrawShadow(const IsoMapPiece *piece);
+
+/* ---- 2.5D hardware depth -----------------------------------------------------------------------
+   An alternative to the far-to-near paint order: standing pieces are drawn once, whole, with an
+   exact eye-space Z per vertex and the GPU's depth buffer resolves every intersection per pixel.
+   The sightline of the trimetric projection has nullspace (2, 3, 96) in (tileU, tileV, heightPx),
+   so S = 12*U + 24*V + heightPx is monotonic along it and is the depth scalar. IsoDepthEyeZ maps S
+   into raylib's 2D orthographic eye range [-1, 0], where nearer to 0 wins GL_LEQUAL.
+
+   Typical frame: IsoDepthPassBegin(map); draw the ground; collect with IsoMapCollectPieces25D and
+   draw each with IsoMapPieceDraw25D (actors/props with IsoSpriteDraw25D); IsoDepthPassEnd(). The
+   pass needs a depth buffer on the default framebuffer. All the 2D functions above keep working
+   unchanged; nothing here is required of them. */
+void IsoDepthPassBegin(const IsoMap *map);
+void IsoDepthPassEnd(void);
+/* Unloads the cached cutout shader; call when the GL context goes away. */
+void IsoDepthShutdown(void);
+bool IsoDepthPassActive(void);
+/* The exact monotonic sightline depth scalar of a global tile coordinate and a height in pixels. */
+float IsoDepthScalar(float tileU, float tileV, float heightPx);
+/* Maps a depth scalar to eye-space Z for the active pass's range; clamped inside the frustum. */
+float IsoDepthEyeZ(float scalar);
+/* Inverts the ground projection about IsoMapTileCentre({0,0}): any screen ground position becomes
+   continuous (U, V) tile coordinates, so an actor between tiles still gets an exact depth. */
+Vector2 IsoScreenToTileUV(const IsoMap *map, Vector2 worldScreenPos);
+/* Like IsoMapCollectPieces, but blocks and walls are NOT split at x = -8: each emits one whole
+   piece (sliceFrom/sliceTo span everything), halving the standing draw items. The hardware depth
+   buffer, not the slice hexes, decides which side of a face an actor falls on. */
+int IsoMapCollectPieces25D(const IsoMap *map, const IsoTileset *tileset, Rectangle visible, IsoMapPiece *out,
+                           int capacity);
+/* A baked block sprite as a 6-vertex mesh creased vertically at dx = -8 from its ground anchor,
+   each vertex carrying the exact sightline depth of the face it pictures. */
+void IsoBlockDraw25D(const IsoMapPiece *piece, Color tint);
+/* An upright, screen-locked actor/prop/roof quad: zero foreshortening, per-corner depth from the
+   ground position, so it intersects V-creased blocks and 3D walls exactly per pixel. */
+void IsoSpriteDraw25D(const IsoMap *map, const SpriteSheet *sheet, int frame, SpritePresentation presentation);
+/* Dispatches a collected piece to the right 2.5D primitive. */
+void IsoMapPieceDraw25D(const IsoMap *map, const IsoMapPiece *piece, Color tint);
+
+/* ---- fast binary cache -------------------------------------------------------------------------
+   The same layers as the text map in a verified .map_c container (core/bin_assets.h): a cache a
+   loader can read without parsing text. Kinds are stored as tileset indices, so the cache is only
+   valid for the tileset it was written with; objects stay in the text file. */
+bool IsoMapSaveBinary(const IsoMap *map, const char *path);
+bool IsoMapLoadBinary(IsoMap *map, const char *path);
 #endif

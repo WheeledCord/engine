@@ -117,17 +117,23 @@ static bool ValidConfig(const CoreNetEndpoint *endpoint, int channelCount)
            channelCount <= ENET_PROTOCOL_MAXIMUM_CHANNEL_COUNT;
 }
 
+/* enet_initialize/enet_deinitialize are process-wide (Winsock startup and teardown on Windows),
+   not per-host: one endpoint closing must never tear the library out from under another still
+   polling. Reference-count the library across every open endpoint in this process. */
+static int s_enetRefCount = 0;
+
 static bool BeginEndpoint(CoreNetEndpoint *endpoint)
 {
-    if (enet_initialize() != 0)
+    if (s_enetRefCount == 0 && enet_initialize() != 0)
         return false;
+    s_enetRefCount++;
     endpoint->initialized = true;
     return true;
 }
 
 static void FailedEndpoint(CoreNetEndpoint *endpoint)
 {
-    if (endpoint->initialized)
+    if (endpoint->initialized && --s_enetRefCount == 0)
         enet_deinitialize();
     memset(endpoint, 0, sizeof *endpoint);
 }
@@ -203,7 +209,7 @@ void CoreNetClose(CoreNetEndpoint *endpoint)
         return;
     if (endpoint->host)
         enet_host_destroy((ENetHost *)endpoint->host);
-    if (endpoint->initialized)
+    if (endpoint->initialized && --s_enetRefCount == 0)
         enet_deinitialize();
     memset(endpoint, 0, sizeof *endpoint);
 }
@@ -286,8 +292,12 @@ bool CoreNetSend(CoreNetEndpoint *endpoint, CoreNetPeer peerId, uint8_t channel,
     if (!ValidMessage(host, channel, data, size) || !peer ||
         peer->state != ENET_PEER_STATE_CONNECTED)
         return false;
+    /* An unreliable message larger than one datagram must fragment as unreliable: with flags 0
+       ENet silently promotes its fragments to reliable delivery, and one lost snapshot would
+       head-of-line block every snapshot after it. */
     ENetPacket *packet =
-        enet_packet_create(data, size, reliable ? ENET_PACKET_FLAG_RELIABLE : 0);
+        enet_packet_create(data, size,
+                           reliable ? ENET_PACKET_FLAG_RELIABLE : ENET_PACKET_FLAG_UNRELIABLE_FRAGMENT);
     if (!packet)
         return false;
     if (enet_peer_send(peer, channel, packet) != 0)
@@ -305,7 +315,8 @@ bool CoreNetBroadcast(CoreNetEndpoint *endpoint, uint8_t channel, const void *da
     if (!ValidMessage(host, channel, data, size))
         return false;
     ENetPacket *packet =
-        enet_packet_create(data, size, reliable ? ENET_PACKET_FLAG_RELIABLE : 0);
+        enet_packet_create(data, size,
+                           reliable ? ENET_PACKET_FLAG_RELIABLE : ENET_PACKET_FLAG_UNRELIABLE_FRAGMENT);
     if (!packet)
         return false;
     enet_host_broadcast(host, channel, packet);

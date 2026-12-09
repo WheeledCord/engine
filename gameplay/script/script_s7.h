@@ -16,7 +16,14 @@
    (methods obj). */
 bool ScriptS7Open(ScriptHost *host);
 bool ScriptS7Load(ScriptHost *host, const char *path);
-// Evaluates one expression and, when answer is given, hands back a printable result to free.
+/* Loads a file into a fresh environment and, only if it loads without raising, swaps it in for the
+   one the game's callbacks are resolved against. A failed reload keeps the previous environment, so
+   a broken edit never takes the running game's handlers with it. Entity state lives in the world,
+   not the environment, so it survives the swap. */
+bool ScriptS7Reload(ScriptHost *host, const char *path);
+// Evaluates every form in the text, in the game's environment, and, when answer is given, hands
+// back a printable result of the last form to free. A trailing comment, several forms, or any
+// length of input all read correctly; the first error stops it and is reported, not unwound.
 bool ScriptS7Eval(const char *text, char **answer);
 // Evaluates whatever has been typed since the last call, against the world as it stands.
 void ScriptS7Repl(ScriptHost *host);

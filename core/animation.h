@@ -39,9 +39,12 @@ typedef struct Actor
     Quaternion corrections[CORE_BONE_CAPACITY];
     ActorAim aim;
     float lookYaw, lookPitch, targetYaw, targetPitch, previousYaw, previousPitch;
+    bool cpuSkinning;
 } Actor;
 /* Borrows model, clips and aim joint storage. Each Actor owns its playback/pose state. */
 bool ActorInit(Actor *a, Model *model, const ActorClip *clips, int clipCount);
+void ActorSetCpuSkinning(Actor *a, bool enabled);
+void ActorSkinMeshCpu(const Mesh *m, const Matrix *boneMatrices, int boneCount);
 int ActorBone(const Actor *a, const char *name);
 bool ActorPlay(Actor *a, int clip, bool loop);
 bool ActorAnimDone(const Actor *a);

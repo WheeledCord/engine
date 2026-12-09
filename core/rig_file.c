@@ -14,13 +14,21 @@
                       then (f1-f0+1) frames x nbones x 12 half (one pose matrix per bone)
    Every matrix is armature (model) space; its fourth row is (0,0,0,1). A row-major float[16] with
    translation in elements 3, 7, 11 has the same memory layout as raylib's Matrix struct, so once the
-   fourth row is filled in a plain memcpy produces the right Matrix. */
+   fourth row is filled in a plain memcpy produces the right Matrix.
+
+   A "RIGC" magic loads the compiled .rig_c container (core/bin_assets.h) instead: the same rig in
+   float32 with verified slices rather than halves, decoded through TrenchRigCRead. */
 #include "rig_file.h"
 #include "config.h"
+#include "core/bin_assets.h"
+#include "core/trench_verified.h"
 #include "file.h"
 #include "raymath.h"
 #include <stdlib.h>
 #include <string.h>
+
+/* The compiled rig's wire weights and the runtime's must agree. */
+typedef char RigWeightsMatchCheck[(TRENCH_RIG_WEIGHTS == CORE_RIG_WEIGHTS) ? 1 : -1];
 
 typedef struct RigFileReader
 {
@@ -70,17 +78,29 @@ static float RigFileHalfToFloat(unsigned short h)
     return f;
 }
 
+/* Builds a raylib Matrix from the top three rows of a row-major affine transform, synthesising the
+   fourth row (0,0,0,1). */
+static Matrix RigFileMatrixFromRows(const float *rows)
+{
+    float a[16];
+    for (int i = 0; i < 12; i++)
+        a[i] = rows[i];
+    a[12] = a[13] = a[14] = 0.0f;
+    a[15] = 1.0f;
+    Matrix m;
+    memcpy(&m, a, sizeof a);
+    return m;
+}
+
 /* Reads 12 halves (top three rows) and synthesises the affine fourth row. */
 static void RigFileReadMatrix(RigFileReader *rd, Matrix *out)
 {
     unsigned short h[12];
     RigFileRead(rd, h, sizeof h);
-    float a[16];
+    float a[12];
     for (int i = 0; i < 12; i++)
         a[i] = RigFileHalfToFloat(h[i]);
-    a[12] = a[13] = a[14] = 0.0f;
-    a[15] = 1.0f;
-    memcpy(out, a, sizeof a);
+    *out = RigFileMatrixFromRows(a);
 }
 
 static Transform RigFileDecompose(Matrix m)
@@ -110,6 +130,75 @@ void CoreRigFileFree(CoreRigFile *rig)
     *rig = (CoreRigFile){0};
 }
 
+/* Loads a compiled .rig_c: TrenchRigCRead has already verified every slice, the bone DAG and the
+   bone indices, so this only converts the borrowed float rows into raylib storage. */
+static bool RigFileLoadCompiled(CoreRigFile *rig, const unsigned char *data, size_t dataSize)
+{
+    if (dataSize > UINT32_MAX)
+        return false;
+    TrenchBinView view;
+    TrenchRigCData c;
+    if (!TrenchBinViewOpen(&view, data, (uint32_t)dataSize, TRENCH_MAGIC_RIGC) ||
+        !TrenchRigCRead(&view, &c))
+        return false;
+    int nb = (int)c.boneCount, nv = (int)c.vertexCount, na = (int)c.clipCount;
+    rig->fps = c.fps;
+    rig->boneCount = nb;
+    rig->bones = calloc((size_t)nb, sizeof(BoneInfo));
+    rig->bindPose = calloc((size_t)nb, sizeof(Transform));
+    if (!rig->bones || !rig->bindPose)
+        return false;
+    for (int i = 0; i < nb; i++)
+    {
+        memcpy(rig->bones[i].name, c.bones[i].name, sizeof rig->bones[i].name);
+        rig->bones[i].name[sizeof rig->bones[i].name - 1] = 0;
+        rig->bones[i].parent = c.bones[i].parent;
+        rig->bindPose[i] = RigFileDecompose(RigFileMatrixFromRows(c.bones[i].rest));
+    }
+    rig->vertexCount = nv;
+    rig->boneIds = calloc((size_t)(nv ? nv : 1) * CORE_RIG_WEIGHTS, sizeof(unsigned char));
+    rig->boneWeights = calloc((size_t)(nv ? nv : 1) * CORE_RIG_WEIGHTS, sizeof(float));
+    if (!rig->boneIds || !rig->boneWeights)
+        return false;
+    for (int v = 0; v < nv; v++)
+        for (int k = 0; k < CORE_RIG_WEIGHTS; k++)
+        {
+            rig->boneIds[v * CORE_RIG_WEIGHTS + k] = c.vertices[v].bone[k];
+            rig->boneWeights[v * CORE_RIG_WEIGHTS + k] = c.vertices[v].weight[k];
+        }
+    rig->clipCount = na;
+    rig->clips = calloc((size_t)(na ? na : 1), sizeof(CoreRigClip));
+    if (!rig->clips)
+        return false;
+    for (int ci = 0; ci < na; ci++)
+    {
+        const TrenchRigCClip *src = &c.clips[ci];
+        CoreRigClip *clip = &rig->clips[ci];
+        memcpy(clip->name, src->name, sizeof clip->name);
+        clip->name[sizeof clip->name - 1] = 0;
+        int frames = (int)src->frameCount;
+        clip->animation.boneCount = nb;
+        clip->animation.frameCount = frames;
+        clip->animation.bones = calloc((size_t)nb, sizeof(BoneInfo));
+        clip->animation.framePoses = calloc((size_t)(frames ? frames : 1), sizeof(Transform *));
+        if (!clip->animation.bones || !clip->animation.framePoses)
+            return false;
+        memcpy(clip->animation.bones, rig->bones, (size_t)nb * sizeof(BoneInfo));
+        for (int f = 0; f < frames; f++)
+        {
+            clip->animation.framePoses[f] = calloc((size_t)nb, sizeof(Transform));
+            if (!clip->animation.framePoses[f])
+                return false;
+            const float *pose =
+                c.poses + ((size_t)src->firstFrame + (size_t)f) * (size_t)nb * 12;
+            for (int b = 0; b < nb; b++)
+                clip->animation.framePoses[f][b] =
+                    RigFileDecompose(RigFileMatrixFromRows(pose + (size_t)b * 12));
+        }
+    }
+    return true;
+}
+
 bool CoreRigFileLoad(CoreRigFile *rig, const char *path)
 {
     *rig = (CoreRigFile){0};
@@ -121,7 +210,20 @@ bool CoreRigFileLoad(CoreRigFile *rig, const char *path)
 
     char magic[4];
     RigFileRead(&rd, magic, sizeof magic);
-    if (!rd.ok || memcmp(magic, "RIGB", 4))
+    if (!rd.ok)
+    {
+        CoreFreeData(data);
+        return false;
+    }
+    if (!memcmp(magic, "RIGC", 4))
+    {
+        bool ok = RigFileLoadCompiled(rig, data, dataSize);
+        CoreFreeData(data);
+        if (!ok)
+            CoreRigFileFree(rig);
+        return ok;
+    }
+    if (memcmp(magic, "RIGB", 4))
     {
         CoreFreeData(data);
         return false;
@@ -141,6 +243,12 @@ bool CoreRigFileLoad(CoreRigFile *rig, const char *path)
     rig->boneCount = nb;
     rig->bones = calloc((size_t)nb, sizeof(BoneInfo));
     rig->bindPose = calloc((size_t)nb, sizeof(Transform));
+    if (!rig->bones || !rig->bindPose)
+    {
+        CoreFreeData(data);
+        CoreRigFileFree(rig);
+        return false;
+    }
     for (int i = 0; i < nb; i++)
     {
         char name[32];
@@ -154,11 +262,28 @@ bool CoreRigFileLoad(CoreRigFile *rig, const char *path)
         rig->bones[i].parent = parent;
         rig->bindPose[i] = RigFileDecompose(rest);
     }
+    /* A corrupt hierarchy (a parent at or above its own index, or a cycle) would send RigInit and
+       every pose walk into an infinite loop; refuse the file instead. */
+    int16_t parents[CORE_BONE_CAPACITY];
+    for (int i = 0; i < nb; i++)
+        parents[i] = rig->bones[i].parent;
+    if (!rd.ok || !trench_check_bone_parents_dag(parents, (uint32_t)nb))
+    {
+        CoreFreeData(data);
+        CoreRigFileFree(rig);
+        return false;
+    }
 
     rig->vertexCount = nv;
     rig->boneIds = calloc((size_t)(nv ? nv : 1) * CORE_RIG_WEIGHTS, sizeof(unsigned char));
     rig->boneWeights = calloc((size_t)(nv ? nv : 1) * CORE_RIG_WEIGHTS, sizeof(float));
-    for (int v = 0; v < nv; v++)
+    if (!rig->boneIds || !rig->boneWeights)
+    {
+        CoreFreeData(data);
+        CoreRigFileFree(rig);
+        return false;
+    }
+    for (int v = 0; v < nv && rd.ok; v++)
     {
         unsigned char n = 0;
         RigFileRead(&rd, &n, sizeof n);
@@ -173,6 +298,12 @@ bool CoreRigFileLoad(CoreRigFile *rig, const char *path)
             unsigned short w = 0;
             RigFileRead(&rd, &bone, sizeof bone);
             RigFileRead(&rd, &w, sizeof w);
+            /* An out-of-bounds bone index would skin vertices off the end of the pose arrays. */
+            if (bone >= nb)
+            {
+                rd.ok = false;
+                break;
+            }
             if (k < CORE_RIG_WEIGHTS)
             {
                 rig->boneIds[v * CORE_RIG_WEIGHTS + k] = bone;
@@ -183,18 +314,31 @@ bool CoreRigFileLoad(CoreRigFile *rig, const char *path)
 
     rig->clipCount = na;
     rig->clips = calloc((size_t)(na ? na : 1), sizeof(CoreRigClip));
-    for (int c = 0; c < na; c++)
+    if (!rig->clips)
+    {
+        CoreFreeData(data);
+        CoreRigFileFree(rig);
+        return false;
+    }
+    for (int c = 0; c < na && rd.ok; c++)
     {
         char name[64];
         short f0 = 0, f1 = 0;
         RigFileRead(&rd, name, sizeof name);
         RigFileRead(&rd, &f0, sizeof f0);
         RigFileRead(&rd, &f1, sizeof f1);
-        int frames = f1 - f0 + 1;
-        if (frames < 0)
+        if (f1 < f0)
         {
             rd.ok = false;
-            frames = 0;
+            break;
+        }
+        int frames = f1 - f0 + 1;
+        /* Each frame costs nbones x 12 halves = nbones x 24 bytes. A corrupt f1-f0 on a tiny file
+           must fail here, in 64-bit, before calloc tries to allocate gigabytes. */
+        if ((uint64_t)frames * (uint64_t)nb * 24ULL > (uint64_t)(rd.end - rd.p))
+        {
+            rd.ok = false;
+            break;
         }
         CoreRigClip *clip = &rig->clips[c];
         memcpy(clip->name, name, sizeof name);
@@ -202,11 +346,21 @@ bool CoreRigFileLoad(CoreRigFile *rig, const char *path)
         clip->animation.boneCount = nb;
         clip->animation.frameCount = frames;
         clip->animation.bones = calloc((size_t)nb, sizeof(BoneInfo));
-        memcpy(clip->animation.bones, rig->bones, (size_t)nb * sizeof(BoneInfo));
         clip->animation.framePoses = calloc((size_t)frames, sizeof(Transform *));
+        if (!clip->animation.bones || !clip->animation.framePoses)
+        {
+            rd.ok = false;
+            break;
+        }
+        memcpy(clip->animation.bones, rig->bones, (size_t)nb * sizeof(BoneInfo));
         for (int f = 0; f < frames; f++)
         {
             clip->animation.framePoses[f] = calloc((size_t)nb, sizeof(Transform));
+            if (!clip->animation.framePoses[f])
+            {
+                rd.ok = false;
+                break;
+            }
             for (int b = 0; b < nb; b++)
             {
                 Matrix pose;

@@ -6,6 +6,7 @@
 
 #include "core/file.h"
 #include "s7.h"
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +23,30 @@ typedef struct ScriptS7
     ScriptHost *host;
     ScriptLanguage language;
     s7_int objectTag; // the Scheme type every engine object is
+    /* Instance-scoped error state: a caught raise sets this, and the caller that began the work
+       reads it back. Nothing here is a file-scope global any more. */
+    bool raised;
+    /* The environment game scripts define into and callbacks resolve against. A sublet of the
+       rootlet, so the prelude and the binding table stay reachable, and swapped wholesale on a
+       successful reload. Protected on its own so the swap can unprotect the old one. */
+    s7_pointer gameEnv;
+    s7_int gameEnvLoc;
+    /* One protection holding every cached symbol and procedure below, for the interpreter's life. */
+    s7_int cacheLoc;
+    s7_pointer errorSym;       // engine-error
+    s7_pointer outOfMemorySym; // out-of-memory
+    s7_pointer invokeProc;     // engine-invoke
+    s7_pointer invokeWithProc; // engine-invoke-with
+    s7_pointer loadProc;       // engine-load
+    s7_pointer readProc;       // engine-read
+    s7_pointer evalProc;       // engine-eval
+    /* Predicate symbols for s7_make_signature (it takes predicate names and #t, not procedures). */
+    s7_pointer boolPred; // boolean?
+    s7_pointer intPred;  // integer?
+    s7_pointer realPred; // real?
+    s7_pointer strPred;  // string?
+    s7_pointer symPred;  // symbol?
+    s7_pointer anyPred;  // #t
 } ScriptS7;
 
 static ScriptS7 state;
@@ -36,26 +61,46 @@ enum
 #undef SCRIPT_BINDING
 
 // ---- engine objects as Scheme values ----------------------------------------------------------
-/* A Scheme object holds only the handle. The engine owns the object's life; when Scheme lets go of
-   its wrapper only the wrapper is freed, and a wrapper kept past the object's end is refused. */
-typedef struct ScriptS7Object { EngineObjectId id; } ScriptS7Object;
+/* A Scheme object holds only the handle, packed straight into the c_object's value pointer -- no
+   heap allocation per wrapper. The engine owns the object's life; when Scheme lets go of its
+   wrapper nothing is freed, and a wrapper kept past the object's end is refused by generation. */
+#if UINTPTR_MAX >= UINT64_MAX
+static void *PackObjectId(EngineObjectId id)
+{
+    return (void *)(uintptr_t)(((uint64_t)id.generation << 32) | id.index);
+}
+static EngineObjectId UnpackObjectId(void *value)
+{
+    uint64_t v = (uint64_t)(uintptr_t)value;
+    return (EngineObjectId){(uint32_t)(v & 0xFFFFFFFFu), (uint32_t)(v >> 32)};
+}
+#else
+/* On a 32-bit target the pointer is only 32 bits wide: 20 bits of index and 12 of generation,
+   biased by one so generation zero still packs to a non-null pointer. */
+static void *PackObjectId(EngineObjectId id)
+{
+    uint32_t v = (((id.generation + 1u) & 0x0FFFu) << 20) | (id.index & 0x000FFFFFu);
+    return (void *)(uintptr_t)v;
+}
+static EngineObjectId UnpackObjectId(void *value)
+{
+    uint32_t v = (uint32_t)(uintptr_t)value;
+    return (EngineObjectId){v & 0x000FFFFFu, ((v >> 20) & 0x0FFFu) - 1u};
+}
+#endif
 
 static s7_pointer MakeObject(s7_scheme *sc, EngineObjectId id)
 {
     if (EngineObjectIdIsNull(id))
         return s7_f(sc);
-    ScriptS7Object *wrapped = malloc(sizeof *wrapped);
-    if (!wrapped)
-        return s7_error(sc, s7_make_symbol(sc, "out-of-memory"), s7_nil(sc));
-    wrapped->id = id;
-    return s7_make_c_object(sc, state.objectTag, wrapped);
+    return s7_make_c_object(sc, state.objectTag, PackObjectId(id));
 }
 
 static bool ObjectOf(s7_pointer p, EngineObjectId *out)
 {
     if (!s7_is_c_object(p) || s7_c_object_type(p) != state.objectTag)
         return false;
-    *out = ((ScriptS7Object *)s7_c_object_value(p))->id;
+    *out = UnpackObjectId(s7_c_object_value(p));
     return true;
 }
 
@@ -63,7 +108,7 @@ static s7_pointer EngineError(s7_scheme *sc, const char *what, const char *why)
 {
     char text[256];
     snprintf(text, sizeof text, "%s: %s", what, why ? why : "failed");
-    return s7_error(sc, s7_make_symbol(sc, "engine-error"), s7_list(sc, 1, s7_make_string(sc, text)));
+    return s7_error(sc, state.errorSym, s7_list(sc, 1, s7_make_string(sc, text)));
 }
 
 // ---- values -----------------------------------------------------------------------------------
@@ -132,10 +177,34 @@ static bool FromScheme(s7_scheme *sc, s7_pointer p, ScriptType wanted, ScriptVal
             *out = ScriptBool(s7_boolean(sc, p));
             return true;
         case SCRIPT_INT:
-            if (!Number(sc, p, numbers))
-                return false;
-            *out = ScriptInt((int)numbers[0]);
-            return true;
+        {
+            /* Take the integer straight from s7, not through a double: a colour like #xff0000ff
+               is larger than INT32_MAX, and casting such a double to int is undefined. Reinterpret
+               the low 32 bits instead, which is the two's-complement value the engine means. */
+            if (s7_is_integer(p))
+            {
+                s7_int iv = s7_integer(p);
+                uint32_t u32 = (uint32_t)(uint64_t)iv;
+                int32_t i32;
+                memcpy(&i32, &u32, sizeof i32);
+                *out = ScriptInt(i32);
+                return true;
+            }
+            if (s7_is_real(p))
+            {
+                double d = s7_real(p);
+                int32_t i32;
+                if (d >= 2147483647.0)
+                    i32 = INT32_MAX;
+                else if (d <= -2147483648.0)
+                    i32 = INT32_MIN;
+                else
+                    i32 = (int32_t)d;
+                *out = ScriptInt(i32);
+                return true;
+            }
+            return false;
+        }
         case SCRIPT_OBJECT:
         {
             EngineObjectId id = ENGINE_OBJECT_NULL;
@@ -176,12 +245,12 @@ static s7_pointer Dispatch(s7_scheme *sc, int index, s7_pointer args)
 {
     const ScriptBinding *binding = ScriptBindingAt(state.host, index);
     if (!binding)
-        return s7_error(sc, s7_make_symbol(sc, "engine-error"),
+        return s7_error(sc, state.errorSym,
                         s7_list(sc, 1, s7_make_string(sc, "no such engine call")));
     ScriptValue values[8];
     int count = (int)s7_list_length(sc, args);
     if (count > (int)(sizeof values / sizeof values[0]))
-        return s7_error(sc, s7_make_symbol(sc, "engine-error"),
+        return s7_error(sc, state.errorSym,
                         s7_list(sc, 1, s7_make_string(sc, "too many arguments")));
     for (int i = 0; i < count && i < binding->argumentCount; i++)
         if (!FromScheme(sc, s7_list_ref(sc, args, i), binding->arguments[i], &values[i]))
@@ -190,7 +259,7 @@ static s7_pointer Dispatch(s7_scheme *sc, int index, s7_pointer args)
     ScriptValue result = ScriptNone();
     const char *message = "wrong arguments";
     if (!ScriptInvoke(state.host, binding, values, count, &result, &message))
-        return s7_error(sc, s7_make_symbol(sc, "engine-error"),
+        return s7_error(sc, state.errorSym,
                         s7_list(sc, 1, s7_make_string(sc, message)));
     return ToScheme(sc, result);
 }
@@ -217,9 +286,69 @@ S7_ADDED(24) S7_ADDED(25) S7_ADDED(26) S7_ADDED(27) S7_ADDED(28) S7_ADDED(29) S7
 #undef S7_ADDED
 static const s7_function addedTrampolines[] = {S7_added0, S7_added1, S7_added2, S7_added3, S7_added4, S7_added5, S7_added6, S7_added7, S7_added8, S7_added9, S7_added10, S7_added11, S7_added12, S7_added13, S7_added14, S7_added15, S7_added16, S7_added17, S7_added18, S7_added19, S7_added20, S7_added21, S7_added22, S7_added23, S7_added24, S7_added25, S7_added26, S7_added27, S7_added28, S7_added29, S7_added30, S7_added31};
 
+// ---- typed signatures -------------------------------------------------------------------------
+/* s7_make_signature wants the result predicate first, then one predicate per argument. A predicate
+   is a symbol naming it (integer?, boolean?, ...) or #t for "any". Objects may be #f and vectors are
+   lists, so those rows accept anything and let Dispatch/ScriptInvoke do the exact checking. */
+static s7_pointer TypePred(ScriptType type)
+{
+    switch (type)
+    {
+        case SCRIPT_BOOL:
+            return state.boolPred;
+        case SCRIPT_INT:
+            return state.intPred;
+        case SCRIPT_FLOAT:
+            return state.realPred;
+        case SCRIPT_STRING:
+            return state.strPred;
+        default:
+            return state.anyPred;
+    }
+}
+
+static s7_pointer BindingSignature(s7_scheme *sc, const ScriptBinding *b)
+{
+    s7_pointer r = TypePred(b->result);
+    switch (b->argumentCount)
+    {
+        case 0:
+            return s7_make_signature(sc, 1, r);
+        case 1:
+            return s7_make_signature(sc, 2, r, TypePred(b->arguments[0]));
+        case 2:
+            return s7_make_signature(sc, 3, r, TypePred(b->arguments[0]), TypePred(b->arguments[1]));
+        case 3:
+            return s7_make_signature(sc, 4, r, TypePred(b->arguments[0]), TypePred(b->arguments[1]),
+                                     TypePred(b->arguments[2]));
+        case 4:
+            return s7_make_signature(sc, 5, r, TypePred(b->arguments[0]), TypePred(b->arguments[1]),
+                                     TypePred(b->arguments[2]), TypePred(b->arguments[3]));
+        case 5:
+            return s7_make_signature(sc, 6, r, TypePred(b->arguments[0]), TypePred(b->arguments[1]),
+                                     TypePred(b->arguments[2]), TypePred(b->arguments[3]),
+                                     TypePred(b->arguments[4]));
+        case 6:
+            return s7_make_signature(sc, 7, r, TypePred(b->arguments[0]), TypePred(b->arguments[1]),
+                                     TypePred(b->arguments[2]), TypePred(b->arguments[3]),
+                                     TypePred(b->arguments[4]), TypePred(b->arguments[5]));
+        case 7:
+            return s7_make_signature(sc, 8, r, TypePred(b->arguments[0]), TypePred(b->arguments[1]),
+                                     TypePred(b->arguments[2]), TypePred(b->arguments[3]),
+                                     TypePred(b->arguments[4]), TypePred(b->arguments[5]),
+                                     TypePred(b->arguments[6]));
+        case 8:
+            return s7_make_signature(sc, 9, r, TypePred(b->arguments[0]), TypePred(b->arguments[1]),
+                                     TypePred(b->arguments[2]), TypePred(b->arguments[3]),
+                                     TypePred(b->arguments[4]), TypePred(b->arguments[5]),
+                                     TypePred(b->arguments[6]), TypePred(b->arguments[7]));
+        default:
+            return s7_make_signature(sc, 1, r);
+    }
+}
+
 // define-entity is sugar over the class-* rows, not an engine call of its own: the shape of a
 // declaration is a language's business, and every frontend spells it its own way.
-// One form, because that is what s7_eval_c_string evaluates.
 static const char *prelude =
     "(begin\n"
     "(define (define-entity name fields events)\n"
@@ -238,13 +367,21 @@ static const char *prelude =
     "  (catch #t (lambda () (if (eqv? (cdr (arity f)) 0) (f) (f self))) engine-on-error))\n"
     "(define (engine-invoke-with f args)\n"
     "  (catch #t (lambda () (apply f args)) engine-on-error))\n"
+    ";; Loading, reading and evaluating are caught the same way, so a bad file or a bad form is\n"
+    ";; reported through engine-on-error (which sets the instance's raised flag) instead of\n"
+    ";; unwinding past the C caller. engine-load-file is the C trampoline over s7_load_with_environment.\n"
+    "(define (engine-load path env)\n"
+    "  (catch #t (lambda () (engine-load-file path env)) engine-on-error))\n"
+    "(define (engine-read port)\n"
+    "  (catch #t (lambda () (read port)) engine-on-error))\n"
+    "(define (engine-eval form env)\n"
+    "  (catch #t (lambda () (eval form env)) engine-on-error))\n"
     ")\n";
 
 // A script that raises is reported and carried on from, rather than taking the program with it.
-static bool raised;
 static s7_pointer OnError(s7_scheme *sc, s7_pointer args)
 {
-    raised = true;
+    state.raised = true;
     char *text = s7_object_to_c_string(sc, args);
     TraceLog(LOG_ERROR, "Script: %s", text ? text : "error");
     free(text);
@@ -255,15 +392,18 @@ static bool CallFunction(void *user, const char *function, EngineObjectId self)
 {
     ScriptS7 *s7 = user;
     s7_scheme *sc = s7->scheme;
-    s7_pointer fn = s7_name_to_value(sc, function);
+    // The game's environment first, so a reload's redefinitions win; the rootlet is the fallback.
+    s7_pointer fn = s7_let_ref(sc, s7->gameEnv, s7_make_symbol(sc, function));
+    if (fn == s7_undefined(sc))
+        fn = s7_name_to_value(sc, function);
     if (!s7_is_procedure(fn))
     {
         TraceLog(LOG_ERROR, "Script: %s is not defined", function);
         return false;
     }
-    raised = false;
-    s7_call(sc, s7_name_to_value(sc, "engine-invoke"), s7_list(sc, 2, fn, MakeObject(sc, self)));
-    return !raised;
+    s7->raised = false;
+    s7_call(sc, s7->invokeProc, s7_list(sc, 2, fn, MakeObject(sc, self)));
+    return !s7->raised;
 }
 
 // ---- the object protocol ----------------------------------------------------------------------
@@ -372,13 +512,6 @@ static s7_pointer ObjectIsEqual(s7_scheme *sc, s7_pointer args)
                                    a.index == b.index && a.generation == b.generation);
 }
 
-static s7_pointer ObjectFree(s7_scheme *sc, s7_pointer obj)
-{
-    (void)sc;
-    free(s7_c_object_value(obj));
-    return NULL;
-}
-
 // (make 'type args...)
 static s7_pointer SchemeMake(s7_scheme *sc, s7_pointer args)
 {
@@ -469,7 +602,7 @@ static void SchemeSignal(void *user, EngineObjects *objects, EngineObjectId send
     s7_pointer list = s7_nil(sc);
     for (int i = count - 1; i >= 0; i--)
         list = s7_cons(sc, ToScheme(sc, arguments[i]), list);
-    s7_call(sc, s7_name_to_value(sc, "engine-invoke-with"), s7_list(sc, 2, handler->procedure, list));
+    s7_call(sc, state.invokeWithProc, s7_list(sc, 2, handler->procedure, list));
 }
 
 static void SchemeRelease(void *user)
@@ -494,7 +627,7 @@ static s7_pointer SchemeConnect(s7_scheme *sc, s7_pointer args)
         return s7_wrong_type_arg_error(sc, "connect!", 3, procedure, "a procedure");
     ScriptS7Handler *handler = malloc(sizeof *handler);
     if (!handler)
-        return s7_error(sc, s7_make_symbol(sc, "out-of-memory"), s7_nil(sc));
+        return s7_error(sc, state.outOfMemorySym, s7_nil(sc));
     *handler = (ScriptS7Handler){sc, s7_gc_protect(sc, procedure), procedure};
     int connection = EngineObjectConnect(&state.host->objects, id, signal, SchemeSignal, handler,
                                          SchemeRelease);
@@ -511,10 +644,24 @@ static s7_pointer SchemeDisconnect(s7_scheme *sc, s7_pointer args)
     return s7_make_boolean(sc, EngineObjectDisconnect(&state.host->objects, (int)s7_integer(s7_car(args))));
 }
 
+// The C side of loading: s7_load_with_environment returns NULL only when the file cannot be opened.
+// A Scheme error during the load is caught by the engine-load wrapper above, not here.
+static s7_pointer EngineLoadFile(s7_scheme *sc, s7_pointer args)
+{
+    s7_pointer pathArg = s7_car(args);
+    if (!s7_is_string(pathArg))
+        return s7_wrong_type_arg_error(sc, "engine-load-file", 1, pathArg, "a string");
+    s7_pointer result = s7_load_with_environment(sc, s7_string(pathArg), s7_cadr(args));
+    if (!result)
+        return EngineError(sc, "load", "could not open the file");
+    return result;
+}
+
 bool ScriptS7DefineObject(const char *name, EngineObjectId object)
 {
     if (!state.scheme || !name || !state.host || !EngineObjectTypeOf(&state.host->objects, object))
         return false;
+    // The rootlet, not the game environment: a named object a game handed over must survive a reload.
     s7_define_variable(state.scheme, name, MakeObject(state.scheme, object));
     return true;
 }
@@ -526,8 +673,33 @@ bool ScriptS7Open(ScriptHost *host)
     state.scheme = s7_init();
     if (!state.scheme)
         return false;
+    s7_scheme *sc = state.scheme;
     state.host = host;
     state.language = (ScriptLanguage){"s7", &state, CallFunction};
+
+    // Every engine object is one Scheme type, applicable and settable. The handle is packed into the
+    // value pointer, so there is nothing to free when a wrapper is collected (the default is a no-op).
+    state.objectTag = s7_make_c_type(sc, "engine-object");
+    s7_c_type_set_ref(sc, state.objectTag, ObjectRef);
+    s7_c_type_set_set(sc, state.objectTag, ObjectSet);
+    s7_c_type_set_to_string(sc, state.objectTag, ObjectToString);
+    s7_c_type_set_is_equal(sc, state.objectTag, ObjectIsEqual);
+
+    // Cache the symbols and predicate names the rest of the frontend reaches for, and protect them
+    // before anything that might collect runs. The procedures join the same protection after the
+    // prelude defines them.
+    state.errorSym = s7_make_symbol(sc, "engine-error");
+    state.outOfMemorySym = s7_make_symbol(sc, "out-of-memory");
+    state.boolPred = s7_make_symbol(sc, "boolean?");
+    state.intPred = s7_make_symbol(sc, "integer?");
+    state.realPred = s7_make_symbol(sc, "real?");
+    state.strPred = s7_make_symbol(sc, "string?");
+    state.symPred = s7_make_symbol(sc, "symbol?");
+    state.anyPred = s7_t(sc);
+    state.cacheLoc = s7_gc_protect(sc, s7_list(sc, 8, state.errorSym, state.outOfMemorySym,
+                                               state.boolPred, state.intPred, state.realPred,
+                                               state.strPred, state.symPred, state.anyPred));
+
     static const s7_function trampolines[] = {
 #define SCRIPT_BINDING(id, name, result, help, types) S7_##id,
 #include "script_api.def"
@@ -540,46 +712,65 @@ bool ScriptS7Open(ScriptHost *host)
         return false;
     }
     // The whole frontend: every row, the engine's and the game's, registered the way Scheme wants.
+    // Unsafe-typed: each carries its declared signature, and takes a fresh argument list so a signal
+    // callback re-entering the same call cannot clobber a shared one.
     for (int i = 0; i < count; i++)
     {
         const ScriptBinding *binding = ScriptBindingAt(host, i);
         s7_function trampoline = i < SCRIPT_INDEX_COUNT ? trampolines[i]
                                                         : addedTrampolines[i - SCRIPT_INDEX_COUNT];
-        s7_define_function(state.scheme, binding->name, trampoline, binding->argumentCount, 0, false,
-                           binding->help);
+        s7_define_unsafe_typed_function(sc, binding->name, trampoline, binding->argumentCount, 0,
+                                        false, binding->help, BindingSignature(sc, binding));
     }
-    s7_define_function(state.scheme, "engine-on-error", OnError, 0, 0, true,
+    s7_define_function(sc, "engine-on-error", OnError, 0, 0, true,
                        "reports a script error and lets the engine carry on");
-    // Every engine object is one Scheme type, applicable and settable.
-    state.objectTag = s7_make_c_type(state.scheme, "engine-object");
-    s7_c_type_set_gc_free(state.scheme, state.objectTag, ObjectFree);
-    s7_c_type_set_ref(state.scheme, state.objectTag, ObjectRef);
-    s7_c_type_set_set(state.scheme, state.objectTag, ObjectSet);
-    s7_c_type_set_to_string(state.scheme, state.objectTag, ObjectToString);
-    s7_c_type_set_is_equal(state.scheme, state.objectTag, ObjectIsEqual);
-    s7_define_function(state.scheme, "make", SchemeMake, 1, 0, true,
+    s7_define_function(sc, "make", SchemeMake, 1, 0, true,
                        "(make 'type args...) makes an engine object: camera2d, timer, mover...");
-    s7_define_function(state.scheme, "free!", SchemeFree, 1, 0, false,
+    s7_define_function(sc, "free!", SchemeFree, 1, 0, false,
                        "(free! obj) ends an object; an entity leaves the world");
-    s7_define_function(state.scheme, "alive?", SchemeAlive, 1, 0, false,
-                       "(alive? obj) whether an object still exists");
-    s7_define_function(state.scheme, "object?", SchemeIsObject, 1, 0, false,
-                       "(object? x) whether x is an engine object, alive or not");
-    s7_define_function(state.scheme, "object-type", SchemeObjectType, 1, 0, false,
-                       "(object-type obj) the type's name as a symbol, #f once it has ended");
-    s7_define_function(state.scheme, "properties", SchemeProperties, 1, 0, false,
+    s7_define_typed_function(sc, "alive?", SchemeAlive, 1, 0, false,
+                             "(alive? obj) whether an object still exists",
+                             s7_make_signature(sc, 2, state.boolPred, state.anyPred));
+    s7_define_typed_function(sc, "object?", SchemeIsObject, 1, 0, false,
+                             "(object? x) whether x is an engine object, alive or not",
+                             s7_make_signature(sc, 2, state.boolPred, state.anyPred));
+    s7_define_typed_function(sc, "object-type", SchemeObjectType, 1, 0, false,
+                             "(object-type obj) the type's name as a symbol, #f once it has ended",
+                             s7_make_signature(sc, 2, state.anyPred, state.anyPred));
+    s7_define_function(sc, "properties", SchemeProperties, 1, 0, false,
                        "(properties obj) every property it has, its parents' included");
-    s7_define_function(state.scheme, "methods", SchemeMethods, 1, 0, false,
+    s7_define_function(sc, "methods", SchemeMethods, 1, 0, false,
                        "(methods obj) every method it has, its parents' included");
-    s7_define_function(state.scheme, "connect!", SchemeConnect, 3, 0, false,
+    s7_define_function(sc, "connect!", SchemeConnect, 3, 0, false,
                        "(connect! obj 'signal procedure) call procedure with the signal's values");
-    s7_define_function(state.scheme, "disconnect!", SchemeDisconnect, 1, 0, false,
+    s7_define_function(sc, "disconnect!", SchemeDisconnect, 1, 0, false,
                        "(disconnect! id) stop a connection connect! made");
-    s7_eval_c_string(state.scheme, prelude);
+    s7_define_function(sc, "engine-load-file", EngineLoadFile, 2, 0, false,
+                       "(engine-load-file path env) load a file into env; the caught side of engine-load");
+    s7_eval_c_string(sc, prelude);
+
+    // Cache the prelude's procedures alongside the symbols, in the one protection.
+    state.invokeProc = s7_name_to_value(sc, "engine-invoke");
+    state.invokeWithProc = s7_name_to_value(sc, "engine-invoke-with");
+    state.loadProc = s7_name_to_value(sc, "engine-load");
+    state.readProc = s7_name_to_value(sc, "engine-read");
+    state.evalProc = s7_name_to_value(sc, "engine-eval");
+    s7_gc_protect_via_location(sc,
+                               s7_list(sc, 13, state.errorSym, state.outOfMemorySym,
+                                       state.invokeProc, state.invokeWithProc, state.loadProc,
+                                       state.readProc, state.evalProc, state.boolPred, state.intPred,
+                                       state.realPred, state.strPred, state.symPred, state.anyPred),
+                               state.cacheLoc);
+
+    // The game's own environment: a sublet of the rootlet, so the prelude and the table stay reachable.
+    state.gameEnv = s7_sublet(sc, s7_rootlet(sc), s7_nil(sc));
+    state.gameEnvLoc = s7_gc_protect(sc, state.gameEnv);
+
     ScriptHostUseLanguage(host, &state.language);
     return true;
 }
 
+// Loads a file into the game's environment, reporting a failure rather than unwinding.
 bool ScriptS7Load(ScriptHost *host, const char *path)
 {
     if (!state.scheme || !path)
@@ -587,7 +778,15 @@ bool ScriptS7Load(ScriptHost *host, const char *path)
     (void)host;
     char resolved[512];
     const char *actual = CoreResolvePath(path, resolved, sizeof resolved);
-    if (!actual || !s7_load(state.scheme, actual))
+    if (!actual)
+    {
+        TraceLog(LOG_ERROR, "Script: could not load %s", path);
+        return false;
+    }
+    state.raised = false;
+    s7_call(state.scheme, state.loadProc,
+            s7_list(state.scheme, 2, s7_make_string(state.scheme, actual), state.gameEnv));
+    if (state.raised)
     {
         TraceLog(LOG_ERROR, "Script: could not load %s", path);
         return false;
@@ -595,24 +794,71 @@ bool ScriptS7Load(ScriptHost *host, const char *path)
     return true;
 }
 
+bool ScriptS7Reload(ScriptHost *host, const char *path)
+{
+    if (!state.scheme || !path)
+        return false;
+    (void)host;
+    char resolved[512];
+    const char *actual = CoreResolvePath(path, resolved, sizeof resolved);
+    if (!actual)
+    {
+        TraceLog(LOG_ERROR, "Script: could not reload %s", path);
+        return false;
+    }
+    s7_scheme *sc = state.scheme;
+    // A fresh environment to load into; only a clean load earns the swap.
+    s7_pointer fresh = s7_sublet(sc, s7_rootlet(sc), s7_nil(sc));
+    s7_int freshLoc = s7_gc_protect(sc, fresh);
+    state.raised = false;
+    s7_call(sc, state.loadProc, s7_list(sc, 2, s7_make_string(sc, actual), fresh));
+    if (state.raised)
+    {
+        s7_gc_unprotect_at(sc, freshLoc);
+        TraceLog(LOG_ERROR, "Script: reload of %s failed; keeping the previous environment", path);
+        return false;
+    }
+    // Success: release the old environment and adopt the fresh one's protection in its place.
+    s7_gc_unprotect_at(sc, state.gameEnvLoc);
+    state.gameEnv = fresh;
+    state.gameEnvLoc = freshLoc;
+    return true;
+}
+
 bool ScriptS7Eval(const char *text, char **answer)
 {
     if (!state.scheme || !text)
         return false;
-    raised = false;
-    // Caught, so a mistake at the REPL reports itself instead of unwinding the engine, and
-    // evaluated in the rootlet, so what it defines is defined for everyone rather than inside the
-    // lambda the catch needs.
-    char wrapped[1024];
-    if ((size_t)snprintf(wrapped, sizeof wrapped,
-                         "(catch #t (lambda () (eval (quote %s) (rootlet))) engine-on-error)",
-                         text) >= sizeof wrapped)
-        return false;
-    s7_pointer result =
-        s7_eval_c_string_with_environment(state.scheme, wrapped, s7_rootlet(state.scheme));
+    s7_scheme *sc = state.scheme;
+    state.raised = false;
+    // Read every form from a string port and evaluate each in the game's environment. No splice into
+    // a fixed buffer, so a trailing comment, several forms, or any length of input all read correctly.
+    s7_pointer port = s7_open_input_string(sc, text);
+    s7_int portLoc = s7_gc_protect(sc, port);
+    s7_int formLoc = s7_gc_protect(sc, s7_nil(sc));
+    s7_int resultLoc = s7_gc_protect(sc, s7_unspecified(sc));
+    s7_pointer result = s7_unspecified(sc);
+    for (;;)
+    {
+        s7_pointer form = s7_call(sc, state.readProc, s7_list(sc, 1, port));
+        if (state.raised) // a read error, not the empty list: both come back as ()
+            break;
+        if (form == s7_eof_object(sc))
+            break;
+        s7_gc_protect_via_location(sc, form, formLoc);
+        result = s7_call(sc, state.evalProc, s7_list(sc, 2, form, state.gameEnv));
+        s7_gc_protect_via_location(sc, result, resultLoc);
+        if (state.raised)
+            break;
+    }
+    s7_close_input_port(sc, port);
+    s7_gc_unprotect_at(sc, portLoc);
+    s7_gc_unprotect_at(sc, formLoc);
     if (answer)
-        *answer = s7_object_to_c_string(state.scheme, result);
-    return !raised;
+        *answer = s7_object_to_c_string(sc, result);
+    bool ok = !state.raised;
+    s7_gc_unprotect_at(sc, resultLoc);
+    return ok;
 }
 
 // A REPL against the world as it runs: whatever has been typed is evaluated between frames, so a

@@ -4,10 +4,12 @@
 
 #include "iso_map.h"
 #include "capabilities.h"
+#include "core/bin_assets.h"
 #include "file.h"
 #include "iso_wall_internal.h"
 #include "pixel_draw.h"
 #include "raymath.h"
+#include "rlgl.h"
 #include <GL/gl.h>
 #include <ctype.h>
 #include <math.h>
@@ -1220,6 +1222,200 @@ bool IsoMapLoad(IsoMap *m, const char *path, const IsoTileset *t)
     return true;
 }
 
+/* ---- binary cache ------------------------------------------------------------------------------
+   A .map_c container (core/bin_assets.h) holding the painted layers as raw bytes, so a loader can
+   skip the text parser. The three MAPC layers are packed per tile, `levels` bytes each:
+     terrain  the ISO_MAP_LEVELS block kinds (kind + 1, 0 = none), then padding
+     walls    floor, wall, roof (kind + 1), roofLevel, then the tile's four path kinds (kind + 1)
+     props    as uint32: the tileset path (256 bytes), then propCount records of
+              {hex.x, hex.y, kind, variant}; header.flags carries propCount.
+   `levels` is at least ISO_MAP_LEVELS and grows only when a small map's prop list needs the room.
+   Kinds are tileset indices, so the cache is only valid for the tileset it was written with.
+   Objects are not cached; they stay in the text file. Every slice is bounds-checked by
+   trench_check_aligned_slice inside TrenchMapCValidate before any byte is read. */
+bool IsoMapSaveBinary(const IsoMap *m, const char *path)
+{
+    if (!m || !path || m->width < 1 || m->height < 1 || !m->floor || !m->paths || !m->blocks ||
+        !m->walls || !m->roofs || !m->roofLevel)
+        return false;
+    uint64_t tiles = (uint64_t)m->width * (uint64_t)m->height;
+    /* The props layer must hold the 256-byte tileset path plus 16 bytes per prop record. */
+    uint64_t need = 256 + 16 * (uint64_t)m->propCount;
+    uint64_t levels = (need + tiles * 4 - 1) / (tiles * 4);
+    if (levels < ISO_MAP_LEVELS)
+        levels = ISO_MAP_LEVELS;
+    uint64_t cells = tiles * levels;
+    if (cells > UINT32_MAX || cells * 4 > UINT32_MAX)
+        return false;
+    uint32_t cells32 = (uint32_t)cells;
+    uint8_t *terrain = calloc(cells32, 1);
+    uint8_t *wallLayer = calloc(cells32, 1);
+    uint32_t *propLayer = calloc(cells32, sizeof *propLayer);
+    if (!terrain || !wallLayer || !propLayer)
+    {
+        free(terrain);
+        free(wallLayer);
+        free(propLayer);
+        return false;
+    }
+    for (int y = 0; y < m->height; y++)
+        for (int x = 0; x < m->width; x++)
+        {
+            size_t tile = (size_t)y * (size_t)m->width + (size_t)x;
+            uint8_t *t = terrain + tile * levels;
+            uint8_t *w = wallLayer + tile * levels;
+            for (int lv = 0; lv < ISO_MAP_LEVELS; lv++)
+            {
+                int k = m->blocks[tile * ISO_MAP_LEVELS + (size_t)lv];
+                t[lv] = (uint8_t)(k < 0 ? 0 : k + 1);
+            }
+            int f = m->floor[tile], wa = m->walls[tile], ro = m->roofs[tile];
+            w[0] = (uint8_t)(f < 0 ? 0 : f + 1);
+            w[1] = (uint8_t)(wa < 0 ? 0 : wa + 1);
+            w[2] = (uint8_t)(ro < 0 ? 0 : ro + 1);
+            w[3] = m->roofLevel[tile];
+            for (int q = 0; q < 4; q++)
+            {
+                int hx = 2 * x + (q & 1), hy = 2 * y + (q >> 1);
+                int pk = m->paths[(size_t)hy * (size_t)(2 * m->width) + (size_t)hx];
+                w[4 + q] = (uint8_t)(pk < 0 ? 0 : pk + 1);
+            }
+        }
+    char tileset[ISO_MAP_PATH];
+    snprintf(tileset, sizeof tileset, "%s", m->tileset);
+    memcpy(propLayer, tileset, ISO_MAP_PATH);
+    for (int i = 0; i < m->propCount; i++)
+    {
+        uint32_t *rec = propLayer + 64 + (size_t)i * 4;
+        rec[0] = (uint32_t)m->props[i].hex.x;
+        rec[1] = (uint32_t)m->props[i].hex.y;
+        rec[2] = (uint32_t)m->props[i].kind;
+        rec[3] = (uint32_t)m->props[i].variant;
+    }
+    TrenchMapCData data;
+    data.header = (TrenchMapCHeader){(uint32_t)m->width, (uint32_t)m->height, (uint32_t)levels,
+                                     (uint32_t)m->propCount};
+    data.terrain = terrain;
+    data.walls = wallLayer;
+    data.props = propLayer;
+    unsigned char *bytes = NULL;
+    uint32_t size = 0;
+    bool ok = TrenchMapCWrite(&data, &bytes, &size);
+    if (ok)
+    {
+        CoreAtomicFile atomic;
+        FILE *f = CoreAtomicBegin(&atomic, path);
+        bool wrote = f && fwrite(bytes, 1, size, f) == size && !ferror(f);
+        ok = f ? CoreAtomicCommit(&atomic, wrote) : false;
+    }
+    free(bytes);
+    free(terrain);
+    free(wallLayer);
+    free(propLayer);
+    return ok;
+}
+bool IsoMapLoadBinary(IsoMap *m, const char *path)
+{
+    if (!m || !path)
+        return false;
+    size_t size = 0;
+    unsigned char *bytes = CoreReadData(path, &size);
+    if (!bytes)
+        return false;
+    bool ok = false;
+    TrenchBinView view;
+    TrenchMapCData data;
+    if (size <= UINT32_MAX && TrenchBinViewOpen(&view, bytes, (uint32_t)size, TRENCH_MAGIC_MAPC) &&
+        TrenchMapCRead(&view, &data))
+    {
+        uint32_t w = data.header.width, h = data.header.height, levels = data.header.levels;
+        uint32_t propCount = data.header.flags;
+        uint64_t tiles = (uint64_t)w * (uint64_t)h, cells = tiles * levels;
+        if (w >= 1 && h >= 1 && w <= 512 && h <= 512 && levels >= ISO_MAP_LEVELS &&
+            cells <= UINT32_MAX && 64 + 4 * (uint64_t)propCount <= cells)
+        {
+            char tileset[ISO_MAP_PATH];
+            memcpy(tileset, data.props, ISO_MAP_PATH);
+            if (memchr(tileset, 0, ISO_MAP_PATH))
+            {
+                IsoMap loaded;
+                if (IsoMapInit(&loaded, (int)w, (int)h, tileset))
+                {
+                    ok = true;
+                    for (uint32_t y = 0; y < h && ok; y++)
+                        for (uint32_t x = 0; x < w && ok; x++)
+                        {
+                            size_t tile = (size_t)y * (size_t)w + (size_t)x;
+                            const uint8_t *t = data.terrain + tile * levels;
+                            const uint8_t *wl = data.walls + tile * levels;
+                            for (int lv = 0; lv < ISO_MAP_LEVELS; lv++)
+                            {
+                                if (t[lv] > ISO_MAP_KINDS)
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                                loaded.blocks[tile * ISO_MAP_LEVELS + (size_t)lv] =
+                                    (signed char)(t[lv] ? t[lv] - 1 : -1);
+                            }
+                            if (!ok)
+                                break;
+                            if (wl[0] > ISO_MAP_KINDS || wl[1] > ISO_MAP_KINDS || wl[2] > ISO_MAP_KINDS ||
+                                wl[3] > ISO_MAP_LEVELS)
+                            {
+                                ok = false;
+                                break;
+                            }
+                            loaded.floor[tile] = (signed char)(wl[0] ? wl[0] - 1 : -1);
+                            loaded.walls[tile] = (signed char)(wl[1] ? wl[1] - 1 : -1);
+                            loaded.roofs[tile] = (signed char)(wl[2] ? wl[2] - 1 : -1);
+                            loaded.roofLevel[tile] = wl[3];
+                            for (int q = 0; q < 4; q++)
+                            {
+                                if (wl[4 + q] > ISO_MAP_KINDS)
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                                int hx = 2 * (int)x + (q & 1), hy = 2 * (int)y + (q >> 1);
+                                loaded.paths[(size_t)hy * (size_t)(2 * w) + (size_t)hx] =
+                                    (signed char)(wl[4 + q] ? wl[4 + q] - 1 : -1);
+                            }
+                        }
+                    for (uint32_t i = 0; i < propCount && ok; i++)
+                    {
+                        const uint32_t *rec = data.props + 64 + (size_t)i * 4;
+                        IsoHex hex = {(int)rec[0], (int)rec[1]};
+                        int kind = (int)rec[2], variant = (int)rec[3];
+                        if (kind < 0 || kind >= ISO_MAP_KINDS || variant < 0 || variant >= ISO_PROP_VARIANTS ||
+                            !IsoMapHexInside(&loaded, hex))
+                        {
+                            ok = false;
+                            break;
+                        }
+                        int added = IsoMapAddProp(&loaded, hex, kind);
+                        if (added < 0)
+                        {
+                            ok = false;
+                            break;
+                        }
+                        loaded.props[added].variant = variant;
+                    }
+                    if (ok)
+                    {
+                        IsoMapFree(m);
+                        *m = loaded;
+                    }
+                    else
+                        IsoMapFree(&loaded);
+                }
+            }
+        }
+    }
+    CoreFreeData(bytes);
+    return ok;
+}
+
 /* ---- the ground -------------------------------------------------------------------------------- */
 
 static unsigned Hash(int x, int y, unsigned seed)
@@ -1685,11 +1881,13 @@ int IsoMapCollectPieces(const IsoMap *m, const IsoTileset *t, Rectangle visible,
                     out[count++] = (IsoMapPiece){.kind = ISO_PIECE_BLOCK, .hex = backLeft, .order = level,
                                                  .ground = ground, .shadowAt = shadowAt, .sheet = sheet,
                                                  .shadow = shadow, .frame = frame, .sliceFrom = -1e6f, .sliceTo = -8,
+                                                 .tile = tile, .baseHeight = (float)(level * ISO_MAP_BLOCK_HEIGHT),
                                                  .index = y * m->width + x};
                 if (count < capacity)
                     out[count++] = (IsoMapPiece){.kind = ISO_PIECE_BLOCK, .hex = frontRight, .order = level,
                                                  .ground = ground, .shadowAt = shadowAt, .sheet = sheet,
                                                  .frame = frame, .sliceFrom = -8, .sliceTo = 1e6f,
+                                                 .tile = tile, .baseHeight = (float)(level * ISO_MAP_BLOCK_HEIGHT),
                                                  .index = y * m->width + x};
             }
             /* A wall is sliced like a block on the same two hexes; its frame is its neighbour mask. */
@@ -1719,6 +1917,8 @@ int IsoMapCollectPieces(const IsoMap *m, const IsoTileset *t, Rectangle visible,
                                              .wallShadowStep = material->shadowStep,
                                              .sliceFrom = -1e6f,
                                              .sliceTo = -8,
+                                             .tile = tile,
+                                             .baseHeight = 0,
                                              .index = y * m->width + x};
             if (count < capacity)
                 out[count++] = (IsoMapPiece){.kind = ISO_PIECE_WALL,
@@ -1730,6 +1930,8 @@ int IsoMapCollectPieces(const IsoMap *m, const IsoTileset *t, Rectangle visible,
                                              .wallShape = shape,
                                              .sliceFrom = -8,
                                              .sliceTo = 1e6f,
+                                             .tile = tile,
+                                             .baseHeight = 0,
                                              .index = y * m->width + x};
         }
     for (int i = 0; i < m->propCount && count < capacity; i++)
@@ -1744,7 +1946,85 @@ int IsoMapCollectPieces(const IsoMap *m, const IsoTileset *t, Rectangle visible,
             continue;
         out[count++] = (IsoMapPiece){.kind = ISO_PIECE_PROP, .backdrop = prop->backdrop, .hex = p->hex, .ground = ground, .shadowAt = ground,
                                      .sheet = sheet, .shadow = IsoPieceSheet(prop, p->variant, true),
-                                     .sliceFrom = -1e6f, .sliceTo = 1e6f, .index = i};
+                                     .sliceFrom = -1e6f, .sliceTo = 1e6f, .tile = IsoHexTile(p->hex), .baseHeight = 0,
+                                     .index = i};
+    }
+    return count;
+}
+
+/* The 2.5D collection: blocks and walls whole, one piece each. The hardware depth buffer resolves
+   which side of a face an actor falls on per pixel, so the x = -8 slice pair the 2D path needs is
+   pure overhead here -- half the standing draw items for the same scene. */
+int IsoMapCollectPieces25D(const IsoMap *m, const IsoTileset *t, Rectangle visible, IsoMapPiece *out, int capacity)
+{
+    int count = 0;
+    IsoWallPrepare(m);
+    for (int y = 0; y < m->height; y++)
+        for (int x = 0; x < m->width; x++)
+        {
+            IsoTile tile = {x, y};
+            int height = IsoMapBlockHeight(m, tile);
+            Vector2 centre = IsoMapTileCentre(tile);
+            for (int level = 0; level < height; level++)
+            {
+                int k = IsoMapBlockAt(m, tile, level);
+                if (k < 0 || k >= t->blockCount)
+                    continue;
+                const IsoPiece *block = &t->blocks[k];
+                Vector2 ground = {centre.x, centre.y - (float)(level * ISO_MAP_BLOCK_HEIGHT)};
+                const SpriteSheet *sheet = block->hasArt ? &block->art : NULL;
+                int frame = 0;
+                if (sheet && sheet->meta.frameCount >= 2 && level > 0)
+                    frame = 1;
+                bool steps = block->shadowStep.x != 0 || block->shadowStep.y != 0;
+                const SpriteSheet *shadow = block->hasShadow && (level == 0 || steps) ? &block->shadow : NULL;
+                Vector2 shadowAt = Vector2Add(centre, Vector2Scale(block->shadowStep, (float)level));
+                if (!Visible(ground, sheet, visible))
+                    continue;
+                if (count < capacity)
+                    out[count++] = (IsoMapPiece){.kind = ISO_PIECE_BLOCK, .hex = {2 * x + 1, 2 * y}, .order = level,
+                                                 .ground = ground, .shadowAt = shadowAt, .sheet = sheet,
+                                                 .shadow = shadow, .frame = frame, .sliceFrom = -1e6f, .sliceTo = 1e6f,
+                                                 .tile = tile, .baseHeight = (float)(level * ISO_MAP_BLOCK_HEIGHT),
+                                                 .index = y * m->width + x};
+            }
+            int k = IsoMapWallAt(m, tile);
+            if (k < 0 || k >= t->wallCount)
+                continue;
+            const IsoPiece *wall = &t->walls[k];
+            const IsoPiece *material = wall->wallSource ? wall->wallSource : wall;
+            const SpriteSheet *sheet = IsoPieceSheet(wall, 0, false);
+            int frame =
+                wall->wallWidth <= 0 && sheet && sheet->meta.frameCount >= 16 ? IsoMapWallMask(m, tile) : 0;
+            IsoWallShape shape = IsoWallShapeAt(m, tile, wall);
+            float extra = shape.levels > 0 ? (float)((shape.levels - 1) * ISO_MAP_BLOCK_HEIGHT) : 0;
+            Rectangle bounds = sheet ? SpriteSheetGroundRect(sheet, centre) : (Rectangle){centre.x, centre.y, 1, 1};
+            bounds.y -= extra;
+            bounds.height += extra;
+            if (!CheckCollisionRecs(bounds, visible))
+                continue;
+            if (count < capacity)
+                out[count++] = (IsoMapPiece){.kind = ISO_PIECE_WALL, .hex = {2 * x + 1, 2 * y}, .ground = centre,
+                                             .shadowAt = centre, .sheet = sheet,
+                                             .shadow = shape.cells ? NULL : IsoPieceSheet(wall, 0, true),
+                                             .frame = frame, .wallShape = shape, .wallShadowStep = material->shadowStep,
+                                             .sliceFrom = -1e6f, .sliceTo = 1e6f, .tile = tile, .baseHeight = 0,
+                                             .index = y * m->width + x};
+        }
+    for (int i = 0; i < m->propCount && count < capacity; i++)
+    {
+        const IsoMapProp *p = &m->props[i];
+        if (p->kind < 0 || p->kind >= t->propCount)
+            continue;
+        const IsoPiece *prop = &t->props[p->kind];
+        Vector2 ground = IsoHexToScreen(p->hex);
+        const SpriteSheet *sheet = IsoPieceSheet(prop, p->variant, false);
+        if (!Visible(ground, sheet, visible))
+            continue;
+        out[count++] = (IsoMapPiece){.kind = ISO_PIECE_PROP, .backdrop = prop->backdrop, .hex = p->hex, .ground = ground, .shadowAt = ground,
+                                     .sheet = sheet, .shadow = IsoPieceSheet(prop, p->variant, true),
+                                     .sliceFrom = -1e6f, .sliceTo = 1e6f, .tile = IsoHexTile(p->hex), .baseHeight = 0,
+                                     .index = i};
     }
     return count;
 }
@@ -1815,12 +2095,16 @@ int IsoMapCollectRoofs(const IsoMap *m, const IsoTileset *t, Rectangle visible, 
                                              .ground = {centre.x, centre.y - (float)(level * ISO_MAP_BLOCK_HEIGHT +
                                                                                        r * ISO_MAP_ROOF_RISE)},
                                              .sheet = sheet, .frame = ISO_ROOF_FILL, .sliceFrom = -1e6f,
-                                             .sliceTo = 1e6f, .index = y * m->width + x};
+                                             .sliceTo = 1e6f, .tile = {x, y},
+                                             .baseHeight = (float)(level * ISO_MAP_BLOCK_HEIGHT),
+                                             .index = y * m->width + x};
             if (count >= capacity)
                 break;
             out[count++] = (IsoMapPiece){.kind = ISO_PIECE_ROOF, .hex = {2 * x, 2 * y + 1}, .order = 16 * level + 15,
                                          .ground = ground, .shadowAt = ground, .sheet = sheet, .frame = frame,
-                                         .sliceFrom = -1e6f, .sliceTo = 1e6f, .index = y * m->width + x};
+                                         .sliceFrom = -1e6f, .sliceTo = 1e6f, .tile = {x, y},
+                                         .baseHeight = (float)(level * ISO_MAP_BLOCK_HEIGHT),
+                                         .index = y * m->width + x};
         }
     qsort(out, (size_t)count, sizeof *out, RoofOrder);
     return count;
@@ -1873,4 +2157,289 @@ void IsoMapPieceDrawShadow(const IsoMapPiece *p)
         int frames = p->shadow->meta.frameCount > 0 ? p->shadow->meta.frameCount : 1;
         DrawSlice(p->shadow, p->frame % frames, p->shadowAt, -1e6f, 1e6f, WHITE);
     }
+}
+
+/* ---- 2.5D hardware depth -----------------------------------------------------------------------
+   The sightline of the trimetric projection has nullspace (2, 3, 96) in (tileU, tileV, heightPx):
+   Project(u, v, h) = (8 - 48u + 32v, -18 + 12u + 24v - h) is unchanged by that step. So
+   S = 12*U + 24*V + heightPx is strictly monotonic along the sightline and is an exact depth
+   scalar. raylib's 2D ortho is rlOrtho(0, W, H, 0, 0, 1), giving z_ndc = -2*z_eye - 1, so an
+   z_eye in [-1, 0] stays in the frustum and nearer to 0 is a smaller window depth, winning
+   GL_LEQUAL. Mapping S linearly into eye Z therefore lets the depth buffer sort the scene. */
+static Shader s_isoCutoutShader;   /* id 0 until compiled */
+static bool s_isoCutoutFailed;     /* a compile was tried and failed; do not retry every frame */
+static bool s_isoDepthActive;
+static bool s_isoDepthShaderMode;  /* BeginShaderMode is on (vs the fixed-function alpha test) */
+static float s_isoDepthMin = -256.0f, s_isoDepthMax = 256.0f;
+
+float IsoDepthScalar(float tileU, float tileV, float heightPx)
+{
+    return 12.0f * tileU + 24.0f * tileV + heightPx;
+}
+float IsoDepthEyeZ(float scalar)
+{
+    float t = (scalar - s_isoDepthMin) / (s_isoDepthMax - s_isoDepthMin);
+    t = Clamp(t, 0.01f, 0.99f);
+    return t - 1.0f;
+}
+Vector2 IsoScreenToTileUV(const IsoMap *map, Vector2 worldScreenPos)
+{
+    (void)map;
+    Vector2 c = IsoMapTileCentre((IsoTile){0, 0});
+    float px = worldScreenPos.x - c.x, py = worldScreenPos.y - c.y;
+    /* The inverse of the tile basis [(-48,+12),(+32,+24)], whose determinant is -1536. */
+    return (Vector2){(32.0f * py - 24.0f * px) / 1536.0f, (12.0f * px + 48.0f * py) / 1536.0f};
+}
+void IsoDepthPassBegin(const IsoMap *map)
+{
+    if (!map)
+        return;
+    rlDrawRenderBatchActive();
+    if (!s_isoCutoutShader.id && !s_isoCutoutFailed)
+    {
+        /* A GLSL 1.20 alpha cutout: discard translucent texels so only opaque pixels write depth.
+           No gl_FragDepth anywhere, so early-Z stays intact (Intel Gen4 and the like). The vertex
+           stage mirrors raylib's default so the batch's attribute locations still bind. */
+        static const char *vs = "#version 120\n"
+                                "attribute vec3 vertexPosition;\n"
+                                "attribute vec2 vertexTexCoord;\n"
+                                "attribute vec4 vertexColor;\n"
+                                "varying vec2 fragTexCoord;\n"
+                                "varying vec4 fragColor;\n"
+                                "uniform mat4 mvp;\n"
+                                "void main()\n"
+                                "{\n"
+                                "    fragTexCoord = vertexTexCoord;\n"
+                                "    fragColor = vertexColor;\n"
+                                "    gl_Position = mvp*vec4(vertexPosition, 1.0);\n"
+                                "}\n";
+        static const char *fs = "#version 120\n"
+                                "varying vec2 fragTexCoord;\n"
+                                "varying vec4 fragColor;\n"
+                                "uniform sampler2D texture0;\n"
+                                "uniform vec4 colDiffuse;\n"
+                                "void main()\n"
+                                "{\n"
+                                "    vec4 texel = texture2D(texture0, fragTexCoord)*colDiffuse*fragColor;\n"
+                                "    if (texel.a < 0.5) discard;\n"
+                                "    gl_FragColor = texel;\n"
+                                "}\n";
+        Shader sh = LoadShaderFromMemory(vs, fs);
+        if (sh.id && sh.id != rlGetShaderIdDefault())
+            s_isoCutoutShader = sh;
+        else
+        {
+            /* raylib hands back the default program on failure; free only the locs it allocated. */
+            if (sh.locs)
+                MemFree(sh.locs);
+            s_isoCutoutFailed = true;
+            TraceLog(LOG_WARNING, "ISO MAP: cutout shader unavailable; the 2.5D pass uses fixed-function alpha test");
+        }
+    }
+    s_isoDepthMin = -256.0f;
+    s_isoDepthMax = 12.0f * (float)(map->width + 4) + 24.0f * (float)(map->height + 4) +
+                    (float)((ISO_MAP_LEVELS + 4) * ISO_MAP_BLOCK_HEIGHT) + 256.0f;
+    glClear(GL_DEPTH_BUFFER_BIT);
+    rlEnableDepthTest();
+    glDepthFunc(GL_LEQUAL);
+    glDepthMask(GL_TRUE);
+    if (s_isoCutoutShader.id)
+    {
+        BeginShaderMode(s_isoCutoutShader);
+        s_isoDepthShaderMode = true;
+    }
+    else
+    {
+        /* No shader: GL 2.1's fixed-function alpha test gives the same cutout. */
+        glEnable(GL_ALPHA_TEST);
+        glAlphaFunc(GL_GEQUAL, 0.5f);
+        s_isoDepthShaderMode = false;
+    }
+    s_isoDepthActive = true;
+}
+void IsoDepthPassEnd(void)
+{
+    if (!s_isoDepthActive)
+        return;
+    rlDrawRenderBatchActive();
+    if (s_isoDepthShaderMode)
+        EndShaderMode();
+    else
+        glDisable(GL_ALPHA_TEST);
+    rlDisableDepthTest();
+    s_isoDepthActive = false;
+    s_isoDepthShaderMode = false;
+}
+void IsoDepthShutdown(void)
+{
+    if (s_isoDepthActive)
+        IsoDepthPassEnd();
+    if (s_isoCutoutShader.id)
+    {
+        UnloadShader(s_isoCutoutShader);
+        s_isoCutoutShader = (Shader){0};
+    }
+    s_isoCutoutFailed = false;
+    s_isoDepthMin = -256.0f;
+    s_isoDepthMax = 256.0f;
+}
+bool IsoDepthPassActive(void)
+{
+    return s_isoDepthActive;
+}
+
+/* Two triangles of a quad whose four corners already carry screen position, eye Z and atlas UV.
+   The caller binds the texture; the winding is normalised to raylib's counter-clockwise screen
+   expectation exactly as the 2D wall quad does. */
+static void DepthQuadVertices(const Vector2 pos[4], const float z[4], const Vector2 uv[4], Color tint)
+{
+    rlBegin(RL_TRIANGLES);
+    rlColor4ub(tint.r, tint.g, tint.b, tint.a);
+    for (int i = 1; i < 3; i++)
+    {
+        int order[3] = {0, i, i + 1};
+        Vector2 ab = Vector2Subtract(pos[i], pos[0]), ac = Vector2Subtract(pos[i + 1], pos[0]);
+        if (ab.x * ac.y - ab.y * ac.x > 0)
+        {
+            order[1] = i + 1;
+            order[2] = i;
+        }
+        for (int j = 0; j < 3; j++)
+        {
+            int k = order[j];
+            rlTexCoord2f(uv[k].x, uv[k].y);
+            rlVertex3f(pos[k].x, pos[k].y, z[k]);
+        }
+    }
+    rlEnd();
+}
+/* One wing of a block's V-creased sprite: a quad entirely on one side of the dx = -8 crease, each
+   corner's depth from the wing's plane. At the crease both wings agree, so the seam is continuous. */
+static void BlockWing(float gx, float gy, float dx0, float dx1, float dy0, float dy1, float u0, float u1,
+                      float v0, float v1, float sTile, Color tint)
+{
+    float k = dx1 <= -8.0f ? 1.5f : -0.5f;
+    float dx[4] = {dx0, dx1, dx1, dx0};
+    float dy[4] = {dy0, dy0, dy1, dy1};
+    Vector2 pos[4], uv[4];
+    float z[4];
+    for (int i = 0; i < 4; i++)
+    {
+        float s = sTile + 54.0f + k * (dx[i] + 8.0f) - dy[i];
+        pos[i] = (Vector2){gx + dx[i], gy + dy[i]};
+        z[i] = IsoDepthEyeZ(s);
+    }
+    uv[0] = (Vector2){u0, v0};
+    uv[1] = (Vector2){u1, v0};
+    uv[2] = (Vector2){u1, v1};
+    uv[3] = (Vector2){u0, v1};
+    DepthQuadVertices(pos, z, uv, tint);
+}
+void IsoBlockDraw25D(const IsoMapPiece *p, Color tint)
+{
+    if (!p->sheet || !p->sheet->atlas.id)
+        return;
+    const SpriteSheet *sheet = p->sheet;
+    float gx = roundf(p->ground.x), gy = roundf(p->ground.y);
+    Vector2 corner = {gx - (float)sheet->meta.anchorX, gy - (float)sheet->meta.anchorY};
+    Rectangle source = SpriteSheetFrameRect(sheet, p->frame);
+    Rectangle opaque = SpriteSheetCanTrim(corner, 1) ? SpriteSheetFrameOpaqueRect(sheet, p->frame) : source;
+    if (opaque.width <= 0 || opaque.height <= 0)
+        return;
+    /* Local pixel offsets of the opaque rect from the ground anchor. */
+    float dx0 = opaque.x - source.x - (float)sheet->meta.anchorX;
+    float dy0 = opaque.y - source.y - (float)sheet->meta.anchorY;
+    float dx1 = dx0 + opaque.width, dy1 = dy0 + opaque.height;
+    float sTile = 12.0f * (float)p->tile.x + 24.0f * (float)p->tile.y + p->baseHeight;
+    float u0 = opaque.x / (float)sheet->atlas.width, u1 = (opaque.x + opaque.width) / (float)sheet->atlas.width;
+    float v0 = opaque.y / (float)sheet->atlas.height, v1 = (opaque.y + opaque.height) / (float)sheet->atlas.height;
+    rlSetTexture(sheet->atlas.id);
+    if (dx0 < -8.0f && dx1 > -8.0f)
+    {
+        /* The rect spans the crease: two quads sharing the seam vertices at dx = -8. */
+        float uMid = u0 + (u1 - u0) * (-8.0f - dx0) / (dx1 - dx0);
+        BlockWing(gx, gy, dx0, -8.0f, dy0, dy1, u0, uMid, v0, v1, sTile, tint);
+        BlockWing(gx, gy, -8.0f, dx1, dy0, dy1, uMid, u1, v0, v1, sTile, tint);
+    }
+    else
+        BlockWing(gx, gy, dx0, dx1, dy0, dy1, u0, u1, v0, v1, sTile, tint);
+    rlSetTexture(0);
+}
+void IsoSpriteDraw25D(const IsoMap *map, const SpriteSheet *sheet, int frame, SpritePresentation p)
+{
+    if (!sheet || !sheet->atlas.id)
+        return;
+    Vector2 tuv = IsoScreenToTileUV(map, p.ground);
+    float s0 = 12.0f * tuv.x + 24.0f * tuv.y;
+    float scale = p.scale > 0 ? p.scale : 1.0f;
+    float gx = roundf(p.ground.x), gy = roundf(p.ground.y);
+    Vector2 corner = {gx - (float)sheet->meta.anchorX, gy - (float)sheet->meta.anchorY};
+    Rectangle source = SpriteSheetFrameRect(sheet, frame);
+    Rectangle opaque = SpriteSheetCanTrim(corner, scale) ? SpriteSheetFrameOpaqueRect(sheet, frame) : source;
+    if (opaque.width <= 0 || opaque.height <= 0)
+        return;
+    float dx0 = (opaque.x - source.x - (float)sheet->meta.anchorX) * scale;
+    float dy0 = (opaque.y - source.y - (float)sheet->meta.anchorY) * scale;
+    float dx1 = dx0 + opaque.width * scale, dy1 = dy0 + opaque.height * scale;
+    float u0 = opaque.x / (float)sheet->atlas.width, u1 = (opaque.x + opaque.width) / (float)sheet->atlas.width;
+    float v0 = opaque.y / (float)sheet->atlas.height, v1 = (opaque.y + opaque.height) / (float)sheet->atlas.height;
+    if (p.flipX)
+    {
+        float tmp = u0;
+        u0 = u1;
+        u1 = tmp;
+    }
+    if (p.flipY)
+    {
+        float tmp = v0;
+        v0 = v1;
+        v1 = tmp;
+    }
+    /* Upright and screen-locked: no foreshortening and no rotation, so a corner's depth is just the
+       ground scalar less its screen height. Any lift is already in p.ground. */
+    float dx[4] = {dx0, dx1, dx1, dx0};
+    float dy[4] = {dy0, dy0, dy1, dy1};
+    Vector2 pos[4], uv[4];
+    float z[4];
+    for (int i = 0; i < 4; i++)
+    {
+        pos[i] = (Vector2){gx + dx[i], gy + dy[i]};
+        z[i] = IsoDepthEyeZ(s0 - dy[i]);
+    }
+    uv[0] = (Vector2){u0, v0};
+    uv[1] = (Vector2){u1, v0};
+    uv[2] = (Vector2){u1, v1};
+    uv[3] = (Vector2){u0, v1};
+    rlSetTexture(sheet->atlas.id);
+    DepthQuadVertices(pos, z, uv, p.tint);
+    rlSetTexture(0);
+}
+void IsoMapPieceDraw25D(const IsoMap *map, const IsoMapPiece *piece, Color tint)
+{
+    if (piece->wallShape.cells && piece->sheet)
+    {
+        IsoWallDraw25D(piece, tint);
+        return;
+    }
+    if (!piece->sheet)
+    {
+        /* No art yet: the same hex marker the 2D path draws, so a placed thing is never invisible. */
+        Vector2 c[6];
+        IsoHexCellCorners((IsoHex){0, 0}, c);
+        for (int i = 0; i < 6; i++)
+            DrawLineV(Vector2Add(piece->ground, c[i]), Vector2Add(piece->ground, c[(i + 1) % 6]),
+                      (Color){255, 0, 255, 255});
+        return;
+    }
+    if (piece->kind == ISO_PIECE_BLOCK || piece->kind == ISO_PIECE_WALL)
+    {
+        /* Blocks and 16-frame thin walls are baked tile art: the V-creased block depth. */
+        IsoBlockDraw25D(piece, tint);
+        return;
+    }
+    /* Props and roofs: upright screen-locked quads. A roof's lift is already in its ground. */
+    SpritePresentation p = SpritePresentationDefault();
+    p.ground = piece->ground;
+    p.tint = tint;
+    IsoSpriteDraw25D(map, piece->sheet, piece->frame, p);
 }

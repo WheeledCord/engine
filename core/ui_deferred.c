@@ -49,16 +49,29 @@ void UiFill(UiContext *ui, UiRect rect, Color color)
 {
     if (!ui || !ui->state || rect.width <= 0 || rect.height <= 0)
         return;
+    UiRect clipped = ui->state->clip.active ? UiIntersectRect(rect, ui->state->clip.rect) : rect;
+    if (clipped.width <= 0 || clipped.height <= 0)
+        return;
     if (!ui->state->deferred)
     {
-        DrawRectangle(rect.x, rect.y, rect.width, rect.height, color);
+        if (ui->state->hasWhitePixel && ui->theme.font.texture.id != 0)
+        {
+            DrawTexturePro(ui->theme.font.texture, ui->state->whiteTexRect,
+                           (Rectangle){(float)clipped.x, (float)clipped.y,
+                                       (float)clipped.width, (float)clipped.height},
+                           (Vector2){0, 0}, 0.0f, color);
+        }
+        else
+        {
+            DrawRectangle(clipped.x, clipped.y, clipped.width, clipped.height, color);
+        }
         return;
     }
     struct UiCommand *command = Command(ui);
     if (command)
     {
         command->kind = UI_RECT_COMMAND;
-        command->rect = rect;
+        command->rect = clipped;
         command->color = color;
     }
 }

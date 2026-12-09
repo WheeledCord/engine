@@ -18,6 +18,8 @@ bool MBVert(MB *m, Vector3 position, Vector3 normal, Vector2 uv);
 bool MBVertUV(MB *m, Vector3 position, Vector3 normal, float u, float v);
 bool EmitQuadN(MB *m, const Vector3 positions[4], Vector3 normal, const Vector2 uvs[4]);
 bool EmitQuadV(MB *m, const Vector3 positions[4], const Vector3 normals[4], const Vector2 uvs[4]);
+bool MBDeduplicateChunk(const float *verts, const float *norms, const float *uvs, size_t tri_start,
+                        size_t tri_count, Mesh *out);
 /* Success transfers buffers to raylib and empties the builder. */
 bool MBMesh(MB *m, Mesh *out);
 bool MBModel(MB *m, Model *out);

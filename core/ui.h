@@ -85,6 +85,8 @@ UiTheme UiThemeDefault(void);
 bool UiInit(UiContext *ui, UiTheme theme);
 void UiFree(UiContext *ui);
 bool UiSetTheme(UiContext *ui, UiTheme theme);
+bool UiSaveFontC(const UiContext *ui, const char *outPath);
+void *UiArenaAlloc(UiContext *ui, size_t size, size_t align);
 void UiBeginFrame(UiContext *ui, const EngineInput *input, UiRect screen);
 void UiEndFrame(UiContext *ui);
 bool UiConsumesMouse(const UiContext *ui);
