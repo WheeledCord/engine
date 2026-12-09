@@ -2855,6 +2855,9 @@ static void WorldSaveLoadChecks(void)
     sw->tick = 42u;
     uint32_t p = trench_body_spawn(&sw->bodies);
     uint32_t pslot = trench_handle_slot(p);
+    sw->bodies.col_prev_x[pslot] = 123;
+    sw->bodies.col_prev_y[pslot] = 456;
+    sw->bodies.col_prev_z[pslot] = -789;
     sw->bodies.col_pos_x[pslot] = 1024;
     sw->bodies.col_pos_y[pslot] = 2048;
     sw->bodies.col_pos_z[pslot] = -512;
@@ -2934,7 +2937,10 @@ static void WorldSaveLoadChecks(void)
     Check(trench_body_alive(&lw->bodies, p) && trench_body_alive(&lw->bodies, c) &&
               lw->bodies.col_parent[cslot] == p &&
               lw->bodies.col_pos_x[pslot] == 1024 && lw->bodies.col_pos_y[pslot] == 2048 &&
-              lw->bodies.col_pos_z[pslot] == -512 && lw->bodies.col_vel_x[pslot] == 64 &&
+              lw->bodies.col_pos_z[pslot] == -512 &&
+              lw->bodies.col_prev_x[pslot] == 1024 && lw->bodies.col_prev_y[pslot] == 2048 &&
+              lw->bodies.col_prev_z[pslot] == -512 &&
+              lw->bodies.col_vel_x[pslot] == 64 &&
               lw->bodies.col_vel_y[pslot] == -32 && lw->bodies.col_vel_z[pslot] == 16 &&
               lw->bodies.col_yaw[pslot] == 1.25f && lw->bodies.col_flags[pslot] == 7u &&
               lw->bodies.col_flags[cslot] == 9u &&
@@ -3010,6 +3016,15 @@ static void WorldSaveLoadChecks(void)
     }
 
     remove(save_path);
+
+    /* Relative-path save/load compatibility between CoreAtomicBegin and CoreReadData. */
+    const char *rel_path = "trench_w9_rel_test.twld";
+    remove(rel_path);
+    Check(trench_world_save_file(sw, rel_path), "trench_world_save_file supports relative paths");
+    lw->tick = 0u;
+    Check(trench_world_load_file(lw, rel_path) && lw->tick == 42u,
+          "trench_world_load_file loads relative paths written by save_file");
+    remove(rel_path);
 
 cleanup:
     free(sw);

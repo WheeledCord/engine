@@ -237,11 +237,89 @@ def schema_compilation_builds_extension_tables(root):
     check(bad_result.returncode != 0, 'stratum hazard in schema/*.schema.scm fails engine-build')
 
 
+def script_and_runtime_data_staged_out_of_tree(root):
+    if not all(shutil.which(tool) for tool in ('make', 'pkg-config', os.environ.get('CC', 'cc'))):
+        print('engine-build tests: skipping out-of-tree script check, missing build tools')
+        return
+    sdk = build_sdk()
+    trench_gen = sdk / 'bin' / 'trench-gen'
+    if not trench_gen.is_file():
+        print('engine-build tests: skipping out-of-tree script check, trench-gen not built')
+        return
+    project = root / 'script_project'
+    (project / 'src').mkdir(parents=True)
+    (project / 'schema').mkdir()
+    (project / 'scripts').mkdir()
+    (project / 'engine.project').write_text(
+        'name script_demo\nmodule sim\nmodule script\nsource src/*.c\nscript scripts/main.scm\n')
+    (project / 'schema' / 'quest.schema.scm').write_text(
+        '(kind "quest" 4 64\n'
+        '  ("stage" i32 #t "1")\n'
+        '  ("done" bool #t "false"))\n')
+    (project / 'scripts' / 'main.scm').write_text(
+        '(define q (ext-spawn! TRENCH_QUEST_KIND_ID))\n'
+        '(set! (q \'stage) 7)\n'
+        '(define ok-schema (defined? \'*trench-schema*))\n')
+    (project / 'src' / 'main.c').write_text(
+        '#include "core/file.h"\n'
+        '#include "core/mealy_tick.h"\n'
+        '#include "gameplay/script/script_mealy.h"\n'
+        '#include "quest_schema_gen.h"\n'
+        '#include <stdio.h>\n'
+        '#include <stdlib.h>\n'
+        '#include <string.h>\n'
+        'int main(int argc, char **argv)\n'
+        '{\n'
+        '    if (argc > 0 && argv[0]) CoreSetDataRoot(argv[0]);\n'
+        '    TrenchWorld world;\n'
+        '    TrenchQuestTable quests;\n'
+        '    trench_world_init(&world);\n'
+        '    if (!trench_world_register_table(&world, &trench_quest_vtable, &quests, NULL)) return 1;\n'
+        '    TrenchScriptMealy *sm = TrenchScriptMealyOpen(&world);\n'
+        '    if (!sm) return 2;\n'
+        '    if (!TrenchScriptMealyLoad(sm, "main.scm")) { TrenchScriptMealyClose(sm); return 3; }\n'
+        '    char *ans = NULL;\n'
+        '    bool eval_ok = TrenchScriptMealyEval(sm, "(and ok-schema (= (q \'stage) 7))", &ans);\n'
+        '    bool pass = eval_ok && ans && strcmp(ans, "#t") == 0;\n'
+        '    free(ans);\n'
+        '    if (pass) {\n'
+        '        pass = TrenchScriptMealyEval(sm, "(world-save! \\"quest_save.twld\\")", &ans) && ans && strcmp(ans, "#t") == 0;\n'
+        '        free(ans);\n'
+        '    }\n'
+        '    if (pass) {\n'
+        '        quests.col_stage[0] = 99;\n'
+        '        pass = TrenchScriptMealyEval(sm, "(and (world-load! \\"quest_save.twld\\") (= (q \'stage) 7))", &ans) && ans && strcmp(ans, "#t") == 0;\n'
+        '        free(ans);\n'
+        '    }\n'
+        '    remove("quest_save.twld");\n'
+        '    TrenchScriptMealyClose(sm);\n'
+        '    return pass ? 0 : 4;\n'
+        '}\n')
+    result = run_engine_build(project, sdk)
+    check(result.returncode == 0,
+          f'out-of-tree script project builds: {result.stdout} {result.stderr}')
+    check((project / 'build' / 'core' / 'fonts' / 'unifont-17.0.04.bdf.font_c').is_file(),
+          'default font staged into build/core/fonts')
+    check((project / 'build' / 'core' / 'shaders' / 'toonlit.fs').is_file(),
+          'core shaders staged into build/core/shaders')
+    check((project / 'build' / 'core' / 'trench_schema_gen.scm').is_file(),
+          'trench_schema_gen.scm staged into build/core')
+
+    binary = project / 'build' / 'script_demo'
+    for cwd in (project, project / 'build'):
+        run = subprocess.run([str(binary)], cwd=cwd, capture_output=True, text=True)
+        check(run.returncode == 0,
+              f'out-of-tree script project runs from {cwd}: rc={run.returncode} stderr={run.stderr}')
+        check('trench-error' not in run.stderr,
+              f'out-of-tree TrenchScriptMealyOpen emits no trench-error: {run.stderr}')
+
+
 def main():
     for test in (sync_tree_replaces_stale_files, module_lines_select_packages,
                  same_named_sources_get_separate_objects, compiles_only_what_changed,
                  sim_project_builds_and_runs_headless, authoring_module_gates_authoring_headers,
-                 schema_compilation_builds_extension_tables):
+                 schema_compilation_builds_extension_tables,
+                 script_and_runtime_data_staged_out_of_tree):
         with tempfile.TemporaryDirectory() as temporary:
             test(pathlib.Path(temporary))
     print('engine-build tests: PASS')

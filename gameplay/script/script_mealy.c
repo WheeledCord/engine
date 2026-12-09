@@ -1745,17 +1745,33 @@ TrenchScriptMealy *TrenchScriptMealyOpen(TrenchWorld *world)
     s7_gc_protect_via_location(sc, ListOf(sc, cache, n), sm->cacheLoc);
 
     /* The generated schema constants, from the .scm when it resolves, defined directly otherwise. */
-    char resolved[512];
-    const char *schema_path = CoreResolvePath("gameplay/script/trench_schema_gen.scm", resolved, sizeof resolved);
+    static const char *const schema_candidates[] = {
+        "gameplay/script/trench_schema_gen.scm",
+        "core/trench_schema_gen.scm",
+        "trench_schema_gen.scm",
+        "share/engine/trench_schema_gen.scm"
+    };
+    char resolved[1024];
     bool schema_ok = false;
-    if (schema_path)
+    for (size_t i = 0u; i < sizeof schema_candidates / sizeof schema_candidates[0]; ++i)
     {
+        const char *schema_path = CoreResolvePath(schema_candidates[i], resolved, sizeof resolved);
+        if (!schema_path)
+            continue;
+        FILE *probe = fopen(schema_path, "rb");
+        if (!probe)
+            continue;
+        fclose(probe);
         sm->raised = false;
         s7_pointer schema_args = s7_list(sc, 2, s7_make_string(sc, schema_path), s7_rootlet(sc));
         s7_int schemaLoc = s7_gc_protect(sc, schema_args);
         s7_call(sc, sm->loadProc, schema_args);
         s7_gc_unprotect_at(sc, schemaLoc);
-        schema_ok = !sm->raised;
+        if (!sm->raised)
+        {
+            schema_ok = true;
+            break;
+        }
     }
     if (!schema_ok)
     {

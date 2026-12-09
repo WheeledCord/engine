@@ -394,6 +394,9 @@ def main():
     for directory in ('fonts', 'shaders'):
         shutil.copytree(pathlib.Path(datadir) / directory, out / 'core' / directory,
                         dirs_exist_ok=True)
+    schema_scm = pathlib.Path(datadir) / 'trench_schema_gen.scm'
+    if schema_scm.is_file():
+        shutil.copy2(schema_scm, out / 'core' / 'trench_schema_gen.scm')
 
     write_stamp(out / 'engine-build.stamp', project, version, revision, sdk, args.cc, cflags, libs,
                 [str(s.relative_to(project_dir)) for s in sources if project_dir in s.parents])
