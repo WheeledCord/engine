@@ -7,16 +7,43 @@
 #include "rlgl.h"
 #include <math.h>
 #include <stddef.h>
+#include <stdint.h>
 
 enum
 {
-    WORLD_DRAW_STACK_CAP = 256
+    WORLD_DRAW_STACK_CAP = 256,
+    SPHERE_CACHE_SLOTS = 256
 };
 
-static bool MeshWorldSphere(const Mesh *mesh, Matrix transform, Vector3 *center_out, float *radius_out)
+typedef struct CachedLocalSphere
+{
+    unsigned int vbo0;
+    int vertexCount;
+    uintptr_t verticesPtr;
+    Vector3 center;
+    float radius;
+    bool valid;
+} CachedLocalSphere;
+
+static CachedLocalSphere s_sphereCache[SPHERE_CACHE_SLOTS];
+
+static bool MeshLocalSphere(const Mesh *mesh, Vector3 *center_out, float *radius_out)
 {
     if (!mesh || !mesh->vertices || mesh->vertexCount <= 0)
         return false;
+
+    unsigned int vbo0 = (mesh->vboId != NULL) ? mesh->vboId[0] : 0u;
+    uintptr_t vptr = (uintptr_t)mesh->vertices;
+    uint32_t h = (uint32_t)(vbo0 * 2654435761u) ^ (uint32_t)mesh->vertexCount ^
+                 (uint32_t)((vptr >> 4) * 2246822519u);
+    CachedLocalSphere *slot = &s_sphereCache[h & (SPHERE_CACHE_SLOTS - 1u)];
+    if (slot->valid && vbo0 != 0u && slot->vbo0 == vbo0 &&
+        slot->vertexCount == mesh->vertexCount && slot->verticesPtr == vptr)
+    {
+        *center_out = slot->center;
+        *radius_out = slot->radius;
+        return true;
+    }
 
     const float *v = mesh->vertices;
     float minx = v[0], miny = v[1], minz = v[2];
@@ -43,6 +70,30 @@ static bool MeshWorldSphere(const Mesh *mesh, Matrix transform, Vector3 *center_
     float dy = maxy - miny;
     float dz = maxz - minz;
     float local_radius = 0.5f * sqrtf(dx * dx + dy * dy + dz * dz);
+    if (!isfinite(local_center.x) || !isfinite(local_center.y) || !isfinite(local_center.z) ||
+        !isfinite(local_radius))
+        return false;
+
+    if (vbo0 != 0u)
+    {
+        slot->vbo0 = vbo0;
+        slot->vertexCount = mesh->vertexCount;
+        slot->verticesPtr = vptr;
+        slot->center = local_center;
+        slot->radius = local_radius;
+        slot->valid = true;
+    }
+    *center_out = local_center;
+    *radius_out = local_radius;
+    return true;
+}
+
+static bool MeshWorldSphere(const Mesh *mesh, Matrix transform, Vector3 *center_out, float *radius_out)
+{
+    Vector3 local_center;
+    float local_radius = 0.0f;
+    if (!MeshLocalSphere(mesh, &local_center, &local_radius))
+        return false;
 
     float sx = sqrtf(transform.m0 * transform.m0 + transform.m1 * transform.m1 + transform.m2 * transform.m2);
     float sy = sqrtf(transform.m4 * transform.m4 + transform.m5 * transform.m5 + transform.m6 * transform.m6);

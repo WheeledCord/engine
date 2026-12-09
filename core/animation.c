@@ -3,8 +3,10 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 #include "animation.h"
+#include "capabilities.h"
 #include "playback.h"
 #include "raymath.h"
+#include "rlgl.h"
 #include "rlgl.h"
 #include <math.h>
 #include <stdint.h>
@@ -82,6 +84,8 @@ bool ActorInit(Actor *a, Model *model, const ActorClip *clips, int count)
                     return false;
                 }
     }
+    if (CorePreferCpuSkinning())
+        a->cpuSkinning = true;
     a->aim = (ActorAim){NULL, 0, {0, 1, 0}, {1, 0, 0}, 75 * DEG2RAD, 45 * DEG2RAD, 7};
     return ActorPlay(a, 0, true);
 }
@@ -210,11 +214,42 @@ void ActorUploadPose(Actor *a, float alpha)
     for (int i = 0; i < a->model->meshCount; i++)
     {
         Mesh *mesh = &a->model->meshes[i];
-        if (mesh->boneMatrices)
-            memcpy(mesh->boneMatrices, a->matrices, sizeof(Matrix) * (size_t)a->skeleton.count);
         if (a->cpuSkinning && mesh->boneCount > 0 && mesh->boneIds && mesh->boneWeights)
+        {
+            /* Set boneMatrices to identity so even if a GPU skinning.vs shader remains bound on the
+               material, DrawMesh will never double-skin the already-CPU-skinned VBO positions. */
+            if (mesh->boneMatrices)
+            {
+                Matrix ident = MatrixIdentity();
+                for (int b = 0; b < a->skeleton.count; b++)
+                    mesh->boneMatrices[b] = ident;
+            }
             ActorSkinMeshCpu(mesh, a->matrices, a->skeleton.count);
+            a->cpuStreamed = true;
+        }
+        else
+        {
+            /* Only restore bind-pose VBOs/animVertices if this Actor previously ran CPU skinning;
+               never MemFree animVertices here because raylib's loaders pre-allocate it and
+               UnloadMesh owns its lifetime. */
+            if (a->cpuStreamed && mesh->vertices)
+            {
+                size_t vbytes = (size_t)mesh->vertexCount * 3u * sizeof(float);
+                if (mesh->animVertices)
+                    memcpy(mesh->animVertices, mesh->vertices, vbytes);
+                if (mesh->animNormals && mesh->normals)
+                    memcpy(mesh->animNormals, mesh->normals, vbytes);
+                if (mesh->vboId && mesh->vboId[0])
+                    rlUpdateVertexBuffer(mesh->vboId[0], mesh->vertices, (int)vbytes, 0);
+                if (mesh->vboId && mesh->vboId[2] && mesh->normals)
+                    rlUpdateVertexBuffer(mesh->vboId[2], mesh->normals, (int)vbytes, 0);
+            }
+            if (mesh->boneMatrices)
+                memcpy(mesh->boneMatrices, a->matrices, sizeof(Matrix) * (size_t)a->skeleton.count);
+        }
     }
+    if (!a->cpuSkinning)
+        a->cpuStreamed = false;
 }
 
 void ActorSetCpuSkinning(Actor *a, bool enabled)

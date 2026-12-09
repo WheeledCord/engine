@@ -9,6 +9,7 @@
 #include "gameplay/scene.h"
 #include "gameplay/systems.h"
 #include "gameplay/script/script.h"
+#include "gameplay/script/script_mealy.h"
 #include "gameplay/script/script_s7.h"
 
 #include <math.h>
@@ -478,6 +479,45 @@ int main(void)
     TransformChecks(&test);
     QueryAndCameraChecks(&test);
     ScriptChecks(&test);
+    {
+        TrenchWorld *mw = calloc(1, sizeof *mw);
+        Check(&test, mw != NULL, "mealy world alloc");
+        if (mw)
+        {
+            trench_world_init(mw);
+            TrenchScriptMealy *sm = TrenchScriptMealyOpen(mw);
+            Check(&test, sm != NULL, "script mealy open");
+            if (sm)
+            {
+                bool ok = TrenchScriptMealyEval(
+                    sm,
+                    "(varlet (rootlet) 'a (body-spawn! 1024 0 0 1))\n"
+                    "(varlet (rootlet) 'b (body-spawn! 4096 0 0 2))\n"
+                    "(set! (a 'next_think_tick) 1)\n"
+                    "(define (on-body-tick self inbox fired)\n"
+                    "  (set! (self 'vel_x) 512)\n"
+                    "  (emit-fx! 7 1024 0 0 1.5)\n"
+                    "  (send! b 99))\n",
+                    NULL);
+                Check(&test, ok, "script mealy setup eval");
+                trench_world_step(mw, NULL, 0, 1024);
+                Check(&test, mw->fx_count == 1 && mw->fx_queue[0].fx_type == 7, "stratum 2 emits fx");
+                /* Now b has inbox; redefine handler to attempt forbidden cross-row mutation of a! */
+                ok = TrenchScriptMealyEval(
+                    sm,
+                    "(define (on-body-tick self inbox fired)\n"
+                    "  (set! (a 'pos_x) 999999))\n",
+                    NULL);
+                Check(&test, ok, "script mealy row-isolation handler defined");
+                int32_t a_before = mw->bodies.col_pos_x[0] + 512; /* after stratum 1 vel_x=512 step */
+                trench_world_step(mw, NULL, 0, 1024);
+                Check(&test, mw->bodies.col_pos_x[0] == a_before,
+                      "stratum 2 row isolation refuses cross-entity mutation");
+                TrenchScriptMealyClose(sm);
+            }
+            free(mw);
+        }
+    }
     printf("GAMEPLAY TEST failures=%d\n", test.failures);
     return test.failures ? 1 : 0;
 }

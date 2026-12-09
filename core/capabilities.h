@@ -20,4 +20,8 @@ bool CoreCheckCapabilities(CoreRequirements requirements);
 bool CoreCheckGraphicsErrors(const char *where);
 /* GL_MAX_TEXTURE_SIZE of the current context: the widest texture it accepts, in texels. */
 int CoreMaxTextureSize(void);
+/* True when the active GPU prefers CPU SSE2 skinning over dynamic vertex uniform arrays (e.g. Intel
+   965GM / GMA X3100 Gen4 where dynamic uniform pull-constants stall vertex threads, or when forced
+   via TRENCH_CPU_SKINNING=1). Safe to call without an active GL context (returns env override/false). */
+bool CorePreferCpuSkinning(void);
 #endif

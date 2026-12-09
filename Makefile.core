@@ -30,8 +30,7 @@ SCRIPT_SRC_OBJ := $(patsubst gameplay/%.c,$(BUILD)/gameplay_%.o,$(SCRIPT_SRC))
 # before everything it depends on.
 SIM_CORE_OBJ := $(addprefix $(BUILD)/,file.o object.o node.o transform.o timer.o playback.o \
 	camera2d.o collision2d.o fps_camera.o iso_grid.o waypoints.o rig_file.o network.o net_clock.o \
-	net_sync.o net_session.o trench_schema_gen.o bin_assets.o mealy_tick.o store.o store_save.o \
-	store_net.o store_net_enet.o)
+	net_sync.o net_session.o trench_schema_gen.o bin_assets.o mealy_tick.o)
 SIM_OBJ := $(SIM_CORE_OBJ) $(ENET_OBJ)
 UI_OBJ := $(addprefix $(BUILD)/,ui.o ui_containers.o ui_deferred.o ui_layout.o ui_menu.o)
 AUDIO_OBJ := $(BUILD)/audio.o
@@ -172,7 +171,7 @@ $(BUILD)/headless_sim_test: $(BUILD)/headless_sim/main.o $(BUILD)/libtrench_sim.
 SDK ?= $(BUILD)/sdk
 PREFIX ?= $(HOME)/.local
 AUTHORING_HEADERS := $(addprefix core/,model_import.h file_dialog.h ui_browser.h sprite_bake.h uv_bake.h)
-SDK_HEADERS := $(filter-out core/ui_internal.h core/iso_wall_internal.h core/store_internal.h,$(wildcard core/*.h)) $(wildcard gameplay/*.h) \
+SDK_HEADERS := $(filter-out core/ui_internal.h core/iso_wall_internal.h,$(wildcard core/*.h)) $(wildcard gameplay/*.h) \
 	$(wildcard gameplay/script/*.h)
 RUNTIME_HEADERS := $(filter-out $(AUTHORING_HEADERS),$(filter core/%,$(SDK_HEADERS)))
 sdk: $(MODULE_LIBS) $(RLLIB) script-api gameplay/script/trench_schema_gen.scm

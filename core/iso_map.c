@@ -2091,19 +2091,21 @@ int IsoMapCollectRoofs(const IsoMap *m, const IsoTileset *t, Rectangle visible, 
                 end |= IsoMapRoofAt(m, n) < 0 || m->roofLevel[n.y * m->width + n.x] != level;
             }
             for (int r = 0; end && r < rises && r < 15 && count < capacity; r++)
+            {
+                float fillLift = (float)(level * ISO_MAP_BLOCK_HEIGHT + r * ISO_MAP_ROOF_RISE);
                 out[count++] = (IsoMapPiece){.kind = ISO_PIECE_ROOF, .hex = {2 * x, 2 * y + 1}, .order = 16 * level + r,
-                                             .ground = {centre.x, centre.y - (float)(level * ISO_MAP_BLOCK_HEIGHT +
-                                                                                       r * ISO_MAP_ROOF_RISE)},
+                                             .ground = {centre.x, centre.y - fillLift},
                                              .sheet = sheet, .frame = ISO_ROOF_FILL, .sliceFrom = -1e6f,
                                              .sliceTo = 1e6f, .tile = {x, y},
-                                             .baseHeight = (float)(level * ISO_MAP_BLOCK_HEIGHT),
+                                             .baseHeight = fillLift,
                                              .index = y * m->width + x};
+            }
             if (count >= capacity)
                 break;
             out[count++] = (IsoMapPiece){.kind = ISO_PIECE_ROOF, .hex = {2 * x, 2 * y + 1}, .order = 16 * level + 15,
                                          .ground = ground, .shadowAt = ground, .sheet = sheet, .frame = frame,
                                          .sliceFrom = -1e6f, .sliceTo = 1e6f, .tile = {x, y},
-                                         .baseHeight = (float)(level * ISO_MAP_BLOCK_HEIGHT),
+                                         .baseHeight = (float)(level * ISO_MAP_BLOCK_HEIGHT + rises * ISO_MAP_ROOF_RISE),
                                          .index = y * m->width + x};
         }
     qsort(out, (size_t)count, sizeof *out, RoofOrder);
@@ -2187,8 +2189,10 @@ Vector2 IsoScreenToTileUV(const IsoMap *map, Vector2 worldScreenPos)
     (void)map;
     Vector2 c = IsoMapTileCentre((IsoTile){0, 0});
     float px = worldScreenPos.x - c.x, py = worldScreenPos.y - c.y;
-    /* The inverse of the tile basis [(-48,+12),(+32,+24)], whose determinant is -1536. */
-    return (Vector2){(32.0f * py - 24.0f * px) / 1536.0f, (12.0f * px + 48.0f * py) / 1536.0f};
+    /* IsoMapTileCentre({0,0}) sits at Project(0.5, 0.5, 0) = (0, 0), whereas global (U, V) = (0, 0)
+       is Project(0, 0, 0) = (+8, -18). Adding +0.5f aligns continuous (U, V) with tile+u, tile+v. */
+    return (Vector2){(32.0f * py - 24.0f * px) / 1536.0f + 0.5f,
+                     (12.0f * px + 48.0f * py) / 1536.0f + 0.5f};
 }
 void IsoDepthPassBegin(const IsoMap *map)
 {
@@ -2365,12 +2369,15 @@ void IsoBlockDraw25D(const IsoMapPiece *p, Color tint)
         BlockWing(gx, gy, dx0, dx1, dy0, dy1, u0, u1, v0, v1, sTile, tint);
     rlSetTexture(0);
 }
-void IsoSpriteDraw25D(const IsoMap *map, const SpriteSheet *sheet, int frame, SpritePresentation p)
+void IsoSpriteDraw25DLifted(const IsoMap *map, const SpriteSheet *sheet, int frame, SpritePresentation p, float liftPx)
 {
     if (!sheet || !sheet->atlas.id)
         return;
-    Vector2 tuv = IsoScreenToTileUV(map, p.ground);
-    float s0 = 12.0f * tuv.x + 24.0f * tuv.y;
+    /* Unproject the true ground foot (before vertical screen lift) onto the ground plane, then add
+       +liftPx to the depth scalar S = 12*U + 24*V + H so lifted roofs sort above walls and floors. */
+    Vector2 foot = {p.ground.x, p.ground.y + liftPx};
+    Vector2 tuv = IsoScreenToTileUV(map, foot);
+    float s0 = 12.0f * tuv.x + 24.0f * tuv.y + liftPx;
     float scale = p.scale > 0 ? p.scale : 1.0f;
     float gx = roundf(p.ground.x), gy = roundf(p.ground.y);
     Vector2 corner = {gx - (float)sheet->meta.anchorX, gy - (float)sheet->meta.anchorY};
@@ -2395,8 +2402,6 @@ void IsoSpriteDraw25D(const IsoMap *map, const SpriteSheet *sheet, int frame, Sp
         v0 = v1;
         v1 = tmp;
     }
-    /* Upright and screen-locked: no foreshortening and no rotation, so a corner's depth is just the
-       ground scalar less its screen height. Any lift is already in p.ground. */
     float dx[4] = {dx0, dx1, dx1, dx0};
     float dy[4] = {dy0, dy0, dy1, dy1};
     Vector2 pos[4], uv[4];
@@ -2413,6 +2418,10 @@ void IsoSpriteDraw25D(const IsoMap *map, const SpriteSheet *sheet, int frame, Sp
     rlSetTexture(sheet->atlas.id);
     DepthQuadVertices(pos, z, uv, p.tint);
     rlSetTexture(0);
+}
+void IsoSpriteDraw25D(const IsoMap *map, const SpriteSheet *sheet, int frame, SpritePresentation p)
+{
+    IsoSpriteDraw25DLifted(map, sheet, frame, p, 0.0f);
 }
 void IsoMapPieceDraw25D(const IsoMap *map, const IsoMapPiece *piece, Color tint)
 {
@@ -2437,9 +2446,9 @@ void IsoMapPieceDraw25D(const IsoMap *map, const IsoMapPiece *piece, Color tint)
         IsoBlockDraw25D(piece, tint);
         return;
     }
-    /* Props and roofs: upright screen-locked quads. A roof's lift is already in its ground. */
+    /* Props and roofs: upright screen-locked quads, carrying baseHeight lift for roofs. */
     SpritePresentation p = SpritePresentationDefault();
     p.ground = piece->ground;
     p.tint = tint;
-    IsoSpriteDraw25D(map, piece->sheet, piece->frame, p);
+    IsoSpriteDraw25DLifted(map, piece->sheet, piece->frame, p, piece->baseHeight);
 }

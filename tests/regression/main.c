@@ -13,6 +13,9 @@
 #include "core/frame_uniforms.h"
 #include "core/iso_grid.h"
 #include "core/iso_map.h"
+#include "core/mesh_builder.h"
+#include "core/render_queue.h"
+#include "core/render_target.h"
 #include "core/sprite_bake.h"
 #include "core/network.h"
 #include "core/net_clock.h"
@@ -36,6 +39,7 @@
 #include "core/transform.h"
 #include "core/ui.h"
 #include "core/ui_containers.h"
+#include "core/ui_layout.h"
 #include "gameplay/runtime.h"
 #include "gameplay/script/script_s7.h"
 #include "gameplay/scene.h"
@@ -4222,6 +4226,368 @@ static void SourcePaletteChecks(void)
     Check(!memcmp(unchanged, tones, sizeof tones), "invalid palette sizes leave the input unchanged");
 }
 
+static void Phase5ArchitectureChecks(void)
+{
+    /* 1. 2.5D Oblique Hardware Depth Math & Pixel-Occlusion FBO Check */
+    {
+        IsoMap map = {0};
+        Check(IsoMapInit(&map, 4, 4, ""), "2.5D depth test map allocates");
+        Vector2 c00 = IsoMapTileCentre((IsoTile){0, 0});
+        Vector2 uv00 = IsoScreenToTileUV(&map, c00);
+        Check(fabsf(uv00.x - 0.5f) < 1e-4f && fabsf(uv00.y - 0.5f) < 1e-4f,
+              "IsoScreenToTileUV exact inverse at tile (0,0) centre");
+        Vector2 c35 = IsoMapTileCentre((IsoTile){3, 5});
+        Vector2 uv35 = IsoScreenToTileUV(&map, c35);
+        Check(fabsf(uv35.x - 3.5f) < 1e-4f && fabsf(uv35.y - 5.5f) < 1e-4f,
+              "IsoScreenToTileUV exact inverse at tile (3,5) centre");
+
+        float s1 = IsoDepthScalar(1.0f, 1.0f, 0.0f);
+        float s2 = IsoDepthScalar(3.0f, 4.0f, 96.0f);
+        Check(fabsf((s2 - s1) - 192.0f) < 1e-4f,
+              "sightline nullspace step (U+2, V+3, H+96) increases IsoDepthScalar by +192");
+        float z1 = IsoDepthEyeZ(s1);
+        float z2 = IsoDepthEyeZ(s2);
+        Check(z2 > z1 && z2 <= 0.0f && z1 >= -1.0f,
+              "sightline nullspace step produces strictly closer IsoDepthEyeZ nearer 0.0f");
+
+        RenderTexture2D rt = {0};
+        Check(MakeRT(&rt, 320, 240, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, true),
+              "MakeRT creates a depth-attached render target for 2.5D occlusion");
+        if (rt.id)
+        {
+            const Color pureBlue = {0, 0, 255, 255};
+            const Color pureRed = {255, 0, 0, 255};
+            const Color pureGreen = {0, 255, 0, 255};
+            Image blockImg = GenImageColor(96, 96, pureBlue);
+            Image actorImg = GenImageColor(48, 64, pureRed);
+            Image roofImg = GenImageColor(64, 64, pureGreen);
+            Texture2D blockTex = LoadTextureFromImage(blockImg);
+            Texture2D actorTex = LoadTextureFromImage(actorImg);
+            Texture2D roofTex = LoadTextureFromImage(roofImg);
+            UnloadImage(blockImg);
+            UnloadImage(actorImg);
+            UnloadImage(roofImg);
+
+            SpriteSheet blockSheet = {
+                .atlas = blockTex,
+                .meta = {.cellWidth = 96,
+                         .cellHeight = 96,
+                         .columns = 1,
+                         .rows = 1,
+                         .frameCount = 1,
+                         .fps = 1.0f,
+                         .loop = false,
+                         .anchorX = 48,
+                         .anchorY = 64},
+            };
+            SpriteSheet actorSheet = {
+                .atlas = actorTex,
+                .meta = {.cellWidth = 48,
+                         .cellHeight = 64,
+                         .columns = 1,
+                         .rows = 1,
+                         .frameCount = 1,
+                         .fps = 1.0f,
+                         .loop = false,
+                         .anchorX = 24,
+                         .anchorY = 60},
+            };
+            SpriteSheet roofSheet = {
+                .atlas = roofTex,
+                .meta = {.cellWidth = 64,
+                         .cellHeight = 64,
+                         .columns = 1,
+                         .rows = 1,
+                         .frameCount = 1,
+                         .fps = 1.0f,
+                         .loop = false,
+                         .anchorX = 48,
+                         .anchorY = 32},
+            };
+
+            Vector2 centre00 = IsoMapTileCentre((IsoTile){0, 0});
+            Vector2 centre11 = IsoMapTileCentre((IsoTile){1, 1});
+            Vector2 centre22 = IsoMapTileCentre((IsoTile){2, 2});
+
+            IsoMapPiece blockPiece = {
+                .kind = ISO_PIECE_BLOCK,
+                .ground = centre11,
+                .sheet = &blockSheet,
+                .frame = 0,
+                .sliceFrom = -1e6f,
+                .sliceTo = 1e6f,
+                .tile = {1, 1},
+                .baseHeight = 0.0f,
+            };
+            SpritePresentation roofP = SpritePresentationDefault();
+            roofP.ground = (Vector2){centre11.x, centre11.y - 72.0f};
+            roofP.tint = pureGreen;
+            SpritePresentation actor0P = SpritePresentationDefault();
+            actor0P.ground = centre00;
+            actor0P.tint = pureRed;
+            SpritePresentation actor2P = SpritePresentationDefault();
+            actor2P.ground = centre22;
+            actor2P.tint = pureRed;
+
+            Camera2D cam = {.offset = {160.0f, 120.0f}, .target = {0.0f, 0.0f}, .zoom = 1.0f};
+            BeginTextureMode(rt);
+            ClearBackground(BLACK);
+            BeginMode2D(cam);
+            IsoDepthPassBegin(&map);
+            /* Submit the lifted roof BEFORE the block to prove hardware depth resolves occlusion. */
+            IsoSpriteDraw25DLifted(&map, &roofSheet, 0, roofP, 72.0f);
+            IsoBlockDraw25D(&blockPiece, pureBlue);
+            IsoSpriteDraw25D(&map, &actorSheet, 0, actor0P);
+            IsoSpriteDraw25D(&map, &actorSheet, 0, actor2P);
+            IsoDepthPassEnd();
+            EndMode2D();
+            EndTextureMode();
+
+            /* (-66, -10) -> screen (94, 110): roof (S=106) overlaps block left wing (S=91) */
+            Check(Same(Pixel(rt, 160 - 66, 120 - 10), pureGreen),
+                  "hardware depth sorts lifted roof IN FRONT of block despite out-of-order submission");
+            /* (-4, +4) -> screen (156, 124): block (S=114) occludes tile (0,0) actor (S=20) */
+            Check(Same(Pixel(rt, 160 - 4, 120 + 4), pureBlue),
+                  "hardware depth sorts tile (0,0) actor BEHIND block");
+            /* (+4, -30) -> screen (164, 90): unoccluded upper portion of tile (0,0) actor */
+            Check(Same(Pixel(rt, 160 + 4, 120 - 30), pureRed),
+                  "tile (0,0) actor renders outside block silhouette");
+            /* (-40, +42) -> screen (120, 162): tile (2,2) actor (S=126) occludes block (S=78) */
+            Check(Same(Pixel(rt, 160 - 40, 120 + 42), pureRed),
+                  "hardware depth sorts tile (2,2) actor IN FRONT of block");
+
+            IsoDepthShutdown();
+            UnloadTexture(blockTex);
+            UnloadTexture(actorTex);
+            UnloadTexture(roofTex);
+            CoreUnloadRT(&rt);
+        }
+        IsoMapFree(&map);
+    }
+
+    /* 2. 64-Bit Radix-Sorted Render Queue & uint16_t Indexed Mesh Builder Check */
+    {
+        MB mb;
+        Check(MBInit(&mb, 8), "MBInit initializes quad mesh builder");
+        const Vector3 qpos[4] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}};
+        const Vector2 quv[4] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
+        Check(EmitQuadN(&mb, qpos, (Vector3){0, 0, 1}, quv), "EmitQuadN emits quad vertices");
+        Mesh mesh = {0};
+        Check(MBMesh(&mb, &mesh), "MBMesh builds and uploads indexed quad mesh");
+        Check(mesh.vertexCount == 4 && mesh.triangleCount == 2 && mesh.indices != NULL,
+              "MBMesh deduplicates quads into 4 vertices and 6 uint16 indices");
+        MBFree(&mb);
+
+        MB mb2;
+        Check(MBInit(&mb2, 8) && EmitQuadN(&mb2, qpos, (Vector3){0, 0, 1}, quv),
+              "second quad mesh builder emits quad");
+        Mesh mesh2 = {0};
+        Check(MBMesh(&mb2, &mesh2), "second MBMesh builds");
+        MBFree(&mb2);
+
+        const Mesh *loMesh = (mesh.vboId && mesh2.vboId && mesh.vboId[0] <= mesh2.vboId[0]) ? &mesh : &mesh2;
+        const Mesh *hiMesh = (loMesh == &mesh) ? &mesh2 : &mesh;
+        if (loMesh->vboId && hiMesh->vboId && loMesh->vboId[0] == hiMesh->vboId[0])
+            Check(false, "distinct MBMesh instances hold distinct VBO IDs");
+
+        Material baseMat = LoadMaterialDefault();
+        MaterialMap mapA = baseMat.maps ? baseMat.maps[MATERIAL_MAP_DIFFUSE] : (MaterialMap){0};
+        MaterialMap mapB = mapA;
+        MaterialMap mapC = mapA;
+        mapA.texture.id = 10u;
+        mapB.texture.id = 20u;
+        mapC.texture.id = 1u;
+
+        Material matS10T10 = baseMat;
+        matS10T10.shader.id = 10u;
+        matS10T10.maps = &mapA;
+        Material matS10T20 = baseMat;
+        matS10T20.shader.id = 10u;
+        matS10T20.maps = &mapB;
+        Material matS20T1 = baseMat;
+        matS20T1.shader.id = 20u;
+        matS20T1.maps = &mapC;
+
+        TrenchRenderQueue rq;
+        Check(TrenchRenderQueueInit(&rq, 8), "TrenchRenderQueueInit allocates queue");
+        Matrix id = MatrixIdentity();
+        /* Tag each submission in tint.r (1..7) to check radix-sorted order cleanly. */
+        Check(TrenchRenderQueueSubmit(&rq, TRENCH_PASS_WORLD_OPAQUE, 0, loMesh, matS10T10, id,
+                                      (Color){7, 255, 255, 128}, 10.0f, 100.0f) && /* trans near */
+                  TrenchRenderQueueSubmit(&rq, TRENCH_PASS_WORLD_OPAQUE, 0, loMesh, matS20T1, id,
+                                          (Color){5, 255, 255, 255}, 5.0f, 100.0f) && /* shader 20 */
+                  TrenchRenderQueueSubmit(&rq, TRENCH_PASS_WORLD_OPAQUE, 0, loMesh, matS10T20, id,
+                                          (Color){4, 255, 255, 255}, 5.0f, 100.0f) && /* shader 10, tex 20 */
+                  TrenchRenderQueueSubmit(&rq, TRENCH_PASS_WORLD_OPAQUE, 0, hiMesh, matS10T10, id,
+                                          (Color){3, 255, 255, 255}, 5.0f, 100.0f) && /* shader 10, tex 10, hiMesh */
+                  TrenchRenderQueueSubmit(&rq, TRENCH_PASS_WORLD_OPAQUE, 0, loMesh, matS10T10, id,
+                                          (Color){2, 255, 255, 255}, 80.0f, 100.0f) && /* opaque far */
+                  TrenchRenderQueueSubmit(&rq, TRENCH_PASS_WORLD_OPAQUE, 0, loMesh, matS10T10, id,
+                                          (Color){1, 255, 255, 255}, 20.0f, 100.0f) && /* opaque near */
+                  TrenchRenderQueueSubmit(&rq, TRENCH_PASS_WORLD_OPAQUE, 0, hiMesh, matS20T1, id,
+                                          (Color){6, 255, 255, 128}, 90.0f, 100.0f), /* trans far */
+              "TrenchRenderQueueSubmit enqueues opaque and translucent draws");
+
+        TrenchRenderQueueSort(&rq);
+        bool orderOk = (rq.count == 7u);
+        for (size_t i = 0; i < rq.count && orderOk; i++)
+        {
+            if (rq.cmds[i].tint.r != (unsigned char)(i + 1u))
+                orderOk = false;
+            if (i + 1u < rq.count && rq.cmds[i].sort_key > rq.cmds[i + 1u].sort_key)
+                orderOk = false;
+        }
+        Check(orderOk,
+              "TrenchRenderQueue radix sort orders opaque state-first (shader->tex->mesh->depth) and translucent back-to-front");
+
+        TrenchRenderQueueFree(&rq);
+        UnloadMaterial(baseMat);
+        UnloadMesh(mesh);
+        UnloadMesh(mesh2);
+    }
+
+    /* 3. CPU SSE2 Skinning & No-Double-Skinning Guard Check */
+    {
+        float verts[6] = {1.0f, 2.0f, 3.0f, -2.0f, 0.5f, 4.0f};
+        float norms[6] = {0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+        unsigned char boneIds[8] = {0, 1, 0, 0, 0, 1, 0, 0};
+        float boneWeights[8] = {0.5f, 0.5f, 0.0f, 0.0f, 0.5f, 0.5f, 0.0f, 0.0f};
+        Mesh cpuMesh = {
+            .vertexCount = 2,
+            .triangleCount = 0,
+            .vertices = verts,
+            .normals = norms,
+            .boneIds = boneIds,
+            .boneWeights = boneWeights,
+            .boneCount = 2,
+        };
+        Matrix boneMats[2] = {
+            MatrixMultiply(MatrixRotateXYZ((Vector3){0.3f, -0.4f, 0.2f}), MatrixTranslate(1.5f, -2.0f, 3.0f)),
+            MatrixMultiply(MatrixRotateXYZ((Vector3){-0.2f, 0.5f, -0.3f}), MatrixTranslate(-0.5f, 4.0f, -1.0f)),
+        };
+        ActorSkinMeshCpu(&cpuMesh, boneMats, 2);
+        Check(cpuMesh.animVertices != NULL && cpuMesh.animNormals != NULL,
+              "ActorSkinMeshCpu allocates animVertices and animNormals");
+        bool posOk = cpuMesh.animVertices != NULL;
+        bool nrmOk = cpuMesh.animNormals != NULL;
+        for (int v = 0; v < 2 && posOk && nrmOk; v++)
+        {
+            Vector3 p = {verts[v * 3 + 0], verts[v * 3 + 1], verts[v * 3 + 2]};
+            Vector3 p0 = Vector3Transform(p, boneMats[0]);
+            Vector3 p1 = Vector3Transform(p, boneMats[1]);
+            Vector3 expectP = Vector3Scale(Vector3Add(p0, p1), 0.5f);
+            Vector3 gotP = {cpuMesh.animVertices[v * 3 + 0], cpuMesh.animVertices[v * 3 + 1],
+                            cpuMesh.animVertices[v * 3 + 2]};
+            if (Vector3Distance(gotP, expectP) >= 1e-5f)
+                posOk = false;
+
+            Matrix r0 = boneMats[0];
+            r0.m12 = r0.m13 = r0.m14 = 0.0f;
+            Matrix r1 = boneMats[1];
+            r1.m12 = r1.m13 = r1.m14 = 0.0f;
+            Vector3 n = {norms[v * 3 + 0], norms[v * 3 + 1], norms[v * 3 + 2]};
+            Vector3 expectN = Vector3Scale(Vector3Add(Vector3Transform(n, r0), Vector3Transform(n, r1)), 0.5f);
+            Vector3 gotN = {cpuMesh.animNormals[v * 3 + 0], cpuMesh.animNormals[v * 3 + 1],
+                            cpuMesh.animNormals[v * 3 + 2]};
+            if (Vector3Distance(gotN, expectN) >= 1e-5f)
+                nrmOk = false;
+        }
+        Check(posOk && nrmOk,
+              "ActorSkinMeshCpu matches exact 0.5 * M0 * v + 0.5 * M1 * v within 1e-5f");
+        MemFree(cpuMesh.animVertices);
+        MemFree(cpuMesh.animNormals);
+
+        /* Verify ActorUploadPose no-double-skinning guard resets boneMatrices to Identity. */
+        BoneInfo bones[2] = {
+            {.name = "root", .parent = -1},
+            {.name = "child", .parent = 0},
+        };
+        Transform bindPose[2] = {
+            {.translation = {0, 0, 0}, .rotation = QuaternionIdentity(), .scale = {1, 1, 1}},
+            {.translation = {0, 1, 0}, .rotation = QuaternionIdentity(), .scale = {1, 1, 1}},
+        };
+        Transform animFrame[2] = {
+            {.translation = {2, 0, 0}, .rotation = QuaternionFromEuler(0.1f, 0.2f, 0.0f), .scale = {1, 1, 1}},
+            {.translation = {2, 1.5f, 0}, .rotation = QuaternionFromEuler(0.0f, -0.3f, 0.2f), .scale = {1, 1, 1}},
+        };
+        Transform *framePoses[1] = {animFrame};
+        ModelAnimation anim = {
+            .boneCount = 2,
+            .frameCount = 1,
+            .bones = bones,
+            .framePoses = framePoses,
+        };
+        float triVerts[9] = {1, 2, 3, 0, 1, 0, -1, 0, 2};
+        unsigned char triIds[12] = {0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0};
+        float triWeights[12] = {0.5f, 0.5f, 0, 0, 0.5f, 0.5f, 0, 0, 0.5f, 0.5f, 0, 0};
+        Matrix meshBoneMats[2] = {boneMats[0], boneMats[1]};
+        Mesh riggedMesh = {
+            .vertexCount = 3,
+            .triangleCount = 1,
+            .vertices = triVerts,
+            .boneIds = triIds,
+            .boneWeights = triWeights,
+            .boneMatrices = meshBoneMats,
+            .boneCount = 2,
+        };
+        Material riggedMat = LoadMaterialDefault();
+        int meshMatIdx = 0;
+        Model riggedModel = {
+            .transform = MatrixIdentity(),
+            .meshCount = 1,
+            .materialCount = 1,
+            .meshes = &riggedMesh,
+            .materials = &riggedMat,
+            .meshMaterial = &meshMatIdx,
+            .boneCount = 2,
+            .bones = bones,
+            .bindPose = bindPose,
+        };
+        ActorClip clip = {.animation = &anim, .fps = 30.0f};
+        Actor actor;
+        Check(ActorInit(&actor, &riggedModel, &clip, 1), "ActorInit accepts 2-bone CPU-skinned model");
+        ActorSetCpuSkinning(&actor, true);
+        ActorUploadPose(&actor, 1.0f);
+        Matrix ident = MatrixIdentity();
+        bool guardOk = (memcmp(&meshBoneMats[0], &ident, sizeof ident) == 0) &&
+                       (memcmp(&meshBoneMats[1], &ident, sizeof ident) == 0);
+        Check(guardOk, "CPU skinning resets mesh boneMatrices to identity to prevent double-skinning");
+        Vector3 v0 = {triVerts[0], triVerts[1], triVerts[2]};
+        Vector3 expect0 = Vector3Scale(
+            Vector3Add(Vector3Transform(v0, actor.matrices[0]), Vector3Transform(v0, actor.matrices[1])), 0.5f);
+        Vector3 got0 = riggedMesh.animVertices
+                           ? (Vector3){riggedMesh.animVertices[0], riggedMesh.animVertices[1], riggedMesh.animVertices[2]}
+                           : (Vector3){0};
+        Check(riggedMesh.animVertices != NULL && Vector3Distance(got0, expect0) < 1e-5f,
+              "ActorUploadPose skins vertices on CPU matching 0.5*M0*v + 0.5*M1*v");
+        MemFree(riggedMesh.animVertices);
+        UnloadMaterial(riggedMat);
+    }
+
+    /* 4. Single-Texture .font_c UI & Reverse Z-Order UiBox Hit-Testing Check */
+    {
+        UiContext p5ui = {0};
+        Check(UiInit(&p5ui, UiThemeDefault()),
+              "UiInit initializes with UiThemeDefault (.font_c)");
+        Check(p5ui.theme.font.texture.id != 0 && p5ui.theme.font.glyphCount > 0,
+              "UiThemeDefault loads .font_c atlas texture and glyphs");
+        BeginTextureMode(scratch);
+        EngineInput in = Mouse(50, 50, false, false, false);
+        UiBeginFrame(&p5ui, &in, (UiRect){0, 0, 320, 240});
+        UiBox *topBox = UiBoxPush(&p5ui, 102u, (UiRect){10, 10, 100, 100}, 5, true);
+        UiBoxPop(&p5ui);
+        UiBox *bottomBox = UiBoxPush(&p5ui, 101u, (UiRect){10, 10, 100, 100}, 0, true);
+        UiBoxPop(&p5ui);
+        Check(topBox != NULL && bottomBox != NULL, "UiBoxPush allocates overlapping UI boxes");
+        Check(UiBoxHit(&p5ui, topBox) && !UiBoxHit(&p5ui, bottomBox),
+              "reverse Z-order UiBox hit-testing picks highest z_layer");
+        Check(UiBoxHoveredId(&p5ui) == 102u, "UiBoxHoveredId returns highest z_layer id");
+        UiEndFrame(&p5ui);
+        EndTextureMode();
+        UiFree(&p5ui);
+    }
+}
+
 int main(int argc, char **argv)
 {
     SetTraceLogLevel(LOG_WARNING);
@@ -4279,6 +4645,7 @@ int main(int argc, char **argv)
     AudioChecks();
     FpsControllerChecks();
     RigFileChecks();
+    Phase5ArchitectureChecks();
     UnloadRenderTexture(scratch);
     UiFree(&ui);
     CloseWindow();

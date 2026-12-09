@@ -39,7 +39,7 @@ typedef struct Actor
     Quaternion corrections[CORE_BONE_CAPACITY];
     ActorAim aim;
     float lookYaw, lookPitch, targetYaw, targetPitch, previousYaw, previousPitch;
-    bool cpuSkinning;
+    bool cpuSkinning, cpuStreamed;
 } Actor;
 /* Borrows model, clips and aim joint storage. Each Actor owns its playback/pose state. */
 bool ActorInit(Actor *a, Model *model, const ActorClip *clips, int clipCount);

@@ -421,8 +421,12 @@ int IsoMapCollectPieces25D(const IsoMap *map, const IsoTileset *tileset, Rectang
    each vertex carrying the exact sightline depth of the face it pictures. */
 void IsoBlockDraw25D(const IsoMapPiece *piece, Color tint);
 /* An upright, screen-locked actor/prop/roof quad: zero foreshortening, per-corner depth from the
-   ground position, so it intersects V-creased blocks and 3D walls exactly per pixel. */
+   ground position, so it intersects V-creased blocks and 3D walls exactly per pixel. `liftPx` gives
+   any height already subtracted from `presentation.ground.y` (0 for ground-level actors/props,
+   positive for lifted roofs) so the foot unprojects on the ground plane and +liftPx is added to S. */
 void IsoSpriteDraw25D(const IsoMap *map, const SpriteSheet *sheet, int frame, SpritePresentation presentation);
+void IsoSpriteDraw25DLifted(const IsoMap *map, const SpriteSheet *sheet, int frame, SpritePresentation presentation,
+                            float liftPx);
 /* Dispatches a collected piece to the right 2.5D primitive. */
 void IsoMapPieceDraw25D(const IsoMap *map, const IsoMapPiece *piece, Color tint);
 

@@ -1,0 +1,1196 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+#include "script_mealy.h"
+
+#include "core/file.h"
+#include "core/mealy_tick.h"
+#include "core/trench_schema_gen.h"
+#include "s7.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* The s7 frontend over TrenchWorld. Handles are packed straight into the c_object's value
+   pointer -- no heap allocation per wrapper and nothing to free when one is collected. Field
+   names are interned once at open, so a read or write matches a column by symbol pointer
+   equality, never by strcmp. The instance itself is recovered from a rootlet c-pointer binding,
+   so every trampoline finds its own world with zero process-global state. */
+
+/* One kind's columns: the generated metadata, an interned symbol per field, and the kind a
+   HANDLE-typed field points at (resolved once at open, not per access). */
+typedef struct MealyKindSchema {
+    const TrenchFieldMeta *fields;
+    uint32_t count;
+    s7_pointer syms[TRENCH_BODY_FIELD_COUNT];
+    uint32_t handle_target[TRENCH_BODY_FIELD_COUNT];
+} MealyKindSchema;
+
+struct TrenchScriptMealy {
+    s7_scheme *sc;
+    TrenchWorld *world;
+    /* Non-NULL only while a Stratum 2 body handler runs: set! is then row-isolated. */
+    TrenchRowCtx *active_ctx;
+    /* Instance-scoped error state: a caught raise sets this, and the caller that began the
+       work reads it back. */
+    bool raised;
+    s7_int handleTag;
+    /* The environment game scripts define into and callbacks resolve against; a sublet of the
+       rootlet, swapped wholesale on a successful reload. */
+    s7_pointer gameEnv;
+    s7_int gameEnvLoc;
+    /* One protection holding every cached symbol and procedure, for the interpreter's life. */
+    s7_int cacheLoc;
+    s7_pointer errorSym;
+    s7_pointer instanceSym;   /* *trench-mealy-instance* */
+    s7_pointer onBodyTickSym; /* on-body-tick */
+    s7_pointer parentSym;     /* parent */
+    s7_pointer bodySym;
+    s7_pointer renderableSym;
+    s7_pointer isoActorSym;
+    s7_pointer invokeProc; /* trench-invoke */
+    s7_pointer loadProc;   /* trench-load */
+    s7_pointer readProc;   /* trench-read */
+    s7_pointer evalProc;   /* trench-eval */
+    MealyKindSchema bodySchema;
+    MealyKindSchema renderableSchema;
+    MealyKindSchema isoActorSchema;
+};
+
+/* ---- instance recovery ---------------------------------------------------------------------- */
+/* The instance pointer lives in the rootlet as a c-pointer, so a trampoline holding only the
+   interpreter recovers its own TrenchScriptMealy -- two worlds, two interpreters, no globals. */
+static TrenchScriptMealy *MealyOf(s7_scheme *sc)
+{
+    s7_pointer p = s7_let_ref(sc, s7_rootlet(sc), s7_make_symbol(sc, "*trench-mealy-instance*"));
+    if (s7_is_c_pointer(p))
+        return (TrenchScriptMealy *)s7_c_pointer(p);
+    return NULL;
+}
+
+static s7_pointer NoInstance(s7_scheme *sc)
+{
+    return s7_error(sc, s7_make_symbol(sc, "trench-error"),
+                    s7_list(sc, 1, s7_make_string(sc, "no TrenchScriptMealy instance is bound to this interpreter")));
+}
+
+static s7_pointer MealyError(s7_scheme *sc, TrenchScriptMealy *sm, const char *msg)
+{
+    return s7_error(sc, sm->errorSym, s7_list(sc, 1, s7_make_string(sc, msg)));
+}
+
+/* ---- packed handles ------------------------------------------------------------------------- */
+/* On a 64-bit target the whole [kind | handle] pair fits the value pointer. On a 32-bit target
+   it packs as [kind:3 | gen:12 | slot:17]; every table's capacity (<= 1024) fits 17 slot bits,
+   and kind >= 1 keeps the packed value non-null. */
+#if UINTPTR_MAX >= UINT64_MAX
+static void *PackHandle(uint32_t kind, uint32_t handle)
+{
+    return (void *)(uintptr_t)(((uint64_t)kind << 32) | (uint64_t)handle);
+}
+#else
+static void *PackHandle(uint32_t kind, uint32_t handle)
+{
+    uint32_t v = ((kind & 7u) << 29) |
+                 ((trench_handle_gen(handle) & 0x0FFFu) << 17) |
+                 (trench_handle_slot(handle) & 0x1FFFFu);
+    return (void *)(uintptr_t)v;
+}
+#endif
+
+static bool UnpackHandle(s7_pointer p, s7_int tag, uint32_t *kind, uint32_t *handle)
+{
+    if (!s7_is_c_object(p) || s7_c_object_type(p) != tag)
+        return false;
+    uint64_t v = (uint64_t)(uintptr_t)s7_c_object_value(p);
+#if UINTPTR_MAX >= UINT64_MAX
+    *kind = (uint32_t)(v >> 32);
+    *handle = (uint32_t)(v & UINT64_C(0xFFFFFFFF));
+#else
+    uint32_t v32 = (uint32_t)v;
+    *kind = v32 >> 29;
+    *handle = trench_handle_pack((uint16_t)((v32 >> 17) & 0x0FFFu), v32 & 0x1FFFFu);
+#endif
+    return *kind != 0u;
+}
+
+static s7_pointer MakeHandle(s7_scheme *sc, TrenchScriptMealy *sm, uint32_t kind, uint32_t handle)
+{
+    if (handle == TRENCH_HANDLE_NIL)
+        return s7_f(sc);
+    /* The default c_type free is a no-op: the value is a packed handle, not a heap pointer. */
+    return s7_make_c_object(sc, sm->handleTag, PackHandle(kind, handle));
+}
+
+static const char *KindName(uint32_t kind)
+{
+    switch (kind)
+    {
+        case TRENCH_BODY_KIND_ID: return "body";
+        case TRENCH_RENDERABLE_KIND_ID: return "renderable";
+        case TRENCH_ISO_ACTOR_KIND_ID: return "iso_actor";
+        default: return "unknown";
+    }
+}
+
+static bool HandleAlive(const TrenchWorld *w, uint32_t kind, uint32_t handle)
+{
+    switch (kind)
+    {
+        case TRENCH_BODY_KIND_ID: return trench_body_alive(&w->bodies, handle);
+        case TRENCH_RENDERABLE_KIND_ID: return trench_renderable_alive(&w->renderables, handle);
+        case TRENCH_ISO_ACTOR_KIND_ID: return trench_iso_actor_alive(&w->iso_actors, handle);
+        default: return false;
+    }
+}
+
+static void *TableOf(TrenchWorld *w, uint32_t kind)
+{
+    switch (kind)
+    {
+        case TRENCH_BODY_KIND_ID: return &w->bodies;
+        case TRENCH_RENDERABLE_KIND_ID: return &w->renderables;
+        case TRENCH_ISO_ACTOR_KIND_ID: return &w->iso_actors;
+        default: return NULL;
+    }
+}
+
+static const MealyKindSchema *SchemaOf(TrenchScriptMealy *sm, uint32_t kind)
+{
+    switch (kind)
+    {
+        case TRENCH_BODY_KIND_ID: return &sm->bodySchema;
+        case TRENCH_RENDERABLE_KIND_ID: return &sm->renderableSchema;
+        case TRENCH_ISO_ACTOR_KIND_ID: return &sm->isoActorSchema;
+        default: return NULL;
+    }
+}
+
+/* ---- interned field lookup ------------------------------------------------------------------ */
+static uint32_t KindFromName(const char *name)
+{
+    if (!name)
+        return 0u;
+    if (strcmp(name, "body") == 0)
+        return TRENCH_BODY_KIND_ID;
+    if (strcmp(name, "renderable") == 0)
+        return TRENCH_RENDERABLE_KIND_ID;
+    if (strcmp(name, "iso_actor") == 0)
+        return TRENCH_ISO_ACTOR_KIND_ID;
+    return 0u;
+}
+
+static void InitSchema(s7_scheme *sc, MealyKindSchema *ks, const TrenchFieldMeta *fields, uint32_t count)
+{
+    ks->fields = fields;
+    ks->count = count;
+    for (uint32_t i = 0u; i < count; ++i)
+    {
+        ks->syms[i] = s7_make_symbol(sc, fields[i].name);
+        ks->handle_target[i] = (fields[i].type == TRENCH_FIELD_HANDLE) ? KindFromName(fields[i].target_kind) : 0u;
+    }
+}
+
+/* A field name as a symbol (a string is interned to the same cell). Matching below is pointer
+   equality against the cached symbols: zero strcmp calls on the access path. */
+static s7_pointer FieldSym(s7_scheme *sc, s7_pointer p)
+{
+    if (s7_is_symbol(p))
+        return p;
+    if (s7_is_string(p))
+        return s7_make_symbol(sc, s7_string(p));
+    return NULL;
+}
+
+static const TrenchFieldMeta *FindField(const MealyKindSchema *ks, s7_pointer sym, uint32_t *idx)
+{
+    for (uint32_t i = 0u; i < ks->count; ++i)
+        if (ks->syms[i] == sym)
+        {
+            *idx = i;
+            return &ks->fields[i];
+        }
+    return NULL;
+}
+
+/* ---- value conversion ----------------------------------------------------------------------- */
+static bool ToI32(s7_scheme *sc, s7_pointer p, int32_t *out)
+{
+    (void)sc;
+    if (s7_is_integer(p))
+    {
+        /* Reinterpret the low 32 bits: a bit pattern like #xffffffff is the two's-complement
+           value the column means, not an out-of-range double cast. */
+        uint32_t u = (uint32_t)(uint64_t)s7_integer(p);
+        memcpy(out, &u, sizeof *out);
+        return true;
+    }
+    if (s7_is_real(p))
+    {
+        double d = s7_real(p);
+        if (d >= 2147483647.0)
+            *out = INT32_MAX;
+        else if (d <= -2147483648.0)
+            *out = INT32_MIN;
+        else
+            *out = (int32_t)d;
+        return true;
+    }
+    return false;
+}
+
+static bool ToU32(s7_scheme *sc, s7_pointer p, uint32_t *out)
+{
+    (void)sc;
+    if (s7_is_integer(p))
+    {
+        *out = (uint32_t)(uint64_t)s7_integer(p);
+        return true;
+    }
+    if (s7_is_real(p))
+    {
+        double d = s7_real(p);
+        if (d <= 0.0)
+            *out = 0u;
+        else if (d >= 4294967295.0)
+            *out = UINT32_MAX;
+        else
+            *out = (uint32_t)d;
+        return true;
+    }
+    return false;
+}
+
+static bool ToF32(s7_scheme *sc, s7_pointer p, float *out)
+{
+    (void)sc;
+    if (s7_is_integer(p))
+    {
+        *out = (float)s7_integer(p);
+        return true;
+    }
+    if (s7_is_real(p))
+    {
+        *out = (float)s7_real(p);
+        return true;
+    }
+    return false;
+}
+
+/* A fixed-length numeric tuple is a list or a vector, whichever the script finds natural. */
+static bool NumberList(s7_scheme *sc, s7_pointer p, double *out, int wanted)
+{
+    if (s7_is_vector(p) && s7_vector_length(p) == wanted)
+    {
+        for (int i = 0; i < wanted; i++)
+        {
+            s7_pointer e = s7_vector_ref(sc, p, i);
+            if (s7_is_integer(e))
+                out[i] = (double)s7_integer(e);
+            else if (s7_is_real(e))
+                out[i] = s7_real(e);
+            else
+                return false;
+        }
+        return true;
+    }
+    if (!s7_is_list(sc, p) || s7_list_length(sc, p) != wanted)
+        return false;
+    for (int i = 0; i < wanted; i++)
+    {
+        s7_pointer e = s7_list_ref(sc, p, i);
+        if (s7_is_integer(e))
+            out[i] = (double)s7_integer(e);
+        else if (s7_is_real(e))
+            out[i] = s7_real(e);
+        else
+            return false;
+    }
+    return true;
+}
+
+static uint8_t Clamp255(double d)
+{
+    if (d <= 0.0)
+        return 0u;
+    if (d >= 255.0)
+        return 255u;
+    return (uint8_t)d;
+}
+
+/* #f is the nil handle; otherwise a trench-handle of the kind the field points at. */
+static bool ToHandleArg(s7_scheme *sc, TrenchScriptMealy *sm, s7_pointer p, uint32_t want_kind, uint32_t *out)
+{
+    if (p == s7_f(sc))
+    {
+        *out = TRENCH_HANDLE_NIL;
+        return true;
+    }
+    uint32_t kind, handle;
+    if (!UnpackHandle(p, sm->handleTag, &kind, &handle))
+        return false;
+    if (want_kind != 0u && kind != want_kind)
+        return false;
+    *out = handle;
+    return true;
+}
+
+/* ---- the handle protocol -------------------------------------------------------------------- */
+/* (h 'field): read the column through the generated offset/elem_size metadata. */
+static s7_pointer HandleRef(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    uint32_t kind, handle;
+    if (!UnpackHandle(s7_car(args), sm->handleTag, &kind, &handle))
+        return s7_wrong_type_arg_error(sc, "trench-handle", 1, s7_car(args), "a trench handle");
+    if (!HandleAlive(sm->world, kind, handle))
+        return MealyError(sc, sm, "handle: that handle no longer exists");
+    if (s7_list_length(sc, args) != 2)
+        return MealyError(sc, sm, "handle: say which field to read");
+    s7_pointer sym = FieldSym(sc, s7_cadr(args));
+    if (!sym)
+        return s7_wrong_type_arg_error(sc, "trench-handle", 2, s7_cadr(args), "a field name symbol");
+    const MealyKindSchema *ks = SchemaOf(sm, kind);
+    uint32_t idx = 0u;
+    const TrenchFieldMeta *meta = ks ? FindField(ks, sym, &idx) : NULL;
+    if (!meta)
+        return MealyError(sc, sm, "handle: no such field on this kind");
+    uint32_t slot = trench_handle_slot(handle);
+    const char *base = (const char *)TableOf(sm->world, kind);
+    const void *cell = base + meta->offset + (size_t)slot * meta->elem_size;
+    switch (meta->type)
+    {
+        case TRENCH_FIELD_BOOL:
+            return s7_make_boolean(sc, *(const bool *)cell);
+        case TRENCH_FIELD_I32:
+        case TRENCH_FIELD_Q10_COORD:
+            return s7_make_integer(sc, *(const int32_t *)cell);
+        case TRENCH_FIELD_U32:
+            return s7_make_integer(sc, (s7_int)(*(const uint32_t *)cell));
+        case TRENCH_FIELD_F32:
+            return s7_make_real(sc, *(const float *)cell);
+        case TRENCH_FIELD_HANDLE:
+            return MakeHandle(sc, sm, ks->handle_target[idx], *(const uint32_t *)cell);
+        case TRENCH_FIELD_COLOR:
+        {
+            const TrenchColor *c = (const TrenchColor *)cell;
+            return s7_list(sc, 4, s7_make_integer(sc, c->r), s7_make_integer(sc, c->g),
+                           s7_make_integer(sc, c->b), s7_make_integer(sc, c->a));
+        }
+        case TRENCH_FIELD_VEC2:
+        {
+            const TrenchVec2 *v = (const TrenchVec2 *)cell;
+            return s7_list(sc, 2, s7_make_real(sc, v->x), s7_make_real(sc, v->y));
+        }
+        case TRENCH_FIELD_VEC3:
+        {
+            const TrenchVec3 *v = (const TrenchVec3 *)cell;
+            return s7_list(sc, 3, s7_make_real(sc, v->x), s7_make_real(sc, v->y), s7_make_real(sc, v->z));
+        }
+        case TRENCH_FIELD_QUAT:
+        {
+            const TrenchQuat *q = (const TrenchQuat *)cell;
+            return s7_list(sc, 4, s7_make_real(sc, q->x), s7_make_real(sc, q->y),
+                           s7_make_real(sc, q->z), s7_make_real(sc, q->w));
+        }
+        default:
+            return s7_unspecified(sc);
+    }
+}
+
+/* (set! (h 'field) value): write the column, under Stratum 2 row isolation when a handler runs. */
+static s7_pointer HandleSet(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    if (s7_list_length(sc, args) != 3)
+        return MealyError(sc, sm, "set!: takes one field and one value");
+    uint32_t kind, handle;
+    if (!UnpackHandle(s7_car(args), sm->handleTag, &kind, &handle))
+        return s7_wrong_type_arg_error(sc, "set!", 1, s7_car(args), "a trench handle");
+    if (!HandleAlive(sm->world, kind, handle))
+        return MealyError(sc, sm, "set!: that handle no longer exists");
+    s7_pointer sym = FieldSym(sc, s7_cadr(args));
+    if (!sym)
+        return s7_wrong_type_arg_error(sc, "set!", 2, s7_cadr(args), "a field name symbol");
+    const MealyKindSchema *ks = SchemaOf(sm, kind);
+    uint32_t idx = 0u;
+    const TrenchFieldMeta *meta = ks ? FindField(ks, sym, &idx) : NULL;
+    if (!meta)
+        return MealyError(sc, sm, "set!: no such field on this kind");
+
+    /* STRICT STRATUM 2 ROW ISOLATION: inside a handler only the row's own body may be mutated,
+       and never its parent -- hierarchy changes go through reparent-body! so Stratum 3 can
+       validate depth <= 8 acyclicity. */
+    if (sm->active_ctx != NULL &&
+        (kind != TRENCH_BODY_KIND_ID || handle != sm->active_ctx->self_handle || sym == sm->parentSym))
+        return s7_error(sc, sm->errorSym,
+                        s7_list(sc, 1, s7_make_string(sc,
+                            "stratum-2 row isolation: may only mutate self; use send!/reparent-body!/destroy-body!")));
+
+    s7_pointer value = s7_caddr(args);
+    uint32_t slot = trench_handle_slot(handle);
+    char *base = (char *)TableOf(sm->world, kind);
+    void *cell = base + meta->offset + (size_t)slot * meta->elem_size;
+
+    if (meta->type == TRENCH_FIELD_HANDLE)
+    {
+        uint32_t new_h = TRENCH_HANDLE_NIL;
+        if (!ToHandleArg(sc, sm, value, ks->handle_target[idx], &new_h))
+            return s7_wrong_type_arg_error(sc, "set!", 3, value, "a handle of the field's kind, or #f");
+        if (kind == TRENCH_BODY_KIND_ID && sym == sm->parentSym)
+        {
+            /* Outside Stratum 2 (isolation above blocks it inside): a body's parent change is a
+               command, so Stratum 3 validates the hierarchy before committing it. */
+            TrenchCmd cmd = {0};
+            cmd.type = TRENCH_CMD_REPARENT_BODY;
+            cmd.seq = sm->world->cmd_count;
+            cmd.sender = TRENCH_HANDLE_NIL;
+            cmd.target = handle;
+            cmd.arg0 = new_h;
+            if (!trench_world_push_cmd(sm->world, cmd))
+                return MealyError(sc, sm, "set!: the command queue is full");
+            return value;
+        }
+        if (new_h != TRENCH_HANDLE_NIL && !HandleAlive(sm->world, ks->handle_target[idx], new_h))
+            return MealyError(sc, sm, "set!: that handle no longer exists");
+        memcpy(cell, &new_h, sizeof new_h);
+        return value;
+    }
+
+    switch (meta->type)
+    {
+        case TRENCH_FIELD_BOOL:
+        {
+            if (!s7_is_boolean(value))
+                return s7_wrong_type_arg_error(sc, "set!", 3, value, "a boolean");
+            bool b = s7_boolean(sc, value);
+            memcpy(cell, &b, sizeof b);
+            break;
+        }
+        case TRENCH_FIELD_I32:
+        case TRENCH_FIELD_Q10_COORD:
+        {
+            int32_t v;
+            if (!ToI32(sc, value, &v))
+                return s7_wrong_type_arg_error(sc, "set!", 3, value, "an integer");
+            memcpy(cell, &v, sizeof v);
+            break;
+        }
+        case TRENCH_FIELD_U32:
+        {
+            uint32_t v;
+            if (!ToU32(sc, value, &v))
+                return s7_wrong_type_arg_error(sc, "set!", 3, value, "an integer");
+            memcpy(cell, &v, sizeof v);
+            break;
+        }
+        case TRENCH_FIELD_F32:
+        {
+            float v;
+            if (!ToF32(sc, value, &v))
+                return s7_wrong_type_arg_error(sc, "set!", 3, value, "a real");
+            memcpy(cell, &v, sizeof v);
+            break;
+        }
+        case TRENCH_FIELD_COLOR:
+        {
+            double nums[4];
+            if (!NumberList(sc, value, nums, 4))
+                return s7_wrong_type_arg_error(sc, "set!", 3, value, "a list of 4 integers");
+            TrenchColor c;
+            c.r = Clamp255(nums[0]);
+            c.g = Clamp255(nums[1]);
+            c.b = Clamp255(nums[2]);
+            c.a = Clamp255(nums[3]);
+            memcpy(cell, &c, sizeof c);
+            break;
+        }
+        case TRENCH_FIELD_VEC2:
+        {
+            double nums[2];
+            if (!NumberList(sc, value, nums, 2))
+                return s7_wrong_type_arg_error(sc, "set!", 3, value, "a list of 2 reals");
+            TrenchVec2 v;
+            v.x = (float)nums[0];
+            v.y = (float)nums[1];
+            memcpy(cell, &v, sizeof v);
+            break;
+        }
+        case TRENCH_FIELD_VEC3:
+        {
+            double nums[3];
+            if (!NumberList(sc, value, nums, 3))
+                return s7_wrong_type_arg_error(sc, "set!", 3, value, "a list of 3 reals");
+            TrenchVec3 v;
+            v.x = (float)nums[0];
+            v.y = (float)nums[1];
+            v.z = (float)nums[2];
+            memcpy(cell, &v, sizeof v);
+            break;
+        }
+        case TRENCH_FIELD_QUAT:
+        {
+            double nums[4];
+            if (!NumberList(sc, value, nums, 4))
+                return s7_wrong_type_arg_error(sc, "set!", 3, value, "a list of 4 reals");
+            TrenchQuat q;
+            q.x = (float)nums[0];
+            q.y = (float)nums[1];
+            q.z = (float)nums[2];
+            q.w = (float)nums[3];
+            memcpy(cell, &q, sizeof q);
+            break;
+        }
+        default:
+            return MealyError(sc, sm, "set!: this field cannot be written");
+    }
+    return value;
+}
+
+static s7_pointer HandleToString(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    uint32_t kind, handle;
+    char text[80];
+    if (sm && UnpackHandle(s7_car(args), sm->handleTag, &kind, &handle))
+        snprintf(text, sizeof text, "#<%s-handle %u>", KindName(kind), (unsigned)handle);
+    else
+        snprintf(text, sizeof text, "#<trench-handle>");
+    return s7_make_string(sc, text);
+}
+
+static s7_pointer HandleIsEqual(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    uint32_t ka, ha, kb, hb;
+    bool eq = sm && UnpackHandle(s7_car(args), sm->handleTag, &ka, &ha) &&
+              UnpackHandle(s7_cadr(args), sm->handleTag, &kb, &hb) && ka == kb && ha == hb;
+    return s7_make_boolean(sc, eq);
+}
+
+/* ---- builtins ------------------------------------------------------------------------------- */
+static s7_pointer BWorldTick(s7_scheme *sc, s7_pointer args)
+{
+    (void)args;
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    return s7_make_integer(sc, (s7_int)sm->world->tick);
+}
+
+/* (body-spawn! x y z flags): direct outside Stratum 2, a command inside it. */
+static s7_pointer BBodySpawn(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    int32_t x, y, z;
+    uint32_t flags;
+    if (!ToI32(sc, s7_list_ref(sc, args, 0), &x))
+        return s7_wrong_type_arg_error(sc, "body-spawn!", 1, s7_list_ref(sc, args, 0), "an integer");
+    if (!ToI32(sc, s7_list_ref(sc, args, 1), &y))
+        return s7_wrong_type_arg_error(sc, "body-spawn!", 2, s7_list_ref(sc, args, 1), "an integer");
+    if (!ToI32(sc, s7_list_ref(sc, args, 2), &z))
+        return s7_wrong_type_arg_error(sc, "body-spawn!", 3, s7_list_ref(sc, args, 2), "an integer");
+    if (!ToU32(sc, s7_list_ref(sc, args, 3), &flags))
+        return s7_wrong_type_arg_error(sc, "body-spawn!", 4, s7_list_ref(sc, args, 3), "an integer");
+    if (sm->active_ctx != NULL)
+    {
+        TrenchCmd cmd = {0};
+        cmd.type = TRENCH_CMD_SPAWN_BODY;
+        cmd.seq = *sm->active_ctx->cmd_count;
+        cmd.sender = sm->active_ctx->self_handle;
+        cmd.target = TRENCH_HANDLE_NIL;
+        cmd.arg0 = flags;
+        cmd.arg1 = x;
+        cmd.arg2 = y;
+        cmd.arg3 = z;
+        return s7_make_boolean(sc, trench_ctx_push_cmd(sm->active_ctx, cmd));
+    }
+    uint32_t h = trench_body_spawn(&sm->world->bodies);
+    if (h == TRENCH_HANDLE_NIL)
+        return MealyError(sc, sm, "body-spawn!: the body table is full");
+    uint32_t slot = trench_handle_slot(h);
+    TrenchBodyTable *b = &sm->world->bodies;
+    b->col_pos_x[slot] = x;
+    b->col_pos_y[slot] = y;
+    b->col_pos_z[slot] = z;
+    b->col_prev_x[slot] = x;
+    b->col_prev_y[slot] = y;
+    b->col_prev_z[slot] = z;
+    b->col_flags[slot] = flags;
+    return MakeHandle(sc, sm, TRENCH_BODY_KIND_ID, h);
+}
+
+/* (renderable-spawn! body-handle mesh-id tex-id shader-id): level setup only. */
+static s7_pointer BRenderableSpawn(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    if (sm->active_ctx != NULL)
+        return MealyError(sc, sm, "renderable-spawn!: only available outside stratum 2");
+    uint32_t body_h = TRENCH_HANDLE_NIL;
+    s7_pointer body_arg = s7_list_ref(sc, args, 0);
+    if (body_arg != s7_f(sc))
+    {
+        uint32_t kind, handle;
+        if (!UnpackHandle(body_arg, sm->handleTag, &kind, &handle) || kind != TRENCH_BODY_KIND_ID ||
+            !trench_body_alive(&sm->world->bodies, handle))
+            return s7_wrong_type_arg_error(sc, "renderable-spawn!", 1, body_arg, "a live body handle or #f");
+        body_h = handle;
+    }
+    uint32_t mesh, tex, shader;
+    if (!ToU32(sc, s7_list_ref(sc, args, 1), &mesh))
+        return s7_wrong_type_arg_error(sc, "renderable-spawn!", 2, s7_list_ref(sc, args, 1), "an integer");
+    if (!ToU32(sc, s7_list_ref(sc, args, 2), &tex))
+        return s7_wrong_type_arg_error(sc, "renderable-spawn!", 3, s7_list_ref(sc, args, 2), "an integer");
+    if (!ToU32(sc, s7_list_ref(sc, args, 3), &shader))
+        return s7_wrong_type_arg_error(sc, "renderable-spawn!", 4, s7_list_ref(sc, args, 3), "an integer");
+    uint32_t h = trench_renderable_spawn(&sm->world->renderables);
+    if (h == TRENCH_HANDLE_NIL)
+        return MealyError(sc, sm, "renderable-spawn!: the renderable table is full");
+    uint32_t slot = trench_handle_slot(h);
+    TrenchRenderableTable *r = &sm->world->renderables;
+    r->col_body[slot] = body_h;
+    r->col_mesh_id[slot] = mesh;
+    r->col_texture_id[slot] = tex;
+    r->col_shader_id[slot] = shader;
+    return MakeHandle(sc, sm, TRENCH_RENDERABLE_KIND_ID, h);
+}
+
+/* (iso-actor-spawn! parent-handle hex-q hex-r elevation): level setup only. */
+static s7_pointer BIsoActorSpawn(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    if (sm->active_ctx != NULL)
+        return MealyError(sc, sm, "iso-actor-spawn!: only available outside stratum 2");
+    uint32_t parent_h = TRENCH_HANDLE_NIL;
+    s7_pointer parent_arg = s7_list_ref(sc, args, 0);
+    if (parent_arg != s7_f(sc))
+    {
+        uint32_t kind, handle;
+        if (!UnpackHandle(parent_arg, sm->handleTag, &kind, &handle) || kind != TRENCH_BODY_KIND_ID ||
+            !trench_body_alive(&sm->world->bodies, handle))
+            return s7_wrong_type_arg_error(sc, "iso-actor-spawn!", 1, parent_arg, "a live body handle or #f");
+        parent_h = handle;
+    }
+    int32_t hex_q, hex_r, elevation;
+    if (!ToI32(sc, s7_list_ref(sc, args, 1), &hex_q))
+        return s7_wrong_type_arg_error(sc, "iso-actor-spawn!", 2, s7_list_ref(sc, args, 1), "an integer");
+    if (!ToI32(sc, s7_list_ref(sc, args, 2), &hex_r))
+        return s7_wrong_type_arg_error(sc, "iso-actor-spawn!", 3, s7_list_ref(sc, args, 2), "an integer");
+    if (!ToI32(sc, s7_list_ref(sc, args, 3), &elevation))
+        return s7_wrong_type_arg_error(sc, "iso-actor-spawn!", 4, s7_list_ref(sc, args, 3), "an integer");
+    uint32_t h = trench_iso_actor_spawn(&sm->world->iso_actors);
+    if (h == TRENCH_HANDLE_NIL)
+        return MealyError(sc, sm, "iso-actor-spawn!: the iso actor table is full");
+    uint32_t slot = trench_handle_slot(h);
+    TrenchIsoActorTable *a = &sm->world->iso_actors;
+    a->col_parent[slot] = parent_h;
+    a->col_hex_q[slot] = hex_q;
+    a->col_hex_r[slot] = hex_r;
+    a->col_elevation[slot] = elevation;
+    return MakeHandle(sc, sm, TRENCH_ISO_ACTOR_KIND_ID, h);
+}
+
+static s7_pointer BHandleAlive(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    uint32_t kind, handle;
+    bool alive = UnpackHandle(s7_car(args), sm->handleTag, &kind, &handle) &&
+                 HandleAlive(sm->world, kind, handle);
+    return s7_make_boolean(sc, alive);
+}
+
+static s7_pointer BHandleKind(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    uint32_t kind, handle;
+    if (!UnpackHandle(s7_car(args), sm->handleTag, &kind, &handle))
+        return s7_f(sc);
+    switch (kind)
+    {
+        case TRENCH_BODY_KIND_ID: return sm->bodySym;
+        case TRENCH_RENDERABLE_KIND_ID: return sm->renderableSym;
+        case TRENCH_ISO_ACTOR_KIND_ID: return sm->isoActorSym;
+        default: return s7_f(sc);
+    }
+}
+
+/* (body-world-pos h): the propagated world coordinates of a live body. */
+static s7_pointer BBodyWorldPos(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    uint32_t kind, handle;
+    if (!UnpackHandle(s7_car(args), sm->handleTag, &kind, &handle) || kind != TRENCH_BODY_KIND_ID)
+        return s7_wrong_type_arg_error(sc, "body-world-pos", 1, s7_car(args), "a body handle");
+    if (!trench_body_alive(&sm->world->bodies, handle))
+        return MealyError(sc, sm, "body-world-pos: that handle no longer exists");
+    uint32_t slot = trench_handle_slot(handle);
+    const TrenchWorld *w = sm->world;
+    return s7_list(sc, 3, s7_make_integer(sc, w->world_x[slot]),
+                   s7_make_integer(sc, w->world_y[slot]), s7_make_integer(sc, w->world_z[slot]));
+}
+
+/* A body-targeted command, pushed to the row's context inside Stratum 2 and to the world
+   outside it. seq is the queue length at push time, so the canonical sort keeps push order. */
+static s7_pointer PushBodyCmd(s7_scheme *sc, TrenchScriptMealy *sm, uint8_t type, uint32_t target, uint32_t arg0)
+{
+    TrenchCmd cmd = {0};
+    cmd.type = type;
+    cmd.target = target;
+    cmd.arg0 = arg0;
+    bool ok;
+    if (sm->active_ctx != NULL)
+    {
+        cmd.seq = *sm->active_ctx->cmd_count;
+        cmd.sender = sm->active_ctx->self_handle;
+        ok = trench_ctx_push_cmd(sm->active_ctx, cmd);
+    }
+    else
+    {
+        cmd.seq = sm->world->cmd_count;
+        cmd.sender = TRENCH_HANDLE_NIL;
+        ok = trench_world_push_cmd(sm->world, cmd);
+    }
+    return s7_make_boolean(sc, ok);
+}
+
+static s7_pointer BodyTargetArg(s7_scheme *sc, TrenchScriptMealy *sm, s7_pointer p, const char *caller, uint32_t *out)
+{
+    uint32_t kind, handle;
+    if (!UnpackHandle(p, sm->handleTag, &kind, &handle) || kind != TRENCH_BODY_KIND_ID)
+        return s7_wrong_type_arg_error(sc, caller, 1, p, "a body handle");
+    *out = handle;
+    return NULL;
+}
+
+/* (send! target-handle tag-u32) */
+static s7_pointer BSend(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    uint32_t target = TRENCH_HANDLE_NIL;
+    s7_pointer err = BodyTargetArg(sc, sm, s7_car(args), "send!", &target);
+    if (err)
+        return err;
+    uint32_t tag;
+    if (!ToU32(sc, s7_cadr(args), &tag))
+        return s7_wrong_type_arg_error(sc, "send!", 2, s7_cadr(args), "an integer");
+    return PushBodyCmd(sc, sm, TRENCH_CMD_SEND, target, tag);
+}
+
+/* (destroy-body! target-handle) */
+static s7_pointer BDestroyBody(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    uint32_t target = TRENCH_HANDLE_NIL;
+    s7_pointer err = BodyTargetArg(sc, sm, s7_car(args), "destroy-body!", &target);
+    if (err)
+        return err;
+    return PushBodyCmd(sc, sm, TRENCH_CMD_DESTROY_BODY, target, 0u);
+}
+
+/* (reparent-body! target-handle new-parent-or-false): #f detaches to the root. */
+static s7_pointer BReparentBody(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    uint32_t target = TRENCH_HANDLE_NIL;
+    s7_pointer err = BodyTargetArg(sc, sm, s7_car(args), "reparent-body!", &target);
+    if (err)
+        return err;
+    uint32_t new_parent;
+    if (!ToHandleArg(sc, sm, s7_cadr(args), TRENCH_BODY_KIND_ID, &new_parent))
+        return s7_wrong_type_arg_error(sc, "reparent-body!", 2, s7_cadr(args), "a body handle or #f");
+    return PushBodyCmd(sc, sm, TRENCH_CMD_REPARENT_BODY, target, new_parent);
+}
+
+/* (emit-fx! fx-type x y z param) */
+static s7_pointer BEmitFx(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    uint32_t fx_type;
+    int32_t x, y, z;
+    float param;
+    if (!ToU32(sc, s7_list_ref(sc, args, 0), &fx_type))
+        return s7_wrong_type_arg_error(sc, "emit-fx!", 1, s7_list_ref(sc, args, 0), "an integer");
+    if (!ToI32(sc, s7_list_ref(sc, args, 1), &x))
+        return s7_wrong_type_arg_error(sc, "emit-fx!", 2, s7_list_ref(sc, args, 1), "an integer");
+    if (!ToI32(sc, s7_list_ref(sc, args, 2), &y))
+        return s7_wrong_type_arg_error(sc, "emit-fx!", 3, s7_list_ref(sc, args, 2), "an integer");
+    if (!ToI32(sc, s7_list_ref(sc, args, 3), &z))
+        return s7_wrong_type_arg_error(sc, "emit-fx!", 4, s7_list_ref(sc, args, 3), "an integer");
+    if (!ToF32(sc, s7_list_ref(sc, args, 4), &param))
+        return s7_wrong_type_arg_error(sc, "emit-fx!", 5, s7_list_ref(sc, args, 4), "a real");
+    TrenchFxEvent fx = {0};
+    fx.fx_type = (uint16_t)(fx_type & 0xFFFFu);
+    fx.pos_x_q10 = x;
+    fx.pos_y_q10 = y;
+    fx.pos_z_q10 = z;
+    fx.param = param;
+    if (sm->active_ctx != NULL)
+    {
+        fx.source = sm->active_ctx->self_handle;
+        return s7_make_boolean(sc, trench_ctx_emit_fx(sm->active_ctx, fx));
+    }
+    fx.source = TRENCH_HANDLE_NIL;
+    TrenchWorld *w = sm->world;
+    if (w->fx_count >= TRENCH_FX_QUEUE_CAP)
+        return s7_f(sc);
+    w->fx_queue[w->fx_count++] = fx;
+    return s7_t(sc);
+}
+
+/* (set-awake! bool) and (mark-teleported!): row wake bits, meaningful inside Stratum 2. */
+static s7_pointer BSetAwake(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    if (sm->active_ctx == NULL)
+        return s7_f(sc);
+    if (!s7_is_boolean(s7_car(args)))
+        return s7_wrong_type_arg_error(sc, "set-awake!", 1, s7_car(args), "a boolean");
+    trench_ctx_set_awake(sm->active_ctx, s7_boolean(sc, s7_car(args)));
+    return s7_t(sc);
+}
+
+static s7_pointer BMarkTeleported(s7_scheme *sc, s7_pointer args)
+{
+    (void)args;
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    if (sm->active_ctx == NULL)
+        return s7_f(sc);
+    trench_ctx_mark_teleported(sm->active_ctx);
+    return s7_t(sc);
+}
+
+/* ---- caught evaluation ---------------------------------------------------------------------- */
+/* A script that raises is reported and carried on from, rather than taking the program with it. */
+static s7_pointer OnError(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (sm)
+        sm->raised = true;
+    char *text = s7_object_to_c_string(sc, args);
+    fprintf(stderr, "TrenchScriptMealy: %s\n", text ? text : "error");
+    free(text);
+    return s7_nil(sc);
+}
+
+/* The C side of loading: s7_load_with_environment returns NULL only when the file cannot be
+   opened. A Scheme error during the load is caught by the trench-load wrapper, not here. */
+static s7_pointer LoadFile(s7_scheme *sc, s7_pointer args)
+{
+    TrenchScriptMealy *sm = MealyOf(sc);
+    if (!sm)
+        return NoInstance(sc);
+    if (!s7_is_string(s7_car(args)))
+        return s7_wrong_type_arg_error(sc, "trench-load-file", 1, s7_car(args), "a string");
+    s7_pointer result = s7_load_with_environment(sc, s7_string(s7_car(args)), s7_cadr(args));
+    if (!result)
+        return MealyError(sc, sm, "load: could not open the file");
+    return result;
+}
+
+static const char *prelude =
+    "(begin\n"
+    "(define (trench-invoke f args)\n"
+    "  (catch #t (lambda () (apply f args)) trench-on-error))\n"
+    "(define (trench-load path env)\n"
+    "  (catch #t (lambda () (trench-load-file path env)) trench-on-error))\n"
+    "(define (trench-read port)\n"
+    "  (catch #t (lambda () (read port)) trench-on-error))\n"
+    "(define (trench-eval form env)\n"
+    "  (catch #t (lambda () (eval form env)) trench-on-error))\n"
+    ")\n";
+
+/* ---- the Stratum 2 callback ----------------------------------------------------------------- */
+/* world->body_handler fires per woken row. The game's on-body-tick is looked up in gameEnv and
+   called with (self has_inbox timer_fired), or just (self) when it takes one argument, inside a
+   catch so a mistake sets the instance's raised flag instead of unwinding the engine. */
+static void MealyBodyHandler(TrenchRowCtx *ctx, uint32_t self_handle, uint32_t slot)
+{
+    (void)slot;
+    if (!ctx)
+        return;
+    TrenchScriptMealy *sm = (TrenchScriptMealy *)ctx->user;
+    if (!sm || !sm->sc)
+        return;
+    s7_scheme *sc = sm->sc;
+    s7_pointer fn = s7_let_ref(sc, sm->gameEnv, sm->onBodyTickSym);
+    if (!s7_is_procedure(fn))
+        return;
+    s7_pointer self = MakeHandle(sc, sm, TRENCH_BODY_KIND_ID, self_handle);
+    s7_pointer arity = s7_arity(sc, fn);
+    s7_int max_arity = s7_is_integer(s7_cdr(arity)) ? s7_integer(s7_cdr(arity)) : 3;
+    s7_pointer call_args = (max_arity == 1)
+        ? s7_list(sc, 1, self)
+        : s7_list(sc, 3, self, s7_make_boolean(sc, ctx->has_inbox), s7_make_boolean(sc, ctx->timer_fired));
+    TrenchRowCtx *prev_ctx = sm->active_ctx;
+    sm->active_ctx = ctx;
+    sm->raised = false;
+    s7_call(sc, sm->invokeProc, s7_list(sc, 2, fn, call_args));
+    sm->active_ctx = prev_ctx;
+}
+
+/* ---- open / load / reload / eval / close ---------------------------------------------------- */
+static s7_pointer ListOf(s7_scheme *sc, s7_pointer *items, int n)
+{
+    s7_pointer list = s7_nil(sc);
+    for (int i = n - 1; i >= 0; i--)
+        list = s7_cons(sc, items[i], list);
+    return list;
+}
+
+TrenchScriptMealy *TrenchScriptMealyOpen(TrenchWorld *world)
+{
+    if (!world)
+        return NULL;
+    TrenchScriptMealy *sm = (TrenchScriptMealy *)calloc(1, sizeof *sm);
+    if (!sm)
+        return NULL;
+    sm->world = world;
+    sm->sc = s7_init();
+    if (!sm->sc)
+    {
+        free(sm);
+        return NULL;
+    }
+    s7_scheme *sc = sm->sc;
+
+    /* Every row is one Scheme type, applicable and settable. The handle is packed into the value
+       pointer; the default free is a no-op, so a collected wrapper frees nothing. */
+    sm->handleTag = s7_make_c_type(sc, "trench-handle");
+    s7_c_type_set_ref(sc, sm->handleTag, HandleRef);
+    s7_c_type_set_set(sc, sm->handleTag, HandleSet);
+    s7_c_type_set_to_string(sc, sm->handleTag, HandleToString);
+    s7_c_type_set_is_equal(sc, sm->handleTag, HandleIsEqual);
+
+    /* Cache the symbols the frontend reaches for, and intern every field name of every kind so
+       (h 'pos_x) matches by pointer equality. Protect them before anything that might collect. */
+    sm->errorSym = s7_make_symbol(sc, "trench-error");
+    sm->instanceSym = s7_make_symbol(sc, "*trench-mealy-instance*");
+    sm->onBodyTickSym = s7_make_symbol(sc, "on-body-tick");
+    sm->parentSym = s7_make_symbol(sc, "parent");
+    sm->bodySym = s7_make_symbol(sc, "body");
+    sm->renderableSym = s7_make_symbol(sc, "renderable");
+    sm->isoActorSym = s7_make_symbol(sc, "iso_actor");
+    InitSchema(sc, &sm->bodySchema, trench_body_fields, TRENCH_BODY_FIELD_COUNT);
+    InitSchema(sc, &sm->renderableSchema, trench_renderable_fields, TRENCH_RENDERABLE_FIELD_COUNT);
+    InitSchema(sc, &sm->isoActorSchema, trench_iso_actor_fields, TRENCH_ISO_ACTOR_FIELD_COUNT);
+
+    s7_pointer cache[64];
+    int n = 0;
+    cache[n++] = sm->errorSym;
+    cache[n++] = sm->instanceSym;
+    cache[n++] = sm->onBodyTickSym;
+    cache[n++] = sm->parentSym;
+    cache[n++] = sm->bodySym;
+    cache[n++] = sm->renderableSym;
+    cache[n++] = sm->isoActorSym;
+    for (uint32_t i = 0u; i < sm->bodySchema.count; ++i)
+        cache[n++] = sm->bodySchema.syms[i];
+    for (uint32_t i = 0u; i < sm->renderableSchema.count; ++i)
+        cache[n++] = sm->renderableSchema.syms[i];
+    for (uint32_t i = 0u; i < sm->isoActorSchema.count; ++i)
+        cache[n++] = sm->isoActorSchema.syms[i];
+    sm->cacheLoc = s7_gc_protect(sc, ListOf(sc, cache, n));
+
+    /* The instance binding: a rootlet c-pointer every trampoline recovers its instance from. */
+    s7_define(sc, s7_rootlet(sc), sm->instanceSym, s7_make_c_pointer(sc, sm));
+
+    s7_define_function(sc, "world-tick", BWorldTick, 0, 0, false,
+                       "(world-tick) the current tick of the world");
+    s7_define_function(sc, "body-spawn!", BBodySpawn, 4, 0, false,
+                       "(body-spawn! x y z flags) a new body handle, or #t inside stratum 2 (a command)");
+    s7_define_function(sc, "renderable-spawn!", BRenderableSpawn, 4, 0, false,
+                       "(renderable-spawn! body-handle mesh-id tex-id shader-id) a new renderable handle");
+    s7_define_function(sc, "iso-actor-spawn!", BIsoActorSpawn, 4, 0, false,
+                       "(iso-actor-spawn! parent-handle hex-q hex-r elevation) a new iso actor handle");
+    s7_define_function(sc, "handle-alive?", BHandleAlive, 1, 0, false,
+                       "(handle-alive? h) whether the handle still names a live row");
+    s7_define_function(sc, "handle-kind", BHandleKind, 1, 0, false,
+                       "(handle-kind h) 'body, 'renderable, 'iso_actor, or #f");
+    s7_define_function(sc, "body-world-pos", BBodyWorldPos, 1, 0, false,
+                       "(body-world-pos h) (list world_x world_y world_z) of a live body");
+    s7_define_function(sc, "send!", BSend, 2, 0, false,
+                       "(send! target-handle tag-u32) wake the target with a message tag");
+    s7_define_function(sc, "destroy-body!", BDestroyBody, 1, 0, false,
+                       "(destroy-body! target-handle) queue the body's destruction");
+    s7_define_function(sc, "reparent-body!", BReparentBody, 2, 0, false,
+                       "(reparent-body! target-handle new-parent-or-false) queue a hierarchy change");
+    s7_define_function(sc, "emit-fx!", BEmitFx, 5, 0, false,
+                       "(emit-fx! fx-type x y z param) queue an effect event");
+    s7_define_function(sc, "set-awake!", BSetAwake, 1, 0, false,
+                       "(set-awake! bool) keep this row awake or let it sleep (stratum 2)");
+    s7_define_function(sc, "mark-teleported!", BMarkTeleported, 0, 0, false,
+                       "(mark-teleported!) mark this row as teleported (stratum 2)");
+    s7_define_function(sc, "trench-on-error", OnError, 0, 0, true,
+                       "reports a script error and lets the engine carry on");
+    s7_define_function(sc, "trench-load-file", LoadFile, 2, 0, false,
+                       "(trench-load-file path env) load a file into env; the caught side of trench-load");
+    s7_eval_c_string(sc, prelude);
+
+    /* Cache the prelude's procedures alongside the symbols, in the one protection. */
+    sm->invokeProc = s7_name_to_value(sc, "trench-invoke");
+    sm->loadProc = s7_name_to_value(sc, "trench-load");
+    sm->readProc = s7_name_to_value(sc, "trench-read");
+    sm->evalProc = s7_name_to_value(sc, "trench-eval");
+    cache[n++] = sm->invokeProc;
+    cache[n++] = sm->loadProc;
+    cache[n++] = sm->readProc;
+    cache[n++] = sm->evalProc;
+    s7_gc_protect_via_location(sc, ListOf(sc, cache, n), sm->cacheLoc);
+
+    /* The generated schema constants, from the .scm when it resolves, defined directly otherwise. */
+    char resolved[512];
+    const char *schema_path = CoreResolvePath("gameplay/script/trench_schema_gen.scm", resolved, sizeof resolved);
+    bool schema_ok = false;
+    if (schema_path)
+    {
+        sm->raised = false;
+        s7_call(sc, sm->loadProc, s7_list(sc, 2, s7_make_string(sc, schema_path), s7_rootlet(sc)));
+        schema_ok = !sm->raised;
+    }
+    if (!schema_ok)
+    {
+        static const struct { const char *name; uint32_t value; } kinds[] = {
+            {"TRENCH_BODY_KIND_ID", TRENCH_BODY_KIND_ID},
+            {"TRENCH_RENDERABLE_KIND_ID", TRENCH_RENDERABLE_KIND_ID},
+            {"TRENCH_ISO_ACTOR_KIND_ID", TRENCH_ISO_ACTOR_KIND_ID},
+            {"TRENCH_TF_GAME_KIND_ID", TRENCH_TF_GAME_KIND_ID},
+            {"TRENCH_TF_SOLDIER_KIND_ID", TRENCH_TF_SOLDIER_KIND_ID},
+            {"TRENCH_TF_ENEMY_KIND_ID", TRENCH_TF_ENEMY_KIND_ID},
+            {"TRENCH_TF_SHELL_KIND_ID", TRENCH_TF_SHELL_KIND_ID},
+            {"TRENCH_TF_PROP_KIND_ID", TRENCH_TF_PROP_KIND_ID}
+        };
+        for (size_t i = 0u; i < sizeof kinds / sizeof kinds[0]; ++i)
+            s7_define_variable(sc, kinds[i].name, s7_make_integer(sc, (s7_int)kinds[i].value));
+    }
+    sm->raised = false;
+
+    /* The game's own environment: a sublet of the rootlet, so the prelude and the builtins stay
+       reachable, swapped wholesale on a successful reload. */
+    sm->gameEnv = s7_sublet(sc, s7_rootlet(sc), s7_nil(sc));
+    sm->gameEnvLoc = s7_gc_protect(sc, sm->gameEnv);
+
+    world->body_handler = MealyBodyHandler;
+    world->handler_user = sm;
+    return sm;
+}
+
+bool TrenchScriptMealyLoad(TrenchScriptMealy *sm, const char *path)
+{
+    if (!sm || !sm->sc || !path)
+        return false;
+    char resolved[512];
+    const char *actual = CoreResolvePath(path, resolved, sizeof resolved);
+    if (!actual)
+        return false;
+    sm->raised = false;
+    s7_call(sm->sc, sm->loadProc, s7_list(sm->sc, 2, s7_make_string(sm->sc, actual), sm->gameEnv));
+    return !sm->raised;
+}
+
+bool TrenchScriptMealyReload(TrenchScriptMealy *sm, const char *path)
+{
+    if (!sm || !sm->sc || !path)
+        return false;
+    char resolved[512];
+    const char *actual = CoreResolvePath(path, resolved, sizeof resolved);
+    if (!actual)
+        return false;
+    s7_scheme *sc = sm->sc;
+    /* A fresh environment to load into; only a clean load earns the swap. The world itself is
+       never touched, so authoritative state persists through both success and failure. */
+    s7_pointer fresh = s7_sublet(sc, s7_rootlet(sc), s7_nil(sc));
+    s7_int freshLoc = s7_gc_protect(sc, fresh);
+    sm->raised = false;
+    s7_call(sc, sm->loadProc, s7_list(sc, 2, s7_make_string(sc, actual), fresh));
+    if (sm->raised)
+    {
+        s7_gc_unprotect_at(sc, freshLoc);
+        return false;
+    }
+    /* Success: release the old environment and adopt the fresh one's protection in its place. */
+    s7_gc_unprotect_at(sc, sm->gameEnvLoc);
+    sm->gameEnv = fresh;
+    sm->gameEnvLoc = freshLoc;
+    return true;
+}
+
+bool TrenchScriptMealyEval(TrenchScriptMealy *sm, const char *code, char **out_answer)
+{
+    if (!sm || !sm->sc || !code)
+        return false;
+    s7_scheme *sc = sm->sc;
+    sm->raised = false;
+    /* Read every form from a string port and evaluate each in the game environment. No splice
+       into a fixed buffer, so a trailing comment, several forms, or any length of input all read
+       correctly; the first error stops and is reported, not unwound. */
+    s7_pointer port = s7_open_input_string(sc, code);
+    s7_int portLoc = s7_gc_protect(sc, port);
+    s7_int formLoc = s7_gc_protect(sc, s7_nil(sc));
+    s7_int resultLoc = s7_gc_protect(sc, s7_unspecified(sc));
+    s7_pointer result = s7_unspecified(sc);
+    for (;;)
+    {
+        s7_pointer form = s7_call(sc, sm->readProc, s7_list(sc, 1, port));
+        if (sm->raised) /* a read error, not the empty list: both come back as () */
+            break;
+        if (form == s7_eof_object(sc))
+            break;
+        s7_gc_protect_via_location(sc, form, formLoc);
+        result = s7_call(sc, sm->evalProc, s7_list(sc, 2, form, sm->gameEnv));
+        s7_gc_protect_via_location(sc, result, resultLoc);
+        if (sm->raised)
+            break;
+    }
+    s7_close_input_port(sc, port);
+    s7_gc_unprotect_at(sc, portLoc);
+    s7_gc_unprotect_at(sc, formLoc);
+    if (out_answer)
+        *out_answer = s7_object_to_c_string(sc, result);
+    bool ok = !sm->raised;
+    s7_gc_unprotect_at(sc, resultLoc);
+    return ok;
+}
+
+void TrenchScriptMealyClose(TrenchScriptMealy *sm)
+{
+    if (!sm)
+        return;
+    if (sm->world && sm->world->handler_user == sm)
+    {
+        sm->world->body_handler = NULL;
+        sm->world->handler_user = NULL;
+    }
+    if (sm->sc)
+        s7_free(sm->sc);
+    free(sm);
+}

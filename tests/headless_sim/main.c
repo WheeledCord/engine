@@ -4,8 +4,10 @@
 
 /* The headless half of the engine, linked with libtrench_sim alone: no raylib, no GL, no X11, no
    window. Everything here runs on a server with no display at all. */
+#include "core/bin_assets.h"
 #include "core/file.h"
 #include "core/iso_grid.h"
+#include "core/mealy_tick.h"
 #include "core/net_clock.h"
 #include "core/object.h"
 #include "core/rig_file.h"
@@ -755,6 +757,798 @@ static void OtherKindChecks(void)
           "the game's floats reconstruct bit-exactly");
 }
 
+/* ---- Mealy tick 3-stratum & ring buffer ------------------------------------------------------ */
+
+typedef struct MealyTestLog
+{
+    uint32_t expected_timer_handle;
+    uint32_t expected_send_target;
+    uint32_t expected_spawn_parent;
+    uint32_t expected_reparent_child;
+    uint32_t expected_reparent_parent;
+    uint32_t expected_destroy_target;
+    uint32_t timer_fires;
+    uint32_t inbox_wakes;
+    uint32_t last_inbox_handle;
+    bool ctx_verified;
+    bool cmds_pushed;
+} MealyTestLog;
+
+static void MealyTestHandler(TrenchRowCtx *ctx, uint32_t self_handle, uint32_t slot)
+{
+    MealyTestLog *log = (MealyTestLog *)ctx->user;
+    if (!log)
+        return;
+
+    if (ctx->timer_fired && self_handle == log->expected_timer_handle)
+    {
+        log->timer_fires++;
+        log->ctx_verified = (ctx->self_handle == self_handle) && (ctx->slot == slot) &&
+                            (ctx->tick == 2u) && (ctx->dt_q10 == 1024u) &&
+                            (ctx->inputs != NULL) && (ctx->input_count == 1u) &&
+                            (ctx->inputs[0].tick == 2u) && !ctx->has_inbox &&
+                            trench_ctx_is_awake(ctx);
+
+        *ctx->flags = 0xCAFEu;
+        *ctx->yaw = 1.75f;
+        trench_ctx_mark_teleported(ctx);
+
+        bool ok = trench_ctx_emit_fx(ctx, (TrenchFxEvent){.fx_type = 42u,
+                                                          .flags = 3u,
+                                                          .source = self_handle,
+                                                          .pos_x_q10 = *ctx->pos_x,
+                                                          .pos_y_q10 = *ctx->pos_y,
+                                                          .pos_z_q10 = *ctx->pos_z,
+                                                          .param = 2.5f});
+        ok = ok && trench_ctx_push_cmd(ctx, (TrenchCmd){.type = TRENCH_CMD_SEND,
+                                                        .seq = 1u,
+                                                        .sender = self_handle,
+                                                        .target = log->expected_send_target});
+        ok = ok && trench_ctx_push_cmd(ctx, (TrenchCmd){.type = TRENCH_CMD_SPAWN_BODY,
+                                                        .seq = 2u,
+                                                        .sender = self_handle,
+                                                        .target = log->expected_spawn_parent,
+                                                        .arg0 = 0x55u,
+                                                        .arg1 = 10,
+                                                        .arg2 = 20,
+                                                        .arg3 = 30});
+        ok = ok && trench_ctx_push_cmd(ctx, (TrenchCmd){.type = TRENCH_CMD_REPARENT_BODY,
+                                                        .seq = 3u,
+                                                        .sender = self_handle,
+                                                        .target = log->expected_reparent_child,
+                                                        .arg0 = log->expected_reparent_parent});
+        ok = ok && trench_ctx_push_cmd(ctx, (TrenchCmd){.type = TRENCH_CMD_DESTROY_BODY,
+                                                        .seq = 4u,
+                                                        .sender = self_handle,
+                                                        .target = log->expected_destroy_target});
+        log->cmds_pushed = ok;
+    }
+    if (ctx->has_inbox)
+    {
+        log->inbox_wakes++;
+        log->last_inbox_handle = self_handle;
+    }
+}
+
+static TrenchWorld mt_w1, mt_w2, mt_srv, mt_cli;
+static TrenchWorldRing mt_ring;
+
+static void MealyStratum1And2Checks(void)
+{
+    trench_world_init(&mt_w1);
+    uint32_t a = trench_body_spawn(&mt_w1.bodies);
+    uint32_t b = trench_body_spawn(&mt_w1.bodies);
+    uint32_t c = trench_body_spawn(&mt_w1.bodies);
+    uint32_t d = trench_body_spawn(&mt_w1.bodies);
+    Check(a != TRENCH_HANDLE_NIL && b != TRENCH_HANDLE_NIL && c != TRENCH_HANDLE_NIL &&
+              d != TRENCH_HANDLE_NIL,
+          "mealy test bodies spawn");
+
+    uint32_t sa = trench_handle_slot(a);
+    uint32_t sb = trench_handle_slot(b);
+    mt_w1.bodies.awake[sa >> 6] |= (UINT64_C(1) << (sa & 63u));
+    mt_w1.bodies.col_vel_x[sa] = 1024;
+    mt_w1.bodies.col_vel_y[sa] = -2048;
+    mt_w1.bodies.col_vel_z[sa] = 512;
+    mt_w1.bodies.col_next_think_tick[sa] = 3u;
+
+    /* b is asleep: clear its awake bit so Stratum 1 must not integrate its velocity. */
+    mt_w1.bodies.awake[sb >> 6] &= ~(UINT64_C(1) << (sb & 63u));
+    mt_w1.bodies.col_pos_x[sb] = 100;
+    mt_w1.bodies.col_vel_x[sb] = 1024;
+
+    MealyTestLog log = {0};
+    log.expected_timer_handle = a;
+    log.expected_send_target = b;
+    log.expected_spawn_parent = a;
+    log.expected_reparent_child = c;
+    log.expected_reparent_parent = b;
+    log.expected_destroy_target = d;
+    mt_w1.body_handler = MealyTestHandler;
+    mt_w1.handler_user = &log;
+
+    TrenchInputCmd in = {.tick = 0u, .player_id = 1u};
+    trench_world_step(&mt_w1, &in, 1u, 1024u);
+    Check(mt_w1.tick == 1u, "tick advances to 1");
+    Check(mt_w1.bodies.col_pos_x[sa] == 1024 && mt_w1.bodies.col_pos_y[sa] == -2048 &&
+              mt_w1.bodies.col_pos_z[sa] == 512 && mt_w1.bodies.col_prev_x[sa] == 0,
+          "stratum 1 integrates awake velocity and saves prev");
+    Check(mt_w1.bodies.col_pos_x[sb] == 100, "stratum 1 skips integration when awake bit is clear");
+    Check(mt_w1.bodies.col_next_think_tick[sa] == 3u && log.timer_fires == 0u,
+          "timer does not fire before next_think_tick");
+
+    in.tick = 1u;
+    trench_world_step(&mt_w1, &in, 1u, 1024u);
+    Check(mt_w1.bodies.col_pos_x[sa] == 2048 && mt_w1.bodies.col_prev_x[sa] == 1024 &&
+              log.timer_fires == 0u,
+          "stratum 1 integrates tick 2 without premature timer trigger");
+
+    in.tick = 2u;
+    trench_world_step(&mt_w1, &in, 1u, 1024u);
+    Check(log.timer_fires == 1u && log.ctx_verified && log.cmds_pushed,
+          "stratum 1 timer fires at next_think_tick and triggers stratum 2 handler");
+    Check(mt_w1.bodies.col_next_think_tick[sa] == 0u, "timer clears next_think_tick upon firing");
+    Check(mt_w1.bodies.col_flags[sa] == 0xCAFEu && mt_w1.bodies.col_yaw[sa] == 1.75f &&
+              ((mt_w1.bodies.teleported[sa >> 6] >> (sa & 63u)) & UINT64_C(1)) == UINT64_C(1),
+          "stratum 2 handler mutates own row columns and teleported bit");
+    Check(mt_w1.fx_count == 1u && mt_w1.fx_queue[0].fx_type == 42u &&
+              mt_w1.fx_queue[0].source == a && mt_w1.fx_queue[0].pos_x_q10 == 3072 &&
+              mt_w1.fx_queue[0].param == 2.5f,
+          "stratum 2 emits TrenchFxEvent with row coordinates");
+    Check(!trench_body_alive(&mt_w1.bodies, d), "stratum 3 executes TRENCH_CMD_DESTROY_BODY");
+
+    uint32_t spawned = trench_handle_pack(1u, 4u);
+    Check(trench_body_alive(&mt_w1.bodies, spawned) &&
+              mt_w1.bodies.col_parent[4] == a &&
+              mt_w1.bodies.col_flags[4] == 0x55u &&
+              mt_w1.world_x[4] == 3072 + 10 &&
+              mt_w1.world_y[4] == -6144 + 20 &&
+              mt_w1.world_z[4] == 1536 + 30,
+          "stratum 3 executes TRENCH_CMD_SPAWN_BODY parented with propagated world coords");
+    Check(mt_w1.bodies.col_parent[trench_handle_slot(c)] == b,
+          "stratum 3 executes TRENCH_CMD_REPARENT_BODY");
+    Check(((mt_w1.inbox_mask[sb >> 6] >> (sb & 63u)) & UINT64_C(1)) == UINT64_C(1),
+          "stratum 3 TRENCH_CMD_SEND sets recipient inbox_mask bit");
+
+    in.tick = 3u;
+    trench_world_step(&mt_w1, &in, 1u, 1024u);
+    Check(log.inbox_wakes == 1u && log.last_inbox_handle == b,
+          "TRENCH_CMD_SEND wakes recipient in stratum 2 on the following tick");
+}
+
+static void MealyDeterminismChecks(void)
+{
+    trench_world_init(&mt_w1);
+    trench_world_init(&mt_w2);
+
+    uint32_t h1[4], h2[4];
+    for (int i = 0; i < 4; i++)
+    {
+        h1[i] = trench_body_spawn(&mt_w1.bodies);
+        h2[i] = trench_body_spawn(&mt_w2.bodies);
+        Check(h1[i] == h2[i] && h1[i] != TRENCH_HANDLE_NIL, "deterministic initial handles match");
+        uint32_t s = trench_handle_slot(h1[i]);
+        mt_w1.bodies.col_pos_x[s] = mt_w2.bodies.col_pos_x[s] = (i + 1) * 100;
+        mt_w1.bodies.col_pos_y[s] = mt_w2.bodies.col_pos_y[s] = (i + 1) * -50;
+        mt_w1.bodies.col_pos_z[s] = mt_w2.bodies.col_pos_z[s] = (i + 1) * 25;
+        mt_w1.bodies.col_vel_x[s] = mt_w2.bodies.col_vel_x[s] = 64;
+        mt_w1.bodies.awake[s >> 6] |= (UINT64_C(1) << (s & 63u));
+        mt_w2.bodies.awake[s >> 6] |= (UINT64_C(1) << (s & 63u));
+    }
+
+    trench_world_step(&mt_w1, NULL, 0u, 1024u);
+    trench_world_step(&mt_w2, NULL, 0u, 1024u);
+
+    TrenchCmd cmds[8] = {
+        {.type = TRENCH_CMD_SPAWN_BODY, .seq = 1u, .sender = h1[0], .target = TRENCH_HANDLE_NIL, .arg0 = 1u, .arg1 = 11, .arg2 = 22, .arg3 = 33},
+        {.type = TRENCH_CMD_SPAWN_BODY, .seq = 2u, .sender = h1[0], .target = h1[0], .arg0 = 2u, .arg1 = 44, .arg2 = 55, .arg3 = 66},
+        {.type = TRENCH_CMD_SEND, .seq = 3u, .sender = h1[0], .target = h1[1]},
+        {.type = TRENCH_CMD_REPARENT_BODY, .seq = 4u, .sender = h1[0], .target = h1[2], .arg0 = h1[0]},
+        {.type = TRENCH_CMD_REPARENT_BODY, .seq = 5u, .sender = h1[1], .target = h1[1], .arg0 = h1[2]},
+        {.type = TRENCH_CMD_DESTROY_BODY, .seq = 6u, .sender = h1[0], .target = h1[3]},
+        {.type = TRENCH_CMD_SEND, .seq = 7u, .sender = h1[1], .target = h1[0]},
+        {.type = TRENCH_CMD_SPAWN_BODY, .seq = 8u, .sender = h1[1], .target = h1[1], .arg0 = 3u, .arg1 = -7, .arg2 = 8, .arg3 = -9},
+    };
+
+    for (int i = 0; i < 8; i++)
+        Check(trench_world_push_cmd(&mt_w1, cmds[i]), "forward command push succeeds");
+    for (int i = 7; i >= 0; i--)
+        Check(trench_world_push_cmd(&mt_w2, cmds[i]), "reverse command push succeeds");
+
+    trench_world_step(&mt_w1, NULL, 0u, 1024u);
+    trench_world_step(&mt_w2, NULL, 0u, 1024u);
+
+    Check(mt_w1.tick == mt_w2.tick &&
+              memcmp(&mt_w1.bodies, &mt_w2.bodies, sizeof mt_w1.bodies) == 0 &&
+              memcmp(&mt_w1.renderables, &mt_w2.renderables, sizeof mt_w1.renderables) == 0 &&
+              memcmp(&mt_w1.iso_actors, &mt_w2.iso_actors, sizeof mt_w1.iso_actors) == 0 &&
+              memcmp(mt_w1.world_x, mt_w2.world_x, sizeof mt_w1.world_x) == 0 &&
+              memcmp(mt_w1.world_y, mt_w2.world_y, sizeof mt_w1.world_y) == 0 &&
+              memcmp(mt_w1.world_z, mt_w2.world_z, sizeof mt_w1.world_z) == 0 &&
+              memcmp(mt_w1.depth, mt_w2.depth, sizeof mt_w1.depth) == 0 &&
+              memcmp(mt_w1.inbox_mask, mt_w2.inbox_mask, sizeof mt_w1.inbox_mask) == 0,
+          "stratum 3 canonical sort makes opposite-order command pushes bit-identical");
+}
+
+static void MealyHierarchyChecks(void)
+{
+    trench_world_init(&mt_w1);
+    uint32_t a = trench_body_spawn(&mt_w1.bodies);
+    uint32_t b = trench_body_spawn(&mt_w1.bodies);
+    uint32_t d[10];
+    for (int i = 0; i < 10; i++)
+    {
+        d[i] = trench_body_spawn(&mt_w1.bodies);
+        uint32_t s = trench_handle_slot(d[i]);
+        mt_w1.bodies.col_pos_x[s] = 100;
+        mt_w1.bodies.col_pos_y[s] = 200;
+        mt_w1.bodies.col_pos_z[s] = -50;
+    }
+
+    /* Self-parenting a -> a is refused. */
+    trench_world_push_cmd(&mt_w1, (TrenchCmd){.type = TRENCH_CMD_REPARENT_BODY, .target = a, .arg0 = a});
+    trench_world_step(&mt_w1, NULL, 0u, 0u);
+    Check(mt_w1.bodies.col_parent[trench_handle_slot(a)] == TRENCH_HANDLE_NIL,
+          "self-parenting is refused");
+
+    /* 2-cycle a -> b -> a is refused. */
+    trench_world_push_cmd(&mt_w1, (TrenchCmd){.type = TRENCH_CMD_REPARENT_BODY, .target = b, .arg0 = a});
+    trench_world_step(&mt_w1, NULL, 0u, 0u);
+    Check(mt_w1.bodies.col_parent[trench_handle_slot(b)] == a, "b parents under a");
+    trench_world_push_cmd(&mt_w1, (TrenchCmd){.type = TRENCH_CMD_REPARENT_BODY, .target = a, .arg0 = b});
+    trench_world_step(&mt_w1, NULL, 0u, 0u);
+    Check(mt_w1.bodies.col_parent[trench_handle_slot(a)] == TRENCH_HANDLE_NIL &&
+              mt_w1.bodies.col_parent[trench_handle_slot(b)] == a,
+          "2-cycle reparenting is refused");
+
+    /* Depth-8 chain d0 -> d1 -> ... -> d8 succeeds and propagates world_{x,y,z}. */
+    for (int i = 1; i <= 8; i++)
+    {
+        trench_world_push_cmd(&mt_w1, (TrenchCmd){.type = TRENCH_CMD_REPARENT_BODY, .target = d[i], .arg0 = d[i - 1]});
+        trench_world_step(&mt_w1, NULL, 0u, 0u);
+        Check(mt_w1.bodies.col_parent[trench_handle_slot(d[i])] == d[i - 1],
+              "chain link up to depth 8 succeeds");
+    }
+    for (int i = 0; i <= 8; i++)
+    {
+        uint32_t s = trench_handle_slot(d[i]);
+        Check(mt_w1.depth[s] == (uint8_t)i &&
+                  mt_w1.world_x[s] == (i + 1) * 100 &&
+                  mt_w1.world_y[s] == (i + 1) * 200 &&
+                  mt_w1.world_z[s] == (i + 1) * -50,
+              "depth-8 hierarchy propagates world_{x,y,z} accurately");
+    }
+
+    /* Depth-9 chain d9 -> d8 is refused, and attaching d0 under a (making d8 depth 9) is refused. */
+    trench_world_push_cmd(&mt_w1, (TrenchCmd){.type = TRENCH_CMD_REPARENT_BODY, .target = d[9], .arg0 = d[8]});
+    trench_world_step(&mt_w1, NULL, 0u, 0u);
+    Check(mt_w1.bodies.col_parent[trench_handle_slot(d[9])] == TRENCH_HANDLE_NIL &&
+              mt_w1.depth[trench_handle_slot(d[9])] == 0u,
+          "depth-9 reparenting is refused");
+    trench_world_push_cmd(&mt_w1, (TrenchCmd){.type = TRENCH_CMD_REPARENT_BODY, .target = d[0], .arg0 = a});
+    trench_world_step(&mt_w1, NULL, 0u, 0u);
+    Check(mt_w1.bodies.col_parent[trench_handle_slot(d[0])] == TRENCH_HANDLE_NIL,
+          "reparenting root whose subtree would exceed depth 8 is refused");
+
+    /* Destroying intermediate node d4 detaches d5 cleanly and updates d5..d8 world coords. */
+    trench_world_push_cmd(&mt_w1, (TrenchCmd){.type = TRENCH_CMD_DESTROY_BODY, .target = d[4]});
+    trench_world_step(&mt_w1, NULL, 0u, 0u);
+    Check(!trench_body_alive(&mt_w1.bodies, d[4]), "intermediate node d4 is destroyed");
+    Check(mt_w1.bodies.col_parent[trench_handle_slot(d[5])] == TRENCH_HANDLE_NIL,
+          "destroying intermediate node detaches its child");
+    for (int i = 5; i <= 8; i++)
+    {
+        uint32_t s = trench_handle_slot(d[i]);
+        Check(mt_w1.depth[s] == (uint8_t)(i - 5) &&
+                  mt_w1.world_x[s] == (i - 4) * 100 &&
+                  mt_w1.world_y[s] == (i - 4) * 200 &&
+                  mt_w1.world_z[s] == (i - 4) * -50,
+              "detached subtree recomputes depths and world coords from new root");
+    }
+}
+
+static void MealyRingChecks(void)
+{
+    trench_world_init(&mt_srv);
+    trench_world_init(&mt_cli);
+    trench_world_ring_init(&mt_ring);
+
+    uint32_t b0 = trench_body_spawn(&mt_srv.bodies);
+    uint32_t b1 = trench_body_spawn(&mt_srv.bodies);
+    uint32_t r0 = trench_renderable_spawn(&mt_srv.renderables);
+    uint32_t ia0 = trench_iso_actor_spawn(&mt_srv.iso_actors);
+    Check(b0 != TRENCH_HANDLE_NIL && b1 != TRENCH_HANDLE_NIL && r0 != TRENCH_HANDLE_NIL &&
+              ia0 != TRENCH_HANDLE_NIL,
+          "ring test baseline entities spawn");
+
+    uint8_t delta_buf[16384];
+    size_t delta_bytes = 0u;
+
+    /* Fill all 32 ring slots (ticks 0..31), verify tick 0 stays valid at tick 31. */
+    for (uint32_t t = 0u; t < TRENCH_SNAPSHOT_RING_SIZE; t++)
+    {
+        trench_world_ring_push(&mt_ring, &mt_srv);
+        if (t + 1u < TRENCH_SNAPSHOT_RING_SIZE)
+            trench_world_step(&mt_srv, NULL, 0u, 1024u);
+    }
+    Check(mt_srv.tick == 31u, "server reaches tick 31");
+    Check(trench_world_ring_write_delta(&mt_ring, 0u, &mt_srv, delta_buf, sizeof delta_buf, &delta_bytes),
+          "tick 0 remains valid across 32-slot ring");
+
+    /* Advancing to tick 32 and pushing evicts tick 0. */
+    trench_world_step(&mt_srv, NULL, 0u, 1024u);
+    trench_world_ring_push(&mt_ring, &mt_srv);
+    Check(mt_srv.tick == 32u, "server reaches tick 32");
+    Check(!trench_world_ring_write_delta(&mt_ring, 0u, &mt_srv, delta_buf, sizeof delta_buf, &delta_bytes),
+          "pushing tick 32 evicts tick 0 from 32-slot ring");
+
+    /* Baseline at tick 32 -> diverge across spawns, updates, destroys, and Q10 clamping. */
+    memcpy(&mt_cli, &mt_srv, sizeof mt_cli);
+    uint32_t s0 = trench_handle_slot(b0);
+    mt_srv.bodies.col_pos_x[s0] = 99999999;
+    mt_srv.bodies.col_pos_y[s0] = -99999999;
+    mt_srv.bodies.col_yaw[s0] = 2.25f;
+    mt_srv.bodies.col_flags[s0] = 0x1234u;
+    mt_srv.iso_actors.col_elevation[trench_handle_slot(ia0)] = 99999999;
+
+    Check(trench_renderable_destroy(&mt_srv.renderables, r0), "ring delta destroys r0");
+    uint32_t r1 = trench_renderable_spawn(&mt_srv.renderables);
+    mt_srv.renderables.col_tint[trench_handle_slot(r1)] = (TrenchColor){10, 20, 30, 255};
+    uint32_t ia1 = trench_iso_actor_spawn(&mt_srv.iso_actors);
+    mt_srv.iso_actors.col_hex_q[trench_handle_slot(ia1)] = -4;
+
+    trench_world_push_cmd(&mt_srv, (TrenchCmd){.type = TRENCH_CMD_DESTROY_BODY, .seq = 1u, .target = b1});
+    trench_world_step(&mt_srv, NULL, 0u, 1024u);
+    trench_world_push_cmd(&mt_srv, (TrenchCmd){.type = TRENCH_CMD_SPAWN_BODY,
+                                               .seq = 2u,
+                                               .sender = b0,
+                                               .target = b0,
+                                               .arg0 = 0x77u,
+                                               .arg1 = 500,
+                                               .arg2 = -600,
+                                               .arg3 = 700});
+    trench_world_step(&mt_srv, NULL, 0u, 1024u);
+
+    /* Newly spawned b2 reused b1's slot (slot 1, gen 2). Test wire Q10 clamping on an unclamped value too. */
+    uint32_t b2 = trench_handle_pack(2u, trench_handle_slot(b1));
+    uint32_t s2 = trench_handle_slot(b2);
+    mt_srv.bodies.col_pos_z[s2] = 12345678;
+
+    Check(trench_world_ring_write_delta(&mt_ring, 32u, &mt_srv, delta_buf, sizeof delta_buf, &delta_bytes) &&
+              delta_bytes > 0u,
+          "ring delta writes across spawns, updates, destroys, and Q10 clamping");
+    Check(trench_world_ring_read_delta(&mt_ring, 32u, &mt_cli, delta_buf, delta_bytes),
+          "ring delta reads back onto client world");
+    Check(mt_cli.tick == 34u, "client world adopts server tick");
+    Check(trench_body_alive(&mt_cli.bodies, b0) && !trench_body_alive(&mt_cli.bodies, b1) &&
+              trench_body_alive(&mt_cli.bodies, b2),
+          "ring delta reconstructs spawned, destroyed, and reused handles");
+    Check(mt_cli.bodies.col_pos_x[s0] == 8388607 && mt_cli.bodies.col_pos_y[s0] == -8388608 &&
+              mt_cli.bodies.col_yaw[s0] == 2.25f && mt_cli.bodies.col_flags[s0] == 0x1234u,
+          "ring delta reconstructs clamped Q10 and updated body fields");
+    Check(mt_cli.bodies.col_pos_z[s2] == 8388607, "ring delta clamps unclamped Q10 values on the wire");
+    Check(mt_cli.world_x[s2] == 8388607 + 500 && mt_cli.world_y[s2] == -8388608 - 600,
+          "ring delta propagates parented world coordinates after reconstruction");
+    Check(!trench_renderable_alive(&mt_cli.renderables, r0) &&
+              trench_renderable_alive(&mt_cli.renderables, r1) &&
+              mt_cli.renderables.col_tint[trench_handle_slot(r1)].r == 10 &&
+              trench_iso_actor_alive(&mt_cli.iso_actors, ia1) &&
+              mt_cli.iso_actors.col_hex_q[trench_handle_slot(ia1)] == -4 &&
+              mt_cli.iso_actors.col_elevation[trench_handle_slot(ia0)] == 8388607,
+          "ring delta reconstructs renderable and iso_actor tables with Q10 clamp");
+}
+
+static void MealyTickChecks(void)
+{
+    MealyStratum1And2Checks();
+    MealyDeterminismChecks();
+    MealyHierarchyChecks();
+    MealyRingChecks();
+}
+
+/* ---- Verified Binary Assets (.rig_c, .spr_c, .map_c, .font_c) -------------------------------- */
+
+static void BinAssetsChecks(void)
+{
+    /* 1. .rig_c roundtrip */
+    TrenchRigCBone bones[2] = {0};
+    strcpy(bones[0].name, "root");
+    bones[0].parent = -1;
+    bones[0].rest[0] = 1.0f;
+    bones[0].rest[5] = 1.0f;
+    bones[0].rest[10] = 1.0f;
+    strcpy(bones[1].name, "child");
+    bones[1].parent = 0;
+    bones[1].rest[0] = 1.0f;
+    bones[1].rest[5] = 1.0f;
+    bones[1].rest[10] = 1.0f;
+    bones[1].rest[3] = 2.0f;
+
+    TrenchRigCVertex verts[2] = {
+        {.bone = {0, 1, 0, 0}, .weight = {0.5f, 0.5f, 0.0f, 0.0f}},
+        {.bone = {1, 0, 0, 0}, .weight = {1.0f, 0.0f, 0.0f, 0.0f}},
+    };
+    TrenchRigCClip clips[2] = {
+        {.name = "idle", .firstFrame = 0u, .frameCount = 2u},
+        {.name = "walk", .firstFrame = 2u, .frameCount = 1u},
+    };
+    float poses[3 * 2 * 12];
+    for (size_t i = 0; i < sizeof poses / sizeof poses[0]; i++)
+        poses[i] = (float)(i + 1) * 0.25f;
+
+    TrenchRigCData rig_in = {.fps = 30.0f,
+                             .boneCount = 2u,
+                             .vertexCount = 2u,
+                             .clipCount = 2u,
+                             .frameCount = 3u,
+                             .bones = bones,
+                             .vertices = verts,
+                             .clips = clips,
+                             .poses = poses};
+    unsigned char *rig_bytes = NULL;
+    uint32_t rig_size = 0u;
+    Check(TrenchRigCWrite(&rig_in, &rig_bytes, &rig_size) && rig_bytes != NULL && (rig_size % 16u) == 0u,
+          ".rig_c writes cleanly");
+    TrenchBinView rig_view;
+    TrenchRigCData rig_out;
+    Check(TrenchBinViewOpen(&rig_view, rig_bytes, rig_size, TRENCH_MAGIC_RIGC) &&
+              TrenchRigCRead(&rig_view, &rig_out) &&
+              rig_out.fps == 30.0f && rig_out.boneCount == 2u && rig_out.vertexCount == 2u &&
+              rig_out.clipCount == 2u && rig_out.frameCount == 3u &&
+              memcmp(rig_out.bones, bones, sizeof bones) == 0 &&
+              memcmp(rig_out.vertices, verts, sizeof verts) == 0 &&
+              memcmp(rig_out.clips, clips, sizeof clips) == 0 &&
+              memcmp(rig_out.poses, poses, sizeof poses) == 0,
+          ".rig_c roundtrips through TrenchBinViewOpen and TrenchRigCRead");
+
+    /* 2. .spr_c roundtrip */
+    unsigned char spr_pixels[16u * 16u * 4u];
+    memset(spr_pixels, 0xAB, sizeof spr_pixels);
+    TrenchSprCFrame spr_frames[2] = {
+        {.x = 0u, .y = 0u, .w = 8u, .h = 8u, .ox = 1u, .oy = 1u, .ow = 6u, .oh = 6u},
+        {.x = 8u, .y = 0u, .w = 8u, .h = 8u, .ox = 8u, .oy = 2u, .ow = 4u, .oh = 4u},
+    };
+    TrenchSprCData spr_in = {.meta = {.width = 16u, .height = 16u, .frameCount = 2u, .flags = 3u},
+                             .frames = spr_frames,
+                             .pixels = spr_pixels};
+    unsigned char *spr_bytes = NULL;
+    uint32_t spr_size = 0u;
+    Check(TrenchSprCWrite(&spr_in, &spr_bytes, &spr_size) && spr_bytes != NULL, ".spr_c writes cleanly");
+    TrenchBinView spr_view;
+    TrenchSprCData spr_out;
+    Check(TrenchBinViewOpen(&spr_view, spr_bytes, spr_size, TRENCH_MAGIC_SPRC) &&
+              TrenchSprCRead(&spr_view, &spr_out) &&
+              memcmp(&spr_out.meta, &spr_in.meta, sizeof spr_in.meta) == 0 &&
+              memcmp(spr_out.frames, spr_frames, sizeof spr_frames) == 0 &&
+              memcmp(spr_out.pixels, spr_pixels, sizeof spr_pixels) == 0,
+          ".spr_c roundtrips through TrenchBinViewOpen and TrenchSprCRead");
+
+    /* 3. .map_c roundtrip */
+    uint8_t map_terr[24], map_wall[24];
+    uint32_t map_prop[24];
+    for (uint32_t i = 0; i < 24u; i++)
+    {
+        map_terr[i] = (uint8_t)(i + 1u);
+        map_wall[i] = (uint8_t)(i ^ 0x5Au);
+        map_prop[i] = i * 100u + 7u;
+    }
+    TrenchMapCData map_in = {.header = {.width = 4u, .height = 3u, .levels = 2u, .flags = 9u},
+                             .terrain = map_terr,
+                             .walls = map_wall,
+                             .props = map_prop};
+    unsigned char *map_bytes = NULL;
+    uint32_t map_size = 0u;
+    Check(TrenchMapCWrite(&map_in, &map_bytes, &map_size) && map_bytes != NULL, ".map_c writes cleanly");
+    TrenchBinView map_view;
+    TrenchMapCData map_out;
+    Check(TrenchBinViewOpen(&map_view, map_bytes, map_size, TRENCH_MAGIC_MAPC) &&
+              TrenchMapCRead(&map_view, &map_out) &&
+              memcmp(&map_out.header, &map_in.header, sizeof map_in.header) == 0 &&
+              memcmp(map_out.terrain, map_terr, sizeof map_terr) == 0 &&
+              memcmp(map_out.walls, map_wall, sizeof map_wall) == 0 &&
+              memcmp(map_out.props, map_prop, sizeof map_prop) == 0,
+          ".map_c roundtrips through TrenchBinViewOpen and TrenchMapCRead");
+
+    /* 4. .font_c roundtrip */
+    unsigned char font_pixels[16u * 16u * 4u];
+    memset(font_pixels, 0xFF, sizeof font_pixels);
+    TrenchFontCGlyph glyphs[2] = {
+        {.codepoint = 'A', .x = 0u, .y = 0u, .w = 8u, .h = 16u, .xoff = 0, .yoff = 0, .xadvance = 8},
+        {.codepoint = 'B', .x = 8u, .y = 0u, .w = 8u, .h = 16u, .xoff = 0, .yoff = 0, .xadvance = 8},
+    };
+    TrenchFontCData font_in = {
+        .header = {.atlas_width = 16u,
+                   .atlas_height = 16u,
+                   .line_height = 16u,
+                   .base_size = 16u,
+                   .white_x = 15u,
+                   .white_y = 15u},
+        .glyphCount = 2u,
+        .glyphs = glyphs,
+        .pixels = font_pixels};
+    unsigned char *font_bytes = NULL;
+    uint32_t font_size = 0u;
+    Check(TrenchFontCWrite(&font_in, &font_bytes, &font_size) && font_bytes != NULL, ".font_c writes cleanly");
+    TrenchBinView font_view;
+    TrenchFontCData font_out;
+    Check(TrenchBinViewOpen(&font_view, font_bytes, font_size, TRENCH_MAGIC_FNTC) &&
+              TrenchFontCRead(&font_view, &font_out) &&
+              memcmp(&font_out.header, &font_in.header, sizeof font_in.header) == 0 &&
+              font_out.glyphCount == 2u &&
+              memcmp(font_out.glyphs, glyphs, sizeof glyphs) == 0 &&
+              memcmp(font_out.pixels, font_pixels, sizeof font_pixels) == 0,
+          ".font_c roundtrips through TrenchBinViewOpen and TrenchFontCRead");
+
+    /* 5. Adversarial corruption: unaligned section offset */
+    unsigned char *corrupt = malloc(map_size);
+    Check(corrupt != NULL, "corruption scratch allocates");
+    if (corrupt)
+    {
+        memcpy(corrupt, map_bytes, map_size);
+        TrenchBinSection sec;
+        memcpy(&sec, corrupt + sizeof(TrenchBinHeader), sizeof sec);
+        sec.offset += 1u;
+        memcpy(corrupt + sizeof(TrenchBinHeader), &sec, sizeof sec);
+        Check(!TrenchBinViewOpen(&map_view, corrupt, map_size, TRENCH_MAGIC_MAPC),
+              "unaligned section offset is rejected");
+
+        /* Truncated buffer */
+        Check(!TrenchBinViewOpen(&map_view, map_bytes, map_size - 1u, TRENCH_MAGIC_MAPC),
+              "truncated buffer (size - 1) is rejected");
+        Check(!TrenchBinViewOpen(&map_view, map_bytes, 12u, TRENCH_MAGIC_MAPC),
+              "truncated buffer below header size is rejected");
+
+        /* UINT32_MAX count*stride overflow in section table and builder */
+        memcpy(corrupt, map_bytes, map_size);
+        memcpy(&sec, corrupt + sizeof(TrenchBinHeader), sizeof sec);
+        sec.count = UINT32_MAX;
+        sec.stride = 16u;
+        memcpy(corrupt + sizeof(TrenchBinHeader), &sec, sizeof sec);
+        Check(!TrenchBinViewOpen(&map_view, corrupt, map_size, TRENCH_MAGIC_MAPC),
+              "UINT32_MAX count*stride overflow in section table is rejected");
+        free(corrupt);
+    }
+
+    TrenchBinBuilder overflow_builder;
+    TrenchBinBuilderInit(&overflow_builder, TRENCH_MAGIC_MAPC);
+    Check(!TrenchBinBuilderAddSection(&overflow_builder, TRENCH_TAG_PROP, map_prop, UINT32_MAX, 4u),
+          "TrenchBinBuilderAddSection rejects UINT32_MAX count*stride overflow");
+    TrenchBinBuilderFree(&overflow_builder);
+
+    /* Map header dimensions that overflow 32-bit cell count */
+    {
+        TrenchBinBuilder b;
+        TrenchBinBuilderInit(&b, TRENCH_MAGIC_MAPC);
+        TrenchMapCHeader bad_map_hdr = {.width = 65536u, .height = 65536u, .levels = 1u, .flags = 0u};
+        unsigned char *bad_bytes = NULL;
+        uint32_t bad_size = 0u;
+        uint8_t dummy1 = 0u;
+        uint32_t dummy4 = 0u;
+        if (TrenchBinBuilderAddSection(&b, TRENCH_TAG_HEAD, &bad_map_hdr, 1u, sizeof bad_map_hdr) &&
+            TrenchBinBuilderAddSection(&b, TRENCH_TAG_TERR, &dummy1, 1u, 1u) &&
+            TrenchBinBuilderAddSection(&b, TRENCH_TAG_WALL, &dummy1, 1u, 1u) &&
+            TrenchBinBuilderAddSection(&b, TRENCH_TAG_PROP, &dummy4, 1u, 4u) &&
+            TrenchBinBuilderFinish(&b, &bad_bytes, &bad_size))
+        {
+            TrenchBinView v;
+            TrenchMapCData mo;
+            Check(TrenchBinViewOpen(&v, bad_bytes, bad_size, TRENCH_MAGIC_MAPC) &&
+                      !TrenchMapCValidate(&v) && !TrenchMapCRead(&v, &mo),
+                  "64-bit overflowing map dimensions are rejected");
+            free(bad_bytes);
+        }
+        else
+        {
+            TrenchBinBuilderFree(&b);
+            Check(false, "adversarial map container builds");
+        }
+    }
+
+    /* Cyclic bone parent in .rig_c (both Write refusal and crafted container Validate/Read refusal) */
+    {
+        TrenchRigCBone cyclic_bones[2] = {bones[0], bones[1]};
+        cyclic_bones[0].parent = 1;
+        cyclic_bones[1].parent = 0;
+        TrenchRigCData bad_rig = rig_in;
+        bad_rig.bones = cyclic_bones;
+        unsigned char *tmp = NULL;
+        uint32_t tmp_sz = 0u;
+        Check(!TrenchRigCWrite(&bad_rig, &tmp, &tmp_sz), "TrenchRigCWrite refuses cyclic bone parent");
+
+        TrenchRigCMeta meta = {rig_in.fps, rig_in.boneCount, rig_in.vertexCount, rig_in.clipCount, rig_in.frameCount};
+        TrenchBinBuilder b;
+        TrenchBinBuilderInit(&b, TRENCH_MAGIC_RIGC);
+        unsigned char *bad_bytes = NULL;
+        uint32_t bad_size = 0u;
+        if (TrenchBinBuilderAddSection(&b, TRENCH_TAG_META, &meta, 1u, sizeof meta) &&
+            TrenchBinBuilderAddSection(&b, TRENCH_TAG_BONE, cyclic_bones, 2u, sizeof(TrenchRigCBone)) &&
+            TrenchBinBuilderAddSection(&b, TRENCH_TAG_VERT, verts, 2u, sizeof(TrenchRigCVertex)) &&
+            TrenchBinBuilderAddSection(&b, TRENCH_TAG_CLIP, clips, 2u, sizeof(TrenchRigCClip)) &&
+            TrenchBinBuilderAddSection(&b, TRENCH_TAG_POSE, poses, 3u, 2u * 12u * sizeof(float)) &&
+            TrenchBinBuilderFinish(&b, &bad_bytes, &bad_size))
+        {
+            TrenchBinView v;
+            TrenchRigCData ro;
+            Check(TrenchBinViewOpen(&v, bad_bytes, bad_size, TRENCH_MAGIC_RIGC) &&
+                      !TrenchRigCValidate(&v) && !TrenchRigCRead(&v, &ro),
+                  "cyclic bone parent in .rig_c is rejected");
+            free(bad_bytes);
+        }
+        else
+        {
+            TrenchBinBuilderFree(&b);
+            Check(false, "adversarial cyclic rig container builds");
+        }
+    }
+
+    /* Out-of-range vertex bone index in .rig_c */
+    {
+        TrenchRigCVertex bad_verts[2] = {verts[0], verts[1]};
+        bad_verts[1].bone[2] = 2u; /* >= boneCount (2) */
+        TrenchRigCData bad_rig = rig_in;
+        bad_rig.vertices = bad_verts;
+        unsigned char *tmp = NULL;
+        uint32_t tmp_sz = 0u;
+        Check(!TrenchRigCWrite(&bad_rig, &tmp, &tmp_sz),
+              "TrenchRigCWrite refuses out-of-range vertex bone index");
+
+        TrenchRigCMeta meta = {rig_in.fps, rig_in.boneCount, rig_in.vertexCount, rig_in.clipCount, rig_in.frameCount};
+        TrenchBinBuilder b;
+        TrenchBinBuilderInit(&b, TRENCH_MAGIC_RIGC);
+        unsigned char *bad_bytes = NULL;
+        uint32_t bad_size = 0u;
+        if (TrenchBinBuilderAddSection(&b, TRENCH_TAG_META, &meta, 1u, sizeof meta) &&
+            TrenchBinBuilderAddSection(&b, TRENCH_TAG_BONE, bones, 2u, sizeof(TrenchRigCBone)) &&
+            TrenchBinBuilderAddSection(&b, TRENCH_TAG_VERT, bad_verts, 2u, sizeof(TrenchRigCVertex)) &&
+            TrenchBinBuilderAddSection(&b, TRENCH_TAG_CLIP, clips, 2u, sizeof(TrenchRigCClip)) &&
+            TrenchBinBuilderAddSection(&b, TRENCH_TAG_POSE, poses, 3u, 2u * 12u * sizeof(float)) &&
+            TrenchBinBuilderFinish(&b, &bad_bytes, &bad_size))
+        {
+            TrenchBinView v;
+            TrenchRigCData ro;
+            Check(TrenchBinViewOpen(&v, bad_bytes, bad_size, TRENCH_MAGIC_RIGC) &&
+                      !TrenchRigCValidate(&v) && !TrenchRigCRead(&v, &ro),
+                  "out-of-range vertex bone index in .rig_c is rejected");
+            free(bad_bytes);
+        }
+        else
+        {
+            TrenchBinBuilderFree(&b);
+            Check(false, "adversarial oob bone rig container builds");
+        }
+    }
+
+    /* Out-of-bounds white-pixel and glyph rect in .font_c */
+    {
+        TrenchFontCHeader bad_white = font_in.header;
+        bad_white.white_x = 16u;
+        TrenchFontCData bad_font = font_in;
+        bad_font.header = bad_white;
+        unsigned char *tmp = NULL;
+        uint32_t tmp_sz = 0u;
+        Check(!TrenchFontCWrite(&bad_font, &tmp, &tmp_sz),
+              "TrenchFontCWrite refuses out-of-bounds white pixel");
+
+        TrenchBinBuilder b;
+        TrenchBinBuilderInit(&b, TRENCH_MAGIC_FNTC);
+        unsigned char *bad_bytes = NULL;
+        uint32_t bad_size = 0u;
+        if (TrenchBinBuilderAddSection(&b, TRENCH_TAG_HEAD, &bad_white, 1u, sizeof bad_white) &&
+            TrenchBinBuilderAddSection(&b, TRENCH_TAG_GLYP, glyphs, 2u, sizeof(TrenchFontCGlyph)) &&
+            TrenchBinBuilderAddSection(&b, TRENCH_TAG_PIXL, font_pixels, 16u * 16u, 4u) &&
+            TrenchBinBuilderFinish(&b, &bad_bytes, &bad_size))
+        {
+            TrenchBinView v;
+            TrenchFontCData fo;
+            Check(TrenchBinViewOpen(&v, bad_bytes, bad_size, TRENCH_MAGIC_FNTC) &&
+                      !TrenchFontCValidate(&v) && !TrenchFontCRead(&v, &fo),
+                  "out-of-bounds white pixel in .font_c is rejected");
+            free(bad_bytes);
+        }
+        else
+        {
+            TrenchBinBuilderFree(&b);
+            Check(false, "adversarial white-pixel font container builds");
+        }
+
+        TrenchFontCGlyph bad_glyphs[2] = {glyphs[0], glyphs[1]};
+        bad_glyphs[1].x = 12u;
+        bad_glyphs[1].w = 8u; /* 12 + 8 = 20 > 16 */
+        bad_font = font_in;
+        bad_font.glyphs = bad_glyphs;
+        Check(!TrenchFontCWrite(&bad_font, &tmp, &tmp_sz),
+              "TrenchFontCWrite refuses out-of-bounds glyph rect");
+
+        TrenchBinBuilderInit(&b, TRENCH_MAGIC_FNTC);
+        bad_bytes = NULL;
+        bad_size = 0u;
+        if (TrenchBinBuilderAddSection(&b, TRENCH_TAG_HEAD, &font_in.header, 1u, sizeof font_in.header) &&
+            TrenchBinBuilderAddSection(&b, TRENCH_TAG_GLYP, bad_glyphs, 2u, sizeof(TrenchFontCGlyph)) &&
+            TrenchBinBuilderAddSection(&b, TRENCH_TAG_PIXL, font_pixels, 16u * 16u, 4u) &&
+            TrenchBinBuilderFinish(&b, &bad_bytes, &bad_size))
+        {
+            TrenchBinView v;
+            TrenchFontCData fo;
+            Check(TrenchBinViewOpen(&v, bad_bytes, bad_size, TRENCH_MAGIC_FNTC) &&
+                      !TrenchFontCValidate(&v) && !TrenchFontCRead(&v, &fo),
+                  "out-of-bounds glyph rect in .font_c is rejected");
+            free(bad_bytes);
+        }
+        else
+        {
+            TrenchBinBuilderFree(&b);
+            Check(false, "adversarial glyph font container builds");
+        }
+    }
+
+    /* Out-of-bounds frame and opaque rect in .spr_c */
+    {
+        TrenchSprCFrame bad_frames[2] = {spr_frames[0], spr_frames[1]};
+        bad_frames[0].w = 20u; /* 0 + 20 > 16 */
+        TrenchSprCData bad_spr = spr_in;
+        bad_spr.frames = bad_frames;
+        unsigned char *tmp = NULL;
+        uint32_t tmp_sz = 0u;
+        Check(!TrenchSprCWrite(&bad_spr, &tmp, &tmp_sz),
+              "TrenchSprCWrite refuses out-of-bounds frame rect");
+
+        TrenchBinBuilder b;
+        TrenchBinBuilderInit(&b, TRENCH_MAGIC_SPRC);
+        unsigned char *bad_bytes = NULL;
+        uint32_t bad_size = 0u;
+        if (TrenchBinBuilderAddSection(&b, TRENCH_TAG_META, &spr_in.meta, 1u, sizeof spr_in.meta) &&
+            TrenchBinBuilderAddSection(&b, TRENCH_TAG_FRAM, bad_frames, 2u, sizeof(TrenchSprCFrame)) &&
+            TrenchBinBuilderAddSection(&b, TRENCH_TAG_PIXL, spr_pixels, 16u * 16u, 4u) &&
+            TrenchBinBuilderFinish(&b, &bad_bytes, &bad_size))
+        {
+            TrenchBinView v;
+            TrenchSprCData so;
+            Check(TrenchBinViewOpen(&v, bad_bytes, bad_size, TRENCH_MAGIC_SPRC) &&
+                      !TrenchSprCValidate(&v) && !TrenchSprCRead(&v, &so),
+                  "out-of-bounds frame rect in .spr_c is rejected");
+            free(bad_bytes);
+        }
+        else
+        {
+            TrenchBinBuilderFree(&b);
+            Check(false, "adversarial frame spr container builds");
+        }
+
+        /* Opaque subrect inside atlas (x=10, w=4 <= 16) yet outside its own frame (x=0, w=8) */
+        bad_frames[0] = spr_frames[0];
+        bad_frames[0].ox = 10u;
+        bad_frames[0].ow = 4u;
+        Check(!TrenchSprCWrite(&bad_spr, &tmp, &tmp_sz),
+              "TrenchSprCWrite refuses opaque rect outside frame rect");
+
+        TrenchBinBuilderInit(&b, TRENCH_MAGIC_SPRC);
+        bad_bytes = NULL;
+        bad_size = 0u;
+        if (TrenchBinBuilderAddSection(&b, TRENCH_TAG_META, &spr_in.meta, 1u, sizeof spr_in.meta) &&
+            TrenchBinBuilderAddSection(&b, TRENCH_TAG_FRAM, bad_frames, 2u, sizeof(TrenchSprCFrame)) &&
+            TrenchBinBuilderAddSection(&b, TRENCH_TAG_PIXL, spr_pixels, 16u * 16u, 4u) &&
+            TrenchBinBuilderFinish(&b, &bad_bytes, &bad_size))
+        {
+            TrenchBinView v;
+            TrenchSprCData so;
+            Check(TrenchBinViewOpen(&v, bad_bytes, bad_size, TRENCH_MAGIC_SPRC) &&
+                      !TrenchSprCValidate(&v) && !TrenchSprCRead(&v, &so),
+                  "opaque rect outside frame rect in .spr_c is rejected");
+            free(bad_bytes);
+        }
+        else
+        {
+            TrenchBinBuilderFree(&b);
+            Check(false, "adversarial opaque-rect spr container builds");
+        }
+    }
+
+    free(rig_bytes);
+    free(spr_bytes);
+    free(map_bytes);
+    free(font_bytes);
+}
+
 int main(void)
 {
     ObjectsChecks();
@@ -773,6 +1567,8 @@ int main(void)
     BodyTableChecks();
     TfSoldierTableChecks();
     OtherKindChecks();
+    MealyTickChecks();
+    BinAssetsChecks();
     if (failures)
     {
         printf("headless sim: %d FAILURES\n", failures);

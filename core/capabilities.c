@@ -9,6 +9,7 @@
 #include "rlgl.h"
 #include "shader.h"
 #include <GL/gl.h>
+#include <stdlib.h>
 #include <string.h>
 static bool Has(const char *s, const char *name)
 {
@@ -141,4 +142,21 @@ bool CoreCheckGraphicsErrors(const char *where)
         ok = false;
     }
     return ok;
+}
+
+bool CorePreferCpuSkinning(void)
+{
+    const char *env = getenv("TRENCH_CPU_SKINNING");
+    if (env && env[0])
+        return env[0] != '0';
+    if (rlGetShaderIdDefault() == 0)
+        return false;
+    const char *renderer = (const char *)glGetString(GL_RENDERER);
+    if (!renderer)
+        return false;
+    /* Intel Gen4 / Gen4.5 (965GM GMA X3100, GMA 4500, Ironlake) incurs severe pull-constant stalls
+       on dynamic mat4 uniform indexing in skinning.vs; CPU SSE2 skinning + streaming VBO avoids it. */
+    return strstr(renderer, "965") != NULL || strstr(renderer, "X3100") != NULL ||
+           strstr(renderer, "GMA") != NULL || strstr(renderer, "Gen4") != NULL ||
+           strstr(renderer, "Eaglelake") != NULL || strstr(renderer, "Cantiga") != NULL;
 }
