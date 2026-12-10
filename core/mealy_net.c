@@ -8,6 +8,7 @@
 #include "core/mealy_net.h"
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 static TrenchWorld s_empty; /* zero baseline for FULL snapshots */
 static unsigned char s_scratch[MEALY_MAX_CHUNKS * MEALY_CHUNK_PAYLOAD];
@@ -127,12 +128,21 @@ static void ServerCmd(MealyNet *net, MealyActor *a, CoreNetReader *r) {
     cmd.seq = net->world->cmd_count; /* canonical sort keeps arrival order across actors */
     trench_world_push_cmd(net->world, cmd);
 }
-static void ServerAck(MealyActor *a, CoreNetReader *r, double now) {
+static void ServerAck(MealyNet *net, MealyActor *a, CoreNetReader *r, double now) {
     uint32_t ack_tick, ack_bits;
     if (!CoreNetReadU32(r, &ack_tick) || !CoreNetReadU32(r, &ack_bits)) return;
-    if ((int32_t)(ack_tick - a->acked) >= 0) { a->acked = ack_tick; a->ack_bits = ack_bits; }
+    if (a->status == MEALY_ACTOR_WELCOMED) {
+        if ((int32_t)(net->world->tick - ack_tick) >= 0) {
+            a->acked = ack_tick;
+            a->ack_bits = ack_bits;
+            a->status = MEALY_ACTOR_ACTIVE; /* first ACK doubles as READY */
+        }
+    } else if ((int32_t)(ack_tick - a->acked) >= 0 &&
+               (int32_t)(net->world->tick - ack_tick) >= 0) {
+        a->acked = ack_tick;
+        a->ack_bits = ack_bits;
+    }
     a->last_seen = now;
-    if (a->status == MEALY_ACTOR_WELCOMED) a->status = MEALY_ACTOR_ACTIVE; /* first ACK doubles as READY */
 }
 static void ServerSend(MealyNet *net) {
     for (uint32_t i = 0; i < MEALY_ACTORS; i++) {
@@ -166,44 +176,51 @@ static void ClientWelcome(MealyNet *net, CoreNetReader *r) {
 }
 static void ClientApply(MealyNet *net) {
     MealyAssembly *a = &net->asm_;
-    TrenchWorld scratch;
-    trench_world_init(&scratch);
-    scratch.ext_count = net->world->ext_count;
-    for (uint32_t i = 0u; i < scratch.ext_count; ++i) {
-        scratch.ext_tables[i] = net->world->ext_tables[i];
-        const TrenchTableVTable *vt = scratch.ext_tables[i].vt;
-        uint8_t *buf = scratch.ext_tables[i].ring_and_scratch_buf;
+    TrenchWorld *scratch = (TrenchWorld *)calloc(1, sizeof(*scratch));
+    if (!scratch) {
+        memset(a, 0, sizeof *a);
+        SendAck(net);
+        return;
+    }
+    trench_world_init(scratch);
+    scratch->ext_count = net->world->ext_count;
+    for (uint32_t i = 0u; i < scratch->ext_count; ++i) {
+        scratch->ext_tables[i] = net->world->ext_tables[i];
+        const TrenchTableVTable *vt = scratch->ext_tables[i].vt;
+        uint8_t *buf = scratch->ext_tables[i].ring_and_scratch_buf;
         if (vt != NULL && buf != NULL) {
-            scratch.ext_tables[i].table = buf + (size_t)(TRENCH_SNAPSHOT_RING_SIZE + 1u) * vt->byte_size;
+            scratch->ext_tables[i].table = buf + (size_t)(TRENCH_SNAPSHOT_RING_SIZE + 1u) * vt->byte_size;
         }
     }
     bool ok;
     if (a->kind == MEALY_MSG_WORLD_DELTA_CHUNK) {
-        ok = trench_world_ring_read_delta(&net->ring, a->base, &scratch, a->data, a->total);
+        ok = trench_world_ring_read_delta(&net->ring, a->base, scratch, a->data, a->total);
     } else {
         TrenchBitReader br;
         trench_br_init(&br, a->data, (size_t)a->total * 8u);
         uint32_t t = (uint32_t)trench_br_get_bits(&br, 32u);
-        ok = !br.overflow && trench_body_read_delta(&s_empty.bodies, &scratch.bodies, &br) && trench_renderable_read_delta(&s_empty.renderables, &scratch.renderables, &br) &&
-             trench_iso_actor_read_delta(&s_empty.iso_actors, &scratch.iso_actors, &br);
-        for (uint32_t i = 0u; ok && i < scratch.ext_count; ++i) {
-            const TrenchTableVTable *vt = scratch.ext_tables[i].vt;
-            void *dst_scratch = scratch.ext_tables[i].table;
-            const uint8_t *buf = scratch.ext_tables[i].ring_and_scratch_buf;
+        ok = !br.overflow && trench_body_read_delta(&s_empty.bodies, &scratch->bodies, &br) &&
+             trench_renderable_read_delta(&s_empty.renderables, &scratch->renderables, &br) &&
+             trench_iso_actor_read_delta(&s_empty.iso_actors, &scratch->iso_actors, &br);
+        for (uint32_t i = 0u; ok && i < scratch->ext_count; ++i) {
+            const TrenchTableVTable *vt = scratch->ext_tables[i].vt;
+            void *dst_scratch = scratch->ext_tables[i].table;
+            const uint8_t *buf = scratch->ext_tables[i].ring_and_scratch_buf;
             if (vt == NULL || dst_scratch == NULL || buf == NULL) continue;
             const void *empty_ext = buf + (size_t)TRENCH_SNAPSHOT_RING_SIZE * vt->byte_size;
             ok = vt->read_delta(empty_ext, dst_scratch, &br);
         }
-        ok = ok && !br.overflow;
-        scratch.tick = t;
+        ok = ok && !br.overflow && ((br.bit_pos + 7u) >> 3) == (size_t)a->total;
+        scratch->tick = t;
+        if (ok) trench_world_rebuild_hierarchy(scratch);
     }
-    if (ok && net->state != MEALY_CLIENT_BUILDING && (int32_t)(scratch.tick - net->tick) <= 0) ok = false; /* monotonic */
-    if (ok && scratch.tick != a->tick) ok = false;
+    if (ok && net->state != MEALY_CLIENT_BUILDING && (int32_t)(scratch->tick - net->tick) <= 0) ok = false; /* monotonic */
+    if (ok && scratch->tick != a->tick) ok = false;
     if (ok) {
         uint32_t saved_ext_count = net->world->ext_count;
         uint8_t saved_ext[sizeof net->world->ext_tables];
         memcpy(saved_ext, net->world->ext_tables, sizeof saved_ext);
-        *net->world = scratch; /* transactional swap: the live world moves only on a clean decode */
+        *net->world = *scratch; /* transactional swap: the live world moves only on a clean decode */
         memcpy(net->world->ext_tables, saved_ext, sizeof saved_ext);
         net->world->ext_count = saved_ext_count;
         for (uint32_t i = 0u; i < net->world->ext_count; ++i) {
@@ -215,12 +232,14 @@ static void ClientApply(MealyNet *net) {
             memcpy(dst, src_scratch, vt->byte_size);
         }
         trench_world_ring_push(&net->ring, net->world);
-        net->tick = scratch.tick; net->state = MEALY_CLIENT_ACTIVE;
-        CoreNetInterpolatorSnapshot(&net->interp, scratch.tick);
+        net->tick = scratch->tick; net->state = MEALY_CLIENT_ACTIVE;
+        CoreNetInterpolatorSnapshot(&net->interp, scratch->tick);
     }
+    free(scratch);
     memset(a, 0, sizeof *a); SendAck(net); /* on failure this re-ACKs the newest held tick, forcing a re-base or FULL */
 }
 static void ClientChunk(MealyNet *net, uint8_t type, CoreNetReader *r) {
+    if (net->state != MEALY_CLIENT_BUILDING && net->state != MEALY_CLIENT_ACTIVE) return;
     uint32_t tick, base; uint16_t index, count, len;
     if (!CoreNetReadU32(r, &tick) || !CoreNetReadU32(r, &base) || !CoreNetReadU16(r, &index) || !CoreNetReadU16(r, &count) || !CoreNetReadU16(r, &len)) return;
     if (len > MEALY_CHUNK_PAYLOAD || count == 0u || count > MEALY_MAX_CHUNKS || index >= count || r->size - r->at != len) return;
@@ -243,7 +262,8 @@ static void Dispatch(MealyNet *net, CoreNetEvent *ev, double now) {
         if (!net->is_server && ev->peer == net->peer) {
             unsigned char p[8];
             CoreNetWriter w = CoreNetWriterBegin(p, sizeof p);
-            CoreNetWriteU32(&w, net->cfg.game_version); CoreNetWriteU32(&w, (uint32_t)(now * 1000000.0));
+            uint32_t nonce = (isfinite(now) && now > 0.0) ? (uint32_t)(uint64_t)(now * 1000000.0) : 0u;
+            CoreNetWriteU32(&w, net->cfg.game_version); CoreNetWriteU32(&w, nonce);
             SendMsg(net, net->peer, MEALY_MSG_HELLO, p, sizeof p, true);
         }
         return;
@@ -265,7 +285,7 @@ static void Dispatch(MealyNet *net, CoreNetEvent *ev, double now) {
         a->last_seen = now;
         if (type == MEALY_MSG_CLIENT_INPUT) ServerInput(net, a, &r);
         else if (type == MEALY_MSG_CLIENT_CMD) ServerCmd(net, a, &r);
-        else if (type == MEALY_MSG_CLIENT_ACK) ServerAck(a, &r, now);
+        else if (type == MEALY_MSG_CLIENT_ACK) ServerAck(net, a, &r, now);
     } else {
         if (type == MEALY_MSG_WELCOME) ClientWelcome(net, &r);
         else if (type == MEALY_MSG_WORLD_FULL_CHUNK || type == MEALY_MSG_WORLD_DELTA_CHUNK) ClientChunk(net, type, &r);
@@ -295,11 +315,16 @@ void MealyNetStep(MealyNet *net, double dt) {
     if (!net || !net->ep.initialized) return;
     double now = CoreNetClockNow();
     CoreNetEvent ev;
-    while (CoreNetPoll(&net->ep, 0, &ev)) { Dispatch(net, &ev, now); CoreNetEventFree(&ev); }
+    while (CoreNetPoll(&net->ep, 0, &ev)) {
+        Dispatch(net, &ev, now);
+        CoreNetEventFree(&ev);
+        if (!net->ep.initialized) return;
+    }
     if (net->is_server) {
         int due = CoreNetClockAdvance(&net->clock, dt, 8);
         for (int i = 0; i < due; i++) {
             net->cfg.step(net->cfg.user, net->world, net->pending, net->pending_count, 1024u);
+            if (!net->ep.initialized) return;
             net->pending_count = 0u;
             CoreNetClockTicked(&net->clock);
             trench_world_ring_push(&net->ring, net->world); /* every 60 Hz tick, not just sends */
@@ -328,10 +353,24 @@ static void LeaveFlush(CoreNetEndpoint *ep) {
 }
 void MealyNetLeave(MealyNet *net) {
     if (!net) return;
-    if (net->is_server) { for (uint32_t i = 0; i < MEALY_ACTORS; i++) if (net->actors[i].status != MEALY_ACTOR_OFF) CoreNetDisconnect(&net->ep, net->actors[i].peer, false); }
-    else if (net->peer != CORE_NET_PEER_NONE) CoreNetDisconnect(&net->ep, net->peer, false);
-    LeaveFlush(&net->ep);
+    bool has_peer = false;
+    if (net->is_server) {
+        for (uint32_t i = 0; i < MEALY_ACTORS; i++) {
+            if (net->actors[i].status != MEALY_ACTOR_OFF) {
+                CoreNetDisconnect(&net->ep, net->actors[i].peer, false);
+                has_peer = true;
+            }
+        }
+    } else if (net->peer != CORE_NET_PEER_NONE) {
+        CoreNetDisconnect(&net->ep, net->peer, false);
+        has_peer = true;
+    }
+    if (has_peer) LeaveFlush(&net->ep);
     CoreNetClose(&net->ep);
+    memset(net->actors, 0, sizeof net->actors);
+    memset(&net->asm_, 0, sizeof net->asm_);
+    net->pending_count = 0u;
+    net->peer = CORE_NET_PEER_NONE;
 }
 double MealyNetRenderTick(const MealyNet *net) { return net ? CoreNetInterpolatorRenderTick(&net->interp) : 0.0; }
 bool MealyNetSendInput(MealyNet *net, const TrenchInputCmd *in) {

@@ -76,6 +76,8 @@ static bool Read(CoreNetReader *reader, unsigned char *bytes, size_t size)
 
 bool CoreNetReadU8(CoreNetReader *reader, uint8_t *value)
 {
+    if (!value)
+        return false;
     uint8_t read;
     if (!Read(reader, &read, 1))
         return false;
@@ -85,6 +87,8 @@ bool CoreNetReadU8(CoreNetReader *reader, uint8_t *value)
 
 bool CoreNetReadU16(CoreNetReader *reader, uint16_t *value)
 {
+    if (!value)
+        return false;
     unsigned char bytes[2];
     if (!Read(reader, bytes, sizeof bytes))
         return false;
@@ -94,6 +98,8 @@ bool CoreNetReadU16(CoreNetReader *reader, uint16_t *value)
 
 bool CoreNetReadU32(CoreNetReader *reader, uint32_t *value)
 {
+    if (!value)
+        return false;
     unsigned char bytes[4];
     if (!Read(reader, bytes, sizeof bytes))
         return false;
@@ -104,6 +110,8 @@ bool CoreNetReadU32(CoreNetReader *reader, uint32_t *value)
 
 bool CoreNetReadF32(CoreNetReader *reader, float *value)
 {
+    if (!value)
+        return false;
     uint32_t bits;
     if (!CoreNetReadU32(reader, &bits))
         return false;
@@ -146,12 +154,15 @@ bool CoreNetOpenServer(CoreNetEndpoint *endpoint, uint16_t port, int maxPeers, i
     if (!BeginEndpoint(endpoint))
         return false;
     ENetAddress address = {ENET_HOST_ANY, port};
-    endpoint->host = enet_host_create(&address, (size_t)maxPeers, (size_t)channelCount, 0, 0);
-    if (!endpoint->host)
+    ENetHost *host = enet_host_create(&address, (size_t)maxPeers, (size_t)channelCount, 0, 0);
+    if (!host)
     {
         FailedEndpoint(endpoint);
         return false;
     }
+    host->maximumPacketSize = CORE_NET_MAX_MESSAGE_SIZE;
+    host->maximumWaitingData = (size_t)CORE_NET_MAX_MESSAGE_SIZE * 4u;
+    endpoint->host = host;
     return true;
 }
 
@@ -161,12 +172,15 @@ bool CoreNetOpenClient(CoreNetEndpoint *endpoint, int channelCount)
         return false;
     if (!BeginEndpoint(endpoint))
         return false;
-    endpoint->host = enet_host_create(NULL, 1, (size_t)channelCount, 0, 0);
-    if (!endpoint->host)
+    ENetHost *host = enet_host_create(NULL, 1, (size_t)channelCount, 0, 0);
+    if (!host)
     {
         FailedEndpoint(endpoint);
         return false;
     }
+    host->maximumPacketSize = CORE_NET_MAX_MESSAGE_SIZE;
+    host->maximumWaitingData = (size_t)CORE_NET_MAX_MESSAGE_SIZE * 4u;
+    endpoint->host = host;
     return true;
 }
 
@@ -250,7 +264,10 @@ bool CoreNetPoll(CoreNetEndpoint *endpoint, uint32_t timeoutMs, CoreNetEvent *ev
         event->type = CORE_NET_EVENT_RECEIVED;
         event->size = incoming.packet->dataLength;
         if (event->size > CORE_NET_MAX_MESSAGE_SIZE)
+        {
+            event->size = 0;
             event->type = CORE_NET_EVENT_ERROR;
+        }
         else if (event->size)
         {
             event->data = malloc(event->size);

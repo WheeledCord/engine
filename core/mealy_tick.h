@@ -188,6 +188,7 @@ bool trench_world_register_table(TrenchWorld *w, const TrenchTableVTable *vt,
                                  void *table_storage, void *ring_and_scratch_buf);
 
 void trench_world_init(TrenchWorld *w);
+void trench_world_rebuild_hierarchy(TrenchWorld *w);
 void trench_world_step(TrenchWorld *w, const TrenchInputCmd *inputs, uint32_t input_count, uint32_t dt_q10);
 
 uint32_t trench_world_schema_hash(const TrenchWorld *w);

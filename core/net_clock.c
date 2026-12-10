@@ -35,7 +35,7 @@ bool CoreNetClockInit(CoreNetClock *clock, int tickRate, int sendRate)
 
 int CoreNetClockAdvance(CoreNetClock *clock, double dt, int maxTicks)
 {
-    if (!clock || clock->tickInterval <= 0.0 || dt <= 0.0)
+    if (!clock || clock->tickInterval <= 0.0 || !isfinite(dt) || dt <= 0.0)
         return 0;
     clock->tickAccumulator += dt;
     clock->sendAccumulator += dt;
@@ -101,13 +101,13 @@ void CoreNetInterpolatorSnapshot(CoreNetInterpolator *interp, uint32_t tick)
     /* UDP reorders: a packet that overtook an older one must not drag the clock backwards.
        Ticks are uint32 and wrap; a signed 32-bit difference reads a wrap as forward progress
        instead of a giant backwards jump. */
-    if ((int32_t)((uint32_t)incoming - (uint32_t)interp->latestTick) > 0)
+    if ((int32_t)(tick - (uint32_t)interp->latestTick) > 0)
         interp->latestTick = incoming;
 }
 
 void CoreNetInterpolatorAdvance(CoreNetInterpolator *interp, double dt)
 {
-    if (!interp || !interp->started || interp->tickInterval <= 0.0 || dt <= 0.0)
+    if (!interp || !interp->started || interp->tickInterval <= 0.0 || !isfinite(dt) || dt <= 0.0)
         return;
     double target = interp->latestTick - interp->delayTicks;
     double error = target - interp->renderTick;

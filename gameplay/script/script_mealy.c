@@ -217,7 +217,7 @@ static const MealyKindSchema *SchemaOf(TrenchScriptMealy *sm, uint32_t kind)
 }
 
 /* ---- interned field lookup ------------------------------------------------------------------ */
-static uint32_t KindFromName(const TrenchScriptMealy *sm, const char *name)
+static uint32_t KindFromNameIn(const MealyExtEntry *ext, uint32_t ext_count, const char *name)
 {
     if (!name)
         return 0u;
@@ -227,11 +227,11 @@ static uint32_t KindFromName(const TrenchScriptMealy *sm, const char *name)
         return TRENCH_RENDERABLE_KIND_ID;
     if (strcmp(name, "iso_actor") == 0)
         return TRENCH_ISO_ACTOR_KIND_ID;
-    if (sm)
+    if (ext)
     {
-        for (uint32_t i = 0u; i < sm->extCount; ++i)
-            if (sm->ext[i].vt && sm->ext[i].vt->name && strcmp(sm->ext[i].vt->name, name) == 0)
-                return sm->ext[i].kind_id;
+        for (uint32_t i = 0u; i < ext_count; ++i)
+            if (ext[i].vt && ext[i].vt->name && strcmp(ext[i].vt->name, name) == 0)
+                return ext[i].kind_id;
     }
     return 0u;
 }
@@ -246,8 +246,8 @@ static void FreeSchema(MealyKindSchema *ks)
     ks->count = 0u;
 }
 
-static bool InitSchema(s7_scheme *sc, const TrenchScriptMealy *sm, MealyKindSchema *ks,
-                       const TrenchFieldMeta *fields, uint32_t count)
+static bool InitSchema(s7_scheme *sc, const MealyExtEntry *ext, uint32_t ext_count,
+                       MealyKindSchema *ks, const TrenchFieldMeta *fields, uint32_t count)
 {
     ks->fields = fields;
     ks->count = count;
@@ -265,7 +265,9 @@ static bool InitSchema(s7_scheme *sc, const TrenchScriptMealy *sm, MealyKindSche
     for (uint32_t i = 0u; i < count; ++i)
     {
         ks->syms[i] = s7_make_symbol(sc, fields[i].name);
-        ks->handle_target[i] = (fields[i].type == TRENCH_FIELD_HANDLE) ? KindFromName(sm, fields[i].target_kind) : 0u;
+        ks->handle_target[i] = (fields[i].type == TRENCH_FIELD_HANDLE)
+            ? KindFromNameIn(ext, ext_count, fields[i].target_kind)
+            : 0u;
     }
     return true;
 }
@@ -365,15 +367,19 @@ static bool ToF32(s7_scheme *sc, s7_pointer p, float *out)
     (void)sc;
     if (s7_is_integer(p))
     {
-        *out = (float)s7_integer(p);
+        float f = (float)s7_integer(p);
+        if (!isfinite(f))
+            return false;
+        *out = f;
         return true;
     }
     if (s7_is_real(p))
     {
         double d = s7_real(p);
-        if (!isfinite(d)) /* NaN/Inf would poison every downstream float consumer. */
+        float f = (float)d;
+        if (!isfinite(f)) /* NaN/Inf or float overflow would poison every downstream float consumer. */
             return false;
-        *out = (float)d;
+        *out = f;
         return true;
     }
     return false;
@@ -387,12 +393,17 @@ static bool NumberList(s7_scheme *sc, s7_pointer p, double *out, int wanted)
         for (int i = 0; i < wanted; i++)
         {
             s7_pointer e = s7_vector_ref(sc, p, i);
+            double d;
             if (s7_is_integer(e))
-                out[i] = (double)s7_integer(e);
+                d = (double)s7_integer(e);
             else if (s7_is_real(e))
-                out[i] = s7_real(e);
+                d = s7_real(e);
             else
                 return false;
+            float f = (float)d;
+            if (!isfinite(f))
+                return false;
+            out[i] = d;
         }
         return true;
     }
@@ -401,23 +412,45 @@ static bool NumberList(s7_scheme *sc, s7_pointer p, double *out, int wanted)
     for (int i = 0; i < wanted; i++)
     {
         s7_pointer e = s7_list_ref(sc, p, i);
+        double d;
         if (s7_is_integer(e))
-            out[i] = (double)s7_integer(e);
+            d = (double)s7_integer(e);
         else if (s7_is_real(e))
-            out[i] = s7_real(e);
+            d = s7_real(e);
         else
             return false;
+        float f = (float)d;
+        if (!isfinite(f))
+            return false;
+        out[i] = d;
     }
     return true;
 }
 
 static uint8_t Clamp255(double d)
 {
-    if (d <= 0.0)
+    if (!(d > 0.0))
         return 0u;
     if (d >= 255.0)
         return 255u;
     return (uint8_t)d;
+}
+
+static s7_pointer RealList(s7_scheme *sc, const double *vals, int count)
+{
+    s7_pointer list = s7_nil(sc);
+    s7_int listLoc = s7_gc_protect(sc, list);
+    s7_int itemLoc = s7_gc_protect(sc, s7_nil(sc));
+    for (int i = count - 1; i >= 0; i--)
+    {
+        s7_pointer item = s7_make_real(sc, vals[i]);
+        s7_gc_protect_via_location(sc, item, itemLoc);
+        list = s7_cons(sc, item, list);
+        s7_gc_protect_via_location(sc, list, listLoc);
+    }
+    s7_gc_unprotect_at(sc, itemLoc);
+    s7_gc_unprotect_at(sc, listLoc);
+    return list;
 }
 
 /* #f is the nil handle; otherwise a trench-handle of the kind the field points at. */
@@ -484,18 +517,20 @@ static s7_pointer HandleRef(s7_scheme *sc, s7_pointer args)
         case TRENCH_FIELD_VEC2:
         {
             const TrenchVec2 *v = (const TrenchVec2 *)cell;
-            return s7_list(sc, 2, s7_make_real(sc, v->x), s7_make_real(sc, v->y));
+            double vals[2] = {v->x, v->y};
+            return RealList(sc, vals, 2);
         }
         case TRENCH_FIELD_VEC3:
         {
             const TrenchVec3 *v = (const TrenchVec3 *)cell;
-            return s7_list(sc, 3, s7_make_real(sc, v->x), s7_make_real(sc, v->y), s7_make_real(sc, v->z));
+            double vals[3] = {v->x, v->y, v->z};
+            return RealList(sc, vals, 3);
         }
         case TRENCH_FIELD_QUAT:
         {
             const TrenchQuat *q = (const TrenchQuat *)cell;
-            return s7_list(sc, 4, s7_make_real(sc, q->x), s7_make_real(sc, q->y),
-                           s7_make_real(sc, q->z), s7_make_real(sc, q->w));
+            double vals[4] = {q->x, q->y, q->z, q->w};
+            return RealList(sc, vals, 4);
         }
         default:
             return s7_unspecified(sc);
@@ -704,6 +739,9 @@ static s7_pointer BBodySpawn(s7_scheme *sc, s7_pointer args)
         return s7_wrong_type_arg_error(sc, "body-spawn!", 3, s7_list_ref(sc, args, 2), "an integer");
     if (!ToU32(sc, s7_list_ref(sc, args, 3), &flags))
         return s7_wrong_type_arg_error(sc, "body-spawn!", 4, s7_list_ref(sc, args, 3), "an integer");
+    x = trench_q10_clamp24(x);
+    y = trench_q10_clamp24(y);
+    z = trench_q10_clamp24(z);
     if (sm->active_ctx != NULL)
     {
         TrenchCmd cmd = {0};
@@ -1122,13 +1160,27 @@ static s7_pointer BCtxInput(s7_scheme *sc, s7_pointer args)
     if (ctx->inputs == NULL || idx >= ctx->input_count)
         return MealyError(sc, sm, "ctx-input: index out of range");
     const TrenchInputCmd *in = &ctx->inputs[idx];
-    return s7_list(sc, 7, s7_make_integer(sc, (s7_int)in->tick),
-                   s7_make_integer(sc, (s7_int)in->player_id),
-                   s7_make_integer(sc, (s7_int)in->buttons),
-                   s7_make_integer(sc, (s7_int)in->move_x_q10),
-                   s7_make_integer(sc, (s7_int)in->move_y_q10),
-                   s7_make_real(sc, in->yaw),
-                   s7_make_real(sc, in->pitch));
+    double reals[2] = {in->yaw, in->pitch};
+    s7_pointer list = RealList(sc, reals, 2);
+    s7_int listLoc = s7_gc_protect(sc, list);
+    s7_int itemLoc = s7_gc_protect(sc, s7_nil(sc));
+    s7_int ints[5] = {
+        (s7_int)in->tick,
+        (s7_int)in->player_id,
+        (s7_int)in->buttons,
+        (s7_int)in->move_x_q10,
+        (s7_int)in->move_y_q10
+    };
+    for (int i = 4; i >= 0; i--)
+    {
+        s7_pointer item = s7_make_integer(sc, ints[i]);
+        s7_gc_protect_via_location(sc, item, itemLoc);
+        list = s7_cons(sc, item, list);
+        s7_gc_protect_via_location(sc, list, listLoc);
+    }
+    s7_gc_unprotect_at(sc, itemLoc);
+    s7_gc_unprotect_at(sc, listLoc);
+    return list;
 }
 
 /* (world-bodies): every live body handle, ascending slot order. Read-only: handles are values,
@@ -1142,16 +1194,20 @@ static s7_pointer BWorldBodies(s7_scheme *sc, s7_pointer args)
     const TrenchBodyTable *b = &sm->world->bodies;
     s7_pointer list = s7_nil(sc);
     s7_int listLoc = s7_gc_protect(sc, list);
+    s7_int itemLoc = s7_gc_protect(sc, s7_nil(sc));
     /* Cons from the highest slot down so the result reads in ascending slot order. */
     for (uint32_t slot = TRENCH_BODY_CAPACITY; slot > 0u; --slot)
     {
         uint32_t s = slot - 1u;
         if ((b->live[s >> 6] & (UINT64_C(1) << (s & 63u))) != UINT64_C(0))
         {
-            list = s7_cons(sc, MakeHandle(sc, sm, TRENCH_BODY_KIND_ID, trench_handle_pack(b->gen[s], s)), list);
+            s7_pointer item = MakeHandle(sc, sm, TRENCH_BODY_KIND_ID, trench_handle_pack(b->gen[s], s));
+            s7_gc_protect_via_location(sc, item, itemLoc);
+            list = s7_cons(sc, item, list);
             s7_gc_protect_via_location(sc, list, listLoc);
         }
     }
+    s7_gc_unprotect_at(sc, itemLoc);
     s7_gc_unprotect_at(sc, listLoc);
     return list;
 }
@@ -1174,15 +1230,19 @@ static s7_pointer BWorldExtHandles(s7_scheme *sc, s7_pointer args)
         return s7_nil(sc);
     s7_pointer list = s7_nil(sc);
     s7_int listLoc = s7_gc_protect(sc, list);
+    s7_int itemLoc = s7_gc_protect(sc, s7_nil(sc));
     for (uint32_t slot = ext->vt->capacity; slot > 0u; --slot)
     {
         uint32_t s = slot - 1u;
         if ((live[s >> 6] & (UINT64_C(1) << (s & 63u))) != UINT64_C(0))
         {
-            list = s7_cons(sc, MakeHandle(sc, sm, kind_id, trench_handle_pack(gen[s], s)), list);
+            s7_pointer item = MakeHandle(sc, sm, kind_id, trench_handle_pack(gen[s], s));
+            s7_gc_protect_via_location(sc, item, itemLoc);
+            list = s7_cons(sc, item, list);
             s7_gc_protect_via_location(sc, list, listLoc);
         }
     }
+    s7_gc_unprotect_at(sc, itemLoc);
     s7_gc_unprotect_at(sc, listLoc);
     return list;
 }
@@ -1330,7 +1390,7 @@ static s7_pointer BCanvasBoxBegin(s7_scheme *sc, s7_pointer args)
         else
             return MealyError(sc, sm, "canvas-box-begin!: expected a style keyword such as 'width");
         s7_pointer tail = s7_cdr(rest);
-        if (s7_is_null(sc, tail))
+        if (!s7_is_pair(tail))
             return MealyError(sc, sm, "canvas-box-begin!: a style keyword needs a value");
         s7_pointer value = s7_car(tail);
         rest = s7_cdr(tail);
@@ -1422,8 +1482,8 @@ static s7_pointer BCanvasEnd(s7_scheme *sc, s7_pointer args)
 
 static s7_pointer CanvasRectList(s7_scheme *sc, CanvasRect r)
 {
-    return s7_list(sc, 4, s7_make_real(sc, r.x), s7_make_real(sc, r.y),
-                   s7_make_real(sc, r.width), s7_make_real(sc, r.height));
+    double vals[4] = {r.x, r.y, r.width, r.height};
+    return RealList(sc, vals, 4);
 }
 
 /* (canvas-rect id) and (canvas-clip id): (list x y width height), zeros for an unknown id. */
@@ -1554,13 +1614,17 @@ static void MealyBodyHandler(TrenchRowCtx *ctx, uint32_t self_handle, uint32_t s
     s7_pointer fn = s7_let_ref(sc, sm->gameEnv, sm->onBodyTickSym);
     if (!s7_is_procedure(fn))
         return;
+    s7_int fnLoc = s7_gc_protect(sc, fn);
     s7_pointer self = MakeHandle(sc, sm, TRENCH_BODY_KIND_ID, self_handle);
+    s7_int selfLoc = s7_gc_protect(sc, self);
     s7_pointer arity = s7_arity(sc, fn);
     s7_int max_arity = s7_is_integer(s7_cdr(arity)) ? s7_integer(s7_cdr(arity)) : 3;
     s7_pointer call_args = (max_arity == 1)
         ? s7_list(sc, 1, self)
         : s7_list(sc, 3, self, s7_make_boolean(sc, ctx->has_inbox), s7_make_boolean(sc, ctx->timer_fired));
+    s7_int argsLoc = s7_gc_protect(sc, call_args);
     TrenchRowCtx *prev_ctx = sm->active_ctx;
+    bool prev_raised = sm->raised;
     sm->active_ctx = ctx;
     sm->raised = false;
     /* Protect the whole call (fn + self handle) across the s7_call: a GC inside the script
@@ -1569,7 +1633,11 @@ static void MealyBodyHandler(TrenchRowCtx *ctx, uint32_t self_handle, uint32_t s
     s7_int callLoc = s7_gc_protect(sc, call);
     s7_call(sc, sm->invokeProc, call);
     s7_gc_unprotect_at(sc, callLoc);
+    s7_gc_unprotect_at(sc, argsLoc);
+    s7_gc_unprotect_at(sc, selfLoc);
+    s7_gc_unprotect_at(sc, fnLoc);
     sm->active_ctx = prev_ctx;
+    sm->raised = prev_raised;
 }
 
 /* ---- open / load / reload / eval / close ---------------------------------------------------- */
@@ -1614,9 +1682,9 @@ TrenchScriptMealy *TrenchScriptMealyOpen(TrenchWorld *world)
     sm->bodySym = s7_make_symbol(sc, "body");
     sm->renderableSym = s7_make_symbol(sc, "renderable");
     sm->isoActorSym = s7_make_symbol(sc, "iso_actor");
-    InitSchema(sc, sm, &sm->bodySchema, trench_body_fields, TRENCH_BODY_FIELD_COUNT);
-    InitSchema(sc, sm, &sm->renderableSchema, trench_renderable_fields, TRENCH_RENDERABLE_FIELD_COUNT);
-    InitSchema(sc, sm, &sm->isoActorSchema, trench_iso_actor_fields, TRENCH_ISO_ACTOR_FIELD_COUNT);
+    InitSchema(sc, NULL, 0u, &sm->bodySchema, trench_body_fields, TRENCH_BODY_FIELD_COUNT);
+    InitSchema(sc, NULL, 0u, &sm->renderableSchema, trench_renderable_fields, TRENCH_RENDERABLE_FIELD_COUNT);
+    InitSchema(sc, NULL, 0u, &sm->isoActorSchema, trench_iso_actor_fields, TRENCH_ISO_ACTOR_FIELD_COUNT);
 
     /* 7 frontend symbols + every field name of the three kinds + 4 prelude procedures. The
        counts come from generated schema tables, so check the total against the capacity before
@@ -1790,7 +1858,11 @@ TrenchScriptMealy *TrenchScriptMealyOpen(TrenchWorld *world)
     sm->gameEnv = s7_sublet(sc, s7_rootlet(sc), s7_nil(sc));
     sm->gameEnvLoc = s7_gc_protect(sc, sm->gameEnv);
 
-    (void)TrenchScriptMealySyncTables(sm);
+    if (!TrenchScriptMealySyncTables(sm))
+    {
+        TrenchScriptMealyClose(sm);
+        return NULL;
+    }
 
     world->body_handler = MealyBodyHandler;
     world->handler_user = sm;
@@ -1839,7 +1911,7 @@ static void FormatKindIdConst(const char *kind_name, char *out, size_t cap)
 
 bool TrenchScriptMealySyncTables(TrenchScriptMealy *sm)
 {
-    if (!sm || !sm->sc || !sm->world)
+    if (!sm || !sm->sc || !sm->world || sm->active_ctx != NULL)
         return false;
     s7_scheme *sc = sm->sc;
     uint32_t count = sm->world->ext_count;
@@ -1854,48 +1926,55 @@ bool TrenchScriptMealySyncTables(TrenchScriptMealy *sm)
             return false;
     }
 
-    for (uint32_t i = 0u; i < sm->extCount; ++i)
-        FreeSchema(&sm->ext[i].schema);
-    memset(sm->ext, 0, sizeof sm->ext);
-    sm->extCount = 0u;
+    MealyExtEntry next_ext[TRENCH_MAX_EXT_TABLES];
+    memset(next_ext, 0, sizeof next_ext);
+
+    s7_pointer cached = s7_nil(sc);
+    s7_int newCacheLoc = s7_gc_protect(sc, cached);
 
     for (uint32_t i = 0u; i < count; ++i)
     {
         const TrenchTableVTable *vt = sm->world->ext_tables[i].vt;
         void *tbl = sm->world->ext_tables[i].table;
-        uint32_t idx = sm->extCount++;
-        sm->ext[idx].kind_id = vt->kind_id;
-        sm->ext[idx].vt = vt;
-        sm->ext[idx].table = tbl;
-        sm->ext[idx].kindSym = s7_make_symbol(sc, vt->name);
+        next_ext[i].kind_id = vt->kind_id;
+        next_ext[i].vt = vt;
+        next_ext[i].table = tbl;
+        next_ext[i].kindSym = s7_make_symbol(sc, vt->name);
+        cached = s7_cons(sc, next_ext[i].kindSym, cached);
+        s7_gc_protect_via_location(sc, cached, newCacheLoc);
     }
 
-    s7_pointer cached = s7_nil(sc);
-    s7_gc_protect_via_location(sc, cached, sm->extCacheLoc);
-
-    for (uint32_t i = 0u; i < sm->extCount; ++i)
+    for (uint32_t i = 0u; i < count; ++i)
     {
-        const TrenchTableVTable *vt = sm->ext[i].vt;
-        if (!InitSchema(sc, sm, &sm->ext[i].schema, vt->fields, vt->field_count))
+        const TrenchTableVTable *vt = next_ext[i].vt;
+        if (!InitSchema(sc, next_ext, count, &next_ext[i].schema, vt->fields, vt->field_count))
         {
             for (uint32_t j = 0u; j < i; ++j)
-                FreeSchema(&sm->ext[j].schema);
-            memset(sm->ext, 0, sizeof sm->ext);
-            sm->extCount = 0u;
-            s7_gc_protect_via_location(sc, s7_nil(sc), sm->extCacheLoc);
+                FreeSchema(&next_ext[j].schema);
+            s7_gc_unprotect_at(sc, newCacheLoc);
             return false;
         }
-        cached = s7_cons(sc, sm->ext[i].kindSym, cached);
-        s7_gc_protect_via_location(sc, cached, sm->extCacheLoc);
-        for (uint32_t f = 0u; f < sm->ext[i].schema.count; ++f)
+        for (uint32_t f = 0u; f < next_ext[i].schema.count; ++f)
         {
-            cached = s7_cons(sc, sm->ext[i].schema.syms[f], cached);
-            s7_gc_protect_via_location(sc, cached, sm->extCacheLoc);
+            cached = s7_cons(sc, next_ext[i].schema.syms[f], cached);
+            s7_gc_protect_via_location(sc, cached, newCacheLoc);
         }
+    }
+
+    for (uint32_t i = 0u; i < count; ++i)
+    {
+        const TrenchTableVTable *vt = next_ext[i].vt;
         char constName[128];
         FormatKindIdConst(vt->name, constName, sizeof constName);
         s7_define_variable(sc, constName, s7_make_integer(sc, (s7_int)vt->kind_id));
     }
+
+    for (uint32_t i = 0u; i < sm->extCount; ++i)
+        FreeSchema(&sm->ext[i].schema);
+    memcpy(sm->ext, next_ext, sizeof sm->ext);
+    sm->extCount = count;
+    s7_gc_protect_via_location(sc, cached, sm->extCacheLoc);
+    s7_gc_unprotect_at(sc, newCacheLoc);
     return true;
 }
 
@@ -1913,17 +1992,20 @@ bool TrenchScriptMealyLoad(TrenchScriptMealy *sm, const char *path)
     const char *actual = CoreResolvePath(path, resolved, sizeof resolved);
     if (!actual)
         return false;
+    bool prev_raised = sm->raised;
     sm->raised = false;
     s7_pointer load_args = s7_list(sm->sc, 2, s7_make_string(sm->sc, actual), sm->gameEnv);
     s7_int loadLoc = s7_gc_protect(sm->sc, load_args);
     s7_call(sm->sc, sm->loadProc, load_args);
     s7_gc_unprotect_at(sm->sc, loadLoc);
-    return !sm->raised;
+    bool ok = !sm->raised;
+    sm->raised = prev_raised;
+    return ok;
 }
 
 bool TrenchScriptMealyReload(TrenchScriptMealy *sm, const char *path)
 {
-    if (!sm || !sm->sc || !path)
+    if (!sm || !sm->sc || !path || sm->active_ctx != NULL)
         return false;
     char resolved[512];
     const char *actual = CoreResolvePath(path, resolved, sizeof resolved);
@@ -1934,6 +2016,7 @@ bool TrenchScriptMealyReload(TrenchScriptMealy *sm, const char *path)
        never touched, so authoritative state persists through both success and failure. */
     s7_pointer fresh = s7_sublet(sc, s7_rootlet(sc), s7_nil(sc));
     s7_int freshLoc = s7_gc_protect(sc, fresh);
+    bool prev_raised = sm->raised;
     sm->raised = false;
     s7_pointer reload_args = s7_list(sc, 2, s7_make_string(sc, actual), fresh);
     s7_int reloadLoc = s7_gc_protect(sc, reload_args);
@@ -1941,9 +2024,11 @@ bool TrenchScriptMealyReload(TrenchScriptMealy *sm, const char *path)
     s7_gc_unprotect_at(sc, reloadLoc);
     if (sm->raised)
     {
+        sm->raised = prev_raised;
         s7_gc_unprotect_at(sc, freshLoc);
         return false;
     }
+    sm->raised = prev_raised;
     /* Success: release the old environment and adopt the fresh one's protection in its place. */
     s7_gc_unprotect_at(sc, sm->gameEnvLoc);
     sm->gameEnv = fresh;
@@ -1956,34 +2041,45 @@ bool TrenchScriptMealyEval(TrenchScriptMealy *sm, const char *code, char **out_a
     if (!sm || !sm->sc || !code)
         return false;
     s7_scheme *sc = sm->sc;
+    bool prev_raised = sm->raised;
     sm->raised = false;
     /* Read every form from a string port and evaluate each in the game environment. No splice
        into a fixed buffer, so a trailing comment, several forms, or any length of input all read
        correctly; the first error stops and is reported, not unwound. */
+    s7_pointer env = sm->gameEnv;
+    s7_int envLoc = s7_gc_protect(sc, env);
     s7_pointer port = s7_open_input_string(sc, code);
     s7_int portLoc = s7_gc_protect(sc, port);
     s7_int formLoc = s7_gc_protect(sc, s7_nil(sc));
+    s7_int argsLoc = s7_gc_protect(sc, s7_nil(sc));
     s7_int resultLoc = s7_gc_protect(sc, s7_unspecified(sc));
     s7_pointer result = s7_unspecified(sc);
     for (;;)
     {
-        s7_pointer form = s7_call(sc, sm->readProc, s7_list(sc, 1, port));
+        s7_pointer read_args = s7_list(sc, 1, port);
+        s7_gc_protect_via_location(sc, read_args, argsLoc);
+        s7_pointer form = s7_call(sc, sm->readProc, read_args);
         if (sm->raised) /* a read error, not the empty list: both come back as () */
             break;
         if (form == s7_eof_object(sc))
             break;
         s7_gc_protect_via_location(sc, form, formLoc);
-        result = s7_call(sc, sm->evalProc, s7_list(sc, 2, form, sm->gameEnv));
+        s7_pointer eval_args = s7_list(sc, 2, form, env);
+        s7_gc_protect_via_location(sc, eval_args, argsLoc);
+        result = s7_call(sc, sm->evalProc, eval_args);
         s7_gc_protect_via_location(sc, result, resultLoc);
         if (sm->raised)
             break;
     }
     s7_close_input_port(sc, port);
+    s7_gc_unprotect_at(sc, argsLoc);
     s7_gc_unprotect_at(sc, portLoc);
+    s7_gc_unprotect_at(sc, envLoc);
     s7_gc_unprotect_at(sc, formLoc);
     if (out_answer)
         *out_answer = s7_object_to_c_string(sc, result);
     bool ok = !sm->raised;
+    sm->raised = prev_raised;
     s7_gc_unprotect_at(sc, resultLoc);
     return ok;
 }
