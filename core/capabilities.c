@@ -107,9 +107,8 @@ bool CoreCheckCapabilities(CoreRequirements r)
 
     if (r.gpuSkinning)
     {
-        /* Probe the worst pair the engine actually loads (toonlit reads every varying and
-           matrix), not the cheapest: a GPU that links this links the bake's other pairs too. */
-        const ShaderFile requiredShader = {"core/shaders/skinning.vs", "core/shaders/toonlit.fs"};
+        /* Probe the engine's standard GPU skinning shader pair. */
+        const ShaderFile requiredShader = {"core/shaders/skinning.vs", "core/shaders/textured.fs"};
         Shader skin = {0};
         if (!CoreLoadShaders(&requiredShader, 1, &skin))
             return false;

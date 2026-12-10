@@ -6,19 +6,16 @@
 // asserts on a value read back: a pixel, a rectangle, a return code. Run with no arguments for the
 // checks that share one window, and with --runner for the ones that need the engine's own loop.
 #define _DEFAULT_SOURCE
+#include "core/bin_assets.h"
 #include "core/capabilities.h"
 #include "core/collision3d.h"
 #include "core/engine.h"
-#include "core/fps_camera.h"
 #include "core/frame_uniforms.h"
-#include "core/iso_grid.h"
-#include "core/iso_map.h"
 #include "core/mesh_builder.h"
 #include "core/render_queue.h"
 #include "core/render_target.h"
 #include "core/mealy_tick.h"
 #include "core/world_draw.h"
-#include "core/sprite_bake.h"
 #include "core/network.h"
 #include "core/net_clock.h"
 #include "core/audio.h"
@@ -26,8 +23,6 @@
 #include "core/sprite_sheet.h"
 #include "core/texture.h"
 #include "core/playback.h"
-#include "core/pixel_draw.h"
-#include "core/model_import.h"
 #include "core/skeleton.h"
 #include "core/animation.h"
 #include "core/rig_file.h"
@@ -35,7 +30,6 @@
 #include "core/font.h"
 #include "core/shader.h"
 #include "core/waypoints.h"
-#include "gameplay/iso_move.h"
 #include "core/transform.h"
 #include "rlgl.h"
 #include <GL/gl.h>
@@ -255,13 +249,10 @@ static void TextureChecks(void)
 
 static void ConventionChecks(void)
 {
-    FpsCamera camera;
-    FpsCameraInit(&camera, (Vector3){0}, 0, 0, 60);
-    Camera c = FpsCameraInterpolated(&camera, 1);
-    Vector3 fps = Vector3Normalize(Vector3Subtract(c.target, c.position));
     Transform t = TransformIdentity();
-    Check(Vector3Distance(fps, TransformForward(t)) < 1e-5f,
-          "a zero yaw camera and an identity transform face the same way");
+    Check(Vector3Distance(TransformForward(t), (Vector3){0, 0, 1}) < 1e-5f &&
+              Vector3Distance(TransformRight(t), (Vector3){-1, 0, 0}) < 1e-5f,
+          "an identity transform faces +Z with right along -X");
     TransformLookAt(&t, (Vector3){3, 0, 4}, (Vector3){0, 1, 0});
     Check(Vector3Distance(TransformForward(t), Vector3Normalize((Vector3){3, 0, 4})) < 1e-5f &&
               Vector3Distance(TransformRight(t), (Vector3){-0.8f, 0, 0.6f}) < 1e-5f,
@@ -314,246 +305,6 @@ static int RunnerChecks(void)
     return failures ? 1 : 0;
 }
 
-// Fallout's own published conversions, kept here verbatim as the reference the grid is checked
-// against: if core/iso_grid.c ever stops agreeing with these, it has stopped being that grid.
-static void FalloutHexToScreen(int x, int y, int *sx, int *sy)
-{
-    *sx = 4816 - ((((x + 1) >> 1) << 5) + ((x >> 1) << 4) - (y << 4));
-    *sy = ((12 * (x >> 1)) + (y * 12)) + 11;
-}
-static void FalloutTileToScreen(int x, int y, int *sx, int *sy)
-{
-    x = 99 - x;
-    *sx = 4752 + (32 * y) - (48 * x);
-    *sy = (24 * y) + (12 * x);
-}
-static bool GapInWall(void *user, IsoHex hex)
-{
-    (void)user;
-    return hex.x == 5 && hex.y != 9; // a wall down one column with a single way through
-}
-static void IsoGridChecks(void)
-{
-    bool hexMatches = true, tileMatches = true, pairsUp = true, hexRoundTrips = true,
-         tileRoundTrips = true;
-    for (int x = 0; x < 40 && hexMatches; x++)
-        for (int y = 0; y < 40; y++)
-        {
-            int sx, sy;
-            FalloutHexToScreen(x, y, &sx, &sy);
-            Vector2 ours = IsoHexToScreen((IsoHex){x, y});
-            if ((int)ours.x + 4816 != sx || (int)ours.y + 11 != sy)
-            {
-                hexMatches = false;
-                break;
-            }
-        }
-    for (int x = 0; x < 40 && tileMatches; x++)
-        for (int y = 0; y < 40; y++)
-        {
-            int sx, sy;
-            FalloutTileToScreen(99 - x, y, &sx, &sy);
-            Vector2 ours = IsoTileToScreen((IsoTile){x, y});
-            if ((int)ours.x + 4752 != sx || (int)ours.y != sy)
-            {
-                tileMatches = false;
-                break;
-            }
-        }
-    Check(hexMatches, "hex projection agrees with Fallout's own hex conversion");
-    Check(tileMatches, "tile projection agrees with Fallout's own tile conversion");
-    // One tile is a 2x2 block of hexes, which is the whole reason the two grids can share ground.
-    for (int x = 0; x < 40 && pairsUp; x++)
-        for (int y = 0; y < 40; y++)
-        {
-            Vector2 tile = IsoTileToScreen((IsoTile){x, y});
-            Vector2 hex = IsoHexToScreen(IsoTileHex((IsoTile){x, y}));
-            IsoTile back = IsoHexTile(IsoTileHex((IsoTile){x, y}));
-            if (tile.x != hex.x || tile.y != hex.y || back.x != x || back.y != y)
-            {
-                pairsUp = false;
-                break;
-            }
-        }
-    Check(pairsUp, "each tile is the 2x2 hex block at the same place on screen");
-    for (int x = 0; x < 40 && hexRoundTrips; x++)
-        for (int y = 0; y < 40; y++)
-        {
-            IsoHex hex = {x, y};
-            IsoHex back = IsoScreenToHex(IsoHexToScreen(hex));
-            if (back.x != x || back.y != y)
-            {
-                hexRoundTrips = false;
-                break;
-            }
-        }
-    for (int x = 0; x < 40 && tileRoundTrips; x++)
-        for (int y = 0; y < 40; y++)
-        {
-            // A hair inside the cell: its own corner belongs to a neighbour just as legitimately.
-            Vector2 screen = IsoTileToScreen((IsoTile){x, y});
-            screen.x += 1;
-            screen.y += 1;
-            IsoTile back = IsoScreenToTile(screen);
-            if (back.x != x || back.y != y)
-            {
-                tileRoundTrips = false;
-                break;
-            }
-        }
-    Check(hexRoundTrips, "a hex centre picks its own hex back out of the screen");
-    Check(tileRoundTrips, "a point inside a tile picks its own tile back out of the screen");
-    // Neighbours must be mutual, distinct, and one step away in both directions.
-    bool reciprocal = true, distinct = true, adjacent = true;
-    for (int x = 0; x < 20; x++)
-        for (int y = 0; y < 20; y++)
-        {
-            IsoHex hex = {x, y};
-            for (int dir = 0; dir < ISO_DIR_COUNT; dir++)
-            {
-                IsoHex step = IsoHexNeighbour(hex, (IsoDir)dir);
-                IsoHex home = IsoHexNeighbour(step, (IsoDir)((dir + 3) % ISO_DIR_COUNT));
-                reciprocal &= home.x == hex.x && home.y == hex.y;
-                adjacent &= IsoHexDistance(hex, step) == 1;
-                for (int other = 0; other < dir; other++)
-                {
-                    IsoHex was = IsoHexNeighbour(hex, (IsoDir)other);
-                    distinct &= was.x != step.x || was.y != step.y;
-                }
-            }
-        }
-    Check(reciprocal, "stepping to a neighbour and back again returns to the same hex");
-    Check(distinct, "the six neighbours of a hex are six different hexes");
-    Check(adjacent, "every neighbour is exactly one step away");
-    // The real proof that the distance is a hex distance: a breadth-first search agrees with it.
-    enum
-    {
-        SPAN = 20
-    };
-    int bfs[SPAN][SPAN];
-    for (int x = 0; x < SPAN; x++)
-        for (int y = 0; y < SPAN; y++)
-            bfs[x][y] = -1;
-    IsoHex queue[SPAN * SPAN];
-    int head = 0, tail = 0;
-    IsoHex origin = {10, 10};
-    bfs[origin.x][origin.y] = 0;
-    queue[tail++] = origin;
-    while (head < tail)
-    {
-        IsoHex hex = queue[head++];
-        for (int dir = 0; dir < ISO_DIR_COUNT; dir++)
-        {
-            IsoHex step = IsoHexNeighbour(hex, (IsoDir)dir);
-            if (step.x < 0 || step.y < 0 || step.x >= SPAN || step.y >= SPAN)
-                continue;
-            if (bfs[step.x][step.y] >= 0)
-                continue;
-            bfs[step.x][step.y] = bfs[hex.x][hex.y] + 1;
-            queue[tail++] = step;
-        }
-    }
-    bool distanceAgrees = true;
-    for (int x = 0; x < SPAN; x++)
-        for (int y = 0; y < SPAN; y++)
-        {
-            int measured = IsoHexDistance(origin, (IsoHex){x, y});
-            if (measured <= 5 && bfs[x][y] != measured)
-                distanceAgrees = false;
-        }
-    Check(distanceAgrees, "hex distance agrees with a breadth-first walk of the same grid");
-    // Facing: stepping in a direction should read back as that direction.
-    bool facingReads = true;
-    for (int x = 0; x < 20; x++)
-        for (int y = 0; y < 20; y++)
-            for (int dir = 0; dir < ISO_DIR_COUNT; dir++)
-            {
-                IsoHex hex = {x, y};
-                IsoHex step = IsoHexNeighbour(hex, (IsoDir)dir);
-                facingReads &= IsoHexDirection(hex, step) == (IsoDir)dir;
-            }
-    Check(facingReads, "a step in one of the six directions reads back as that direction");
-    // Cell outlines. A cell that tiles the plane has exactly the area of the lattice it belongs to,
-    // so an outline that overlaps its neighbours or leaves a gap between them fails this.
-    Vector2 tileCell[4];
-    IsoTileCorners((IsoTile){3, 5}, tileCell);
-    float tileArea = 0;
-    for (int i = 0; i < 4; i++)
-    {
-        Vector2 a = tileCell[i], b = tileCell[(i + 1) % 4];
-        tileArea += a.x * b.y - b.x * a.y;
-    }
-    tileArea = fabsf(tileArea) / 2;
-    Check(tileArea == 1536.0f, "a tile's outline covers exactly one tile of ground");
-    Vector2 hexCell[6];
-    IsoHexCellCorners((IsoHex){7, 9}, hexCell);
-    float hexArea = 0;
-    for (int i = 0; i < 6; i++)
-    {
-        Vector2 a = hexCell[i], b = hexCell[(i + 1) % 6];
-        hexArea += a.x * b.y - b.x * a.y;
-    }
-    hexArea = fabsf(hexArea) / 2;
-    Check(hexArea == 384.0f, "a hex's outline covers exactly one hex of ground");
-    // And the outline agrees with which hex a point actually belongs to: just inside every corner
-    // is still this hex's ground.
-    IsoHex owner = {7, 9};
-    Vector2 centre = IsoHexToScreen(owner);
-    bool cornersBelong = true;
-    for (int i = 0; i < 6; i++)
-    {
-        Vector2 inside = {centre.x + (hexCell[i].x - centre.x) * 0.9f,
-                          centre.y + (hexCell[i].y - centre.y) * 0.9f};
-        IsoHex at = IsoScreenToHex(inside);
-        cornersBelong &= at.x == owner.x && at.y == owner.y;
-    }
-    Check(cornersBelong, "ground just inside a hex's outline belongs to that hex");
-    // Painting order. Storage order is not draw order, and getting it wrong is a character standing
-    // in front of the wall that should hide it.
-    IsoDrawItem items[64];
-    int count = 0;
-    for (int x = 0; x < 8; x++)
-        for (int y = 0; y < 8; y++)
-            items[count++] = (IsoDrawItem){.hex = {x, y}};
-    // Shuffle deterministically, so the sort is doing the work and not the order they went in.
-    for (int i = count - 1; i > 0; i--)
-    {
-        int j = (i * 7919 + 13) % (i + 1);
-        IsoDrawItem swap = items[i];
-        items[i] = items[j];
-        items[j] = swap;
-    }
-    IsoDepthSort(items, count);
-    bool farToNear = true;
-    for (int i = 1; i < count; i++)
-        farToNear &= IsoHexToScreen(items[i - 1].hex).y <= IsoHexToScreen(items[i].hex).y;
-    Check(farToNear, "painting order runs from furthest to nearest");
-    // A hex one step toward the viewer must be painted after the one it stands in front of, in
-    // whichever order the two were handed over.
-    bool coversBoth = true;
-    for (int dir = 0; dir < ISO_DIR_COUNT; dir++)
-    {
-        IsoHex behind = {4, 4}, front = IsoHexNeighbour(behind, (IsoDir)dir);
-        if (IsoHexToScreen(front).y <= IsoHexToScreen(behind).y)
-            continue; // a level step: neither is in front, nothing to prove
-        IsoDrawItem pair[2] = {{.hex = front}, {.hex = behind}};
-        IsoDepthSort(pair, 2);
-        coversBoth &= pair[0].hex.x == behind.x && pair[0].hex.y == behind.y;
-        IsoDrawItem swapped[2] = {{.hex = behind}, {.hex = front}};
-        IsoDepthSort(swapped, 2);
-        coversBoth &= swapped[0].hex.x == behind.x && swapped[0].hex.y == behind.y;
-    }
-    Check(coversBoth, "a nearer hex is painted over the hex it stands in front of, given either way round");
-    // Two hexes at the same depth are ordered the same way every time they are sorted.
-    IsoHex level = IsoHexNeighbour((IsoHex){4, 4}, ISO_E);
-    Check(IsoHexToScreen(level).y == IsoHexToScreen((IsoHex){4, 4}).y,
-          "a level step really is level, so the tie is a real tie");
-    IsoDrawItem tie[2] = {{.hex = level}, {.hex = {4, 4}}}, retie[2] = {{.hex = {4, 4}}, {.hex = level}};
-    IsoDepthSort(tie, 2);
-    IsoDepthSort(retie, 2);
-    Check(tie[0].hex.x == retie[0].hex.x && tie[0].hex.y == retie[0].hex.y,
-          "items at the same depth are ordered the same way whichever order they arrive in");
-}
 static void PlaybackChecks(void)
 {
     // One rule for where a clip has got to, so skeletal animation and sprite sheets cannot drift
@@ -644,7 +395,7 @@ static void TrimWholeCell(const SpriteSheet *sheet, int which)
 {
     Rectangle cell = SpriteSheetFrameRect(sheet, which % 2);
     Rectangle at = SpriteSheetGroundRect(sheet, (Vector2){100, 100});
-    if (which < 4)
+    if (which < 2)
         DrawTexturePro(sheet->atlas, cell, at, (Vector2){0}, 0, WHITE);
     else /* scaled 3x and turned 30 degrees about the ground anchor, as SpriteSheetDraw places it */
         DrawTexturePro(sheet->atlas, cell, (Rectangle){100, 100, 8 * 3, 8 * 3}, (Vector2){4 * 3, 8 * 3}, 30, WHITE);
@@ -653,13 +404,8 @@ static void TrimSprite(const SpriteSheet *sheet, int which)
 {
     SpritePresentation p = SpritePresentationDefault();
     p.ground = (Vector2){100, 100};
-    if (which >= 4) { p.scale = 3; p.rotation = 30; }
+    if (which >= 2) { p.scale = 3; p.rotation = 30; }
     SpriteSheetDraw(sheet, which % 2, p);
-}
-static void TrimPiece(const SpriteSheet *sheet, int which)
-{
-    IsoMapPiece piece = {.ground = {100, 100}, .sheet = sheet, .frame = which % 2, .sliceFrom = -1e6f, .sliceTo = 1e6f};
-    IsoMapPieceDraw(&piece, WHITE);
 }
 static void SpriteTrimChecks(void)
 {
@@ -695,11 +441,11 @@ static void SpriteTrimChecks(void)
     const float zooms[] = {.5f, 1, 2};
     bool same = true;
     for (int z = 0; z < 3; z++)
-        for (int which = 0; which < 6; which++) /* frames 0 and 1: sprite, map piece, sprite turned */
+        for (int which = 0; which < 4; which++) /* frames 0 and 1: sprite, sprite turned */
         {
             Camera2D camera = {.offset = {3, 5}, .zoom = zooms[z]};
             Image expected = TrimShot(camera, false, TrimWholeCell, &sheet, which);
-            Image actual = TrimShot(camera, false, which / 2 == 1 ? TrimPiece : TrimSprite, &sheet, which);
+            Image actual = TrimShot(camera, false, TrimSprite, &sheet, which);
             Color *e = LoadImageColors(expected), *a = LoadImageColors(actual);
             int differ = 0;
             for (int i = 0; i < expected.width * expected.height; i++)
@@ -710,29 +456,26 @@ static void SpriteTrimChecks(void)
             UnloadImageColors(e); UnloadImageColors(a);
             UnloadImage(expected); UnloadImage(actual);
         }
-    Check(same, "a trimmed sprite or map piece draws the same pixels as its whole cell");
+    Check(same, "a trimmed sprite draws the same pixels as its whole cell");
 
     // The quad itself covers only the opaque part: under a blend that writes every fragment, the
     // cell's transparent margin and an empty frame leave the backdrop alone. Cell corner (96, 92).
     Camera2D flat = {.zoom = 1};
-    for (int piece = 0; piece < 2; piece++)
     {
-        void (*draw)(const SpriteSheet *, int) = piece ? TrimPiece : TrimSprite;
-        Image shot = TrimShot(flat, true, draw, &sheet, 0);
+        Image shot = TrimShot(flat, true, TrimSprite, &sheet, 0);
         ImageFlipVertical(&shot);
         bool margin = Same(GetImageColor(shot, 96, 92), RED) && Same(GetImageColor(shot, 103, 99), RED) &&
                       !Same(GetImageColor(shot, 98, 95), RED);
         UnloadImage(shot);
-        shot = TrimShot(flat, true, draw, &sheet, 1);
+        shot = TrimShot(flat, true, TrimSprite, &sheet, 1);
         ImageFlipVertical(&shot);
         bool empty = true;
         for (int y = 92; y < 100; y++)
             for (int x = 96; x < 104; x++)
                 empty &= Same(GetImageColor(shot, x, y), RED);
         UnloadImage(shot);
-        Check(margin, piece ? "a map piece's quad stops at its frame's opaque rectangle"
-                            : "a sprite's quad stops at its frame's opaque rectangle");
-        Check(empty, piece ? "a map piece with an empty frame draws nothing" : "an empty sprite frame draws nothing");
+        Check(margin, "a sprite's quad stops at its frame's opaque rectangle");
+        Check(empty, "an empty sprite frame draws nothing");
     }
     // Where texels do not land on whole pixels, the whole cell is drawn so nothing can change.
     Check(SpriteSheetCanTrim((Vector2){96, 92}, 1) && SpriteSheetCanTrim((Vector2){96, 92}, 2) &&
@@ -760,92 +503,6 @@ static void SpritePresentationChecks(void)
               items[2].sequence == 2 && items[3].sequence == 4,
           "sprite draw order is layer, then order, then explicit stable sequence");
 }
-static void IsoMoveChecks(void)
-{
-    IsoPathfinder finder;
-    Check(IsoPathfinderInit(&finder, 20, 20), "pathfinder sizes itself to the grid");
-    IsoPath path;
-    Check(IsoPathInit(&path, 512), "path allocates");
-    // Open ground: the route is as long as the distance, and every step is a real neighbour.
-    IsoHex from = {2, 2}, to = {14, 11};
-    Check(IsoPathfinderSolve(&finder, &path, from, to, NULL, NULL), "a route across open ground exists");
-    Check(path.count == IsoHexDistance(from, to) + 1,
-          "an open-ground route is exactly as long as the hex distance");
-    bool contiguous = path.count > 1;
-    for (int i = 1; i < path.count; i++)
-        contiguous &= IsoHexDistance(path.hexes[i - 1], path.hexes[i]) == 1;
-    Check(contiguous, "every step of a route enters an adjacent hex");
-    Check(path.hexes[0].x == from.x && path.hexes[0].y == from.y &&
-              path.hexes[path.count - 1].x == to.x && path.hexes[path.count - 1].y == to.y,
-          "a route starts where asked and ends where asked");
-    // A wall with one gap: the route must exist, and must be longer than the open-ground one.
-    IsoHex left = {2, 2}, right = {9, 2};
-    int direct = IsoHexDistance(left, right);
-    Check(IsoPathfinderSolve(&finder, &path, left, right, GapInWall, NULL), "a route finds the gap in a wall");
-    Check(path.count - 1 > direct, "going round a wall costs more than going straight");
-    bool avoidsWall = true;
-    for (int i = 0; i < path.count; i++)
-        avoidsWall &= !GapInWall(NULL, path.hexes[i]);
-    Check(avoidsWall, "a route never enters a blocked hex");
-    Check(!IsoPathfinderSolve(&finder, &path, left, (IsoHex){5, 3}, GapInWall, NULL),
-          "there is no route onto a blocked hex");
-    Check(!IsoPathfinderSolve(&finder, &path, left, (IsoHex){99, 99}, NULL, NULL),
-          "there is no route off the edge of the grid");
-    IsoPathFree(&path);
-    // A walk runs its whole route unless the caller cuts it; what rations movement is the game's.
-    IsoMover mover;
-    Check(IsoMoverInit(&mover, (IsoHex){2, 2}, 512), "a mover starts on its hex");
-    IsoHex goal = {14, 11};
-    Check(IsoMoverGoTo(&mover, &finder, goal, NULL, NULL), "a walk sets off");
-    Check(IsoMoverRemainingSteps(&mover) == IsoHexDistance((IsoHex){2, 2}, goal),
-          "a fresh walk has one step per hex of the route");
-    mover.hexesPerSecond = 1000;
-    IsoMoverUpdate(&mover, 1.0f);
-    Check(mover.hex.x == goal.x && mover.hex.y == goal.y, "an uncut walk arrives");
-    Check(!IsoMoverMoving(&mover), "a walk that arrives has stopped");
-    // Cut short: the walk stops exactly where the caller allowed, and no further.
-    mover.hex = (IsoHex){2, 2};
-    Check(IsoMoverGoTo(&mover, &finder, goal, NULL, NULL), "a walk to be cut sets off");
-    IsoMoverTruncate(&mover, 3);
-    Check(IsoMoverRemainingSteps(&mover) == 3, "a cut walk keeps only the steps it was allowed");
-    IsoMoverUpdate(&mover, 1.0f);
-    Check(IsoHexDistance((IsoHex){2, 2}, mover.hex) == 3, "a cut walk stops where it was cut");
-    Check(!IsoMoverMoving(&mover), "a cut walk ends rather than carrying on");
-    // Cutting to more than the route has leaves the route alone.
-    mover.hex = (IsoHex){2, 2};
-    IsoMoverGoTo(&mover, &finder, goal, NULL, NULL);
-    int full = IsoMoverRemainingSteps(&mover);
-    IsoMoverTruncate(&mover, full + 50);
-    Check(IsoMoverRemainingSteps(&mover) == full, "cutting past the end of a route changes nothing");
-    // A new destination mid-step: the walk carries on from the hex being entered, without a jump,
-    // even when the new route lies back past the hex it left.
-    IsoMoverStop(&mover);
-    mover.hex = (IsoHex){7, 6};
-    mover.hexesPerSecond = 1;
-    IsoMoverGoTo(&mover, &finder, goal, NULL, NULL);
-    IsoMoverUpdate(&mover, 0.5f);
-    IsoHex leaving = mover.hex, entering = mover.path.hexes[mover.step];
-    IsoDir back = (IsoDir)((IsoHexDirection(leaving, entering) + 3) % ISO_DIR_COUNT);
-    IsoHex behind = IsoHexNeighbour(IsoHexNeighbour(leaving, back), back);
-    Vector2 before = IsoMoverScreen(&mover);
-    bool routed = IsoMoverGoTo(&mover, &finder, behind, NULL, NULL);
-    Vector2 after = IsoMoverScreen(&mover);
-    Check(routed && fabsf(after.x - before.x) <= 1 && fabsf(after.y - before.y) <= 1,
-          "a walk sent elsewhere mid-step stays where it is drawn");
-    IsoHex first = mover.hex;
-    for (int i = 0; i < 1000 && IsoHexDistance(first, leaving) == 0 && IsoMoverMoving(&mover); i++)
-    {
-        IsoMoverUpdate(&mover, 0.01f);
-        first = mover.hex;
-    }
-    Check(IsoHexDistance(first, entering) == 0, "a walk sent elsewhere mid-step first enters the hex it was entering");
-    mover.hexesPerSecond = 1000;
-    IsoMoverUpdate(&mover, 1.0f);
-    Check(IsoHexDistance(mover.hex, behind) == 0 && !IsoMoverMoving(&mover), "and then walks to the new destination");
-    IsoMoverFree(&mover);
-    IsoPathfinderFree(&finder);
-}
-
 // ---- transport connects two clients and preserves message boundaries ---------------------------
 static void NetworkChecks(void)
 {
@@ -1108,150 +765,6 @@ static void AudioChecks(void)
     Check(!CoreAudioVoiceValid(&audio, voice) && !CoreAudioVoicePlay(&audio, voice, 1.0f),
           "a freed voice's handle is refused");
     CoreAudioFree(&audio);
-}
-
-// ---- the first-person controller, against the hand-written one Trenchfoot carried ----------
-/* A line-for-line transcription of the movement Trenchfoot wrote inline in its main loop
-   (main_trench.c, look + sway + walk + slide + eye follow + gait + bob), with the game's own
-   modifiers -- wading, wounds, the limp, the ladder, the mortar shake -- left out, because those
-   stay the game's. The engine controller must reproduce it step for step. */
-typedef struct FpsReference
-{
-    float yaw, pitch, prevYaw, prevPitch, lagYaw, lagPitch, camY, phase, blend;
-    Vector3 body, vel;
-    double time;
-} FpsReference;
-
-static bool FpsTestCanWalk(float x, float z) { (void)z; return x < 5.0f; } // a wall at x = 5
-static float FpsTestGround(void *context, float x, float z)
-{
-    (void)context;
-    return 0.2f * sinf(x) + 0.1f * z;
-}
-static Vector3 FpsTestSlide(void *context, Vector3 p, Vector3 desired)
-{
-    (void)context;
-    if (FpsTestCanWalk(desired.x, desired.z))
-        return desired;
-    if (FpsTestCanWalk(desired.x, p.z))
-        return (Vector3){desired.x, desired.y, p.z};
-    if (FpsTestCanWalk(p.x, desired.z))
-        return (Vector3){p.x, desired.y, desired.z};
-    return p;
-}
-
-static int FpsReferenceStep(FpsReference *r, const FpsCameraConfig *g, Vector2 md, float ix, float iz,
-                            float speed, bool crouch, float dt, Camera *cam)
-{
-    r->yaw -= md.x * g->sensitivity;
-    r->pitch -= md.y * g->sensitivity;
-    r->pitch = Clamp(r->pitch, -g->pitchLimit, g->pitchLimit);
-    const ViewmodelMotion *vm = &g->viewmodel;
-    float yawDelta = r->yaw - r->prevYaw;
-    if (yawDelta > PI) yawDelta -= 2.0f * PI;
-    if (yawDelta < -PI) yawDelta += 2.0f * PI;
-    float swayResponse = fmaxf(vm->swayResponse, 0.01f), swayMax = fmaxf(vm->swayMax, 0.0001f);
-    float invFrame = 1.0f / fmaxf(dt, 0.001f);
-    float yawTarget = -yawDelta * invFrame / swayResponse;
-    float pitchTarget = -(r->pitch - r->prevPitch) * invFrame / swayResponse;
-    yawTarget = swayMax * tanhf(yawTarget / swayMax);
-    pitchTarget = swayMax * tanhf(pitchTarget / swayMax);
-    float swayFollow = 1.0f - expf(-swayResponse * dt);
-    r->lagYaw += (yawTarget - r->lagYaw) * swayFollow;
-    r->lagPitch += (pitchTarget - r->lagPitch) * swayFollow;
-    r->prevYaw = r->yaw;
-    r->prevPitch = r->pitch;
-    Vector3 fwd = {cosf(r->pitch) * sinf(r->yaw), sinf(r->pitch), cosf(r->pitch) * cosf(r->yaw)};
-    Vector3 flat = Vector3Normalize((Vector3){fwd.x, 0, fwd.z});
-    Vector3 right = {-flat.z, 0, flat.x};
-    Vector3 old = r->body;
-    float il = sqrtf(ix * ix + iz * iz);
-    if (il > 1.0f) { ix /= il; iz /= il; }
-    Vector3 wish = Vector3Scale(Vector3Add(Vector3Scale(right, ix), Vector3Scale(flat, iz)), speed);
-    float va = 1.0f - expf(-((il > 0) ? g->acceleration : g->deceleration) * dt);
-    r->vel.x += (wish.x - r->vel.x) * va;
-    r->vel.z += (wish.z - r->vel.z) * va;
-    Vector3 p = r->body, mv = Vector3Scale(r->vel, dt);
-    p = FpsTestSlide(NULL, p, (Vector3){p.x + mv.x, p.y, p.z + mv.z});
-    if (fabsf(p.x - old.x) < fabsf(mv.x) * 0.5f) r->vel.x = 0;
-    if (fabsf(p.z - old.z) < fabsf(mv.z) * 0.5f) r->vel.z = 0;
-    float target = FpsTestGround(NULL, p.x, p.z) + (crouch ? g->crouchEye : g->eyeHeight);
-    r->camY += (target - r->camY) * (1.0f - expf(-g->eyeFollow * dt));
-    p.y = r->camY;
-    r->body = p;
-    float travelled = sqrtf((p.x - old.x) * (p.x - old.x) + (p.z - old.z) * (p.z - old.z));
-    float actualSpeed = travelled / fmaxf(dt, 0.0001f);
-    float runMix = Clamp((actualSpeed - g->walkSpeed) / fmaxf(g->runSpeed - g->walkSpeed, 0.01f), 0, 1);
-    r->blend += (Clamp(actualSpeed / g->walkSpeed, 0, 1) - r->blend) * (1.0f - expf(-g->bobResponse * dt));
-    float stepLen = g->stepWalk + (g->stepRun - g->stepWalk) * runMix;
-    float next = r->phase + travelled * PI / stepLen;
-    int footfall = (int)(next / PI) > (int)(r->phase / PI);
-    r->phase = fmodf(next, 2.0f * PI);
-    r->time += dt;
-    float amp = r->blend * (1.0f + (g->bobRunScale - 1.0f) * runMix);
-    float doubleWave = sinf(2.0f * r->phase);
-    float bobY = g->bobVertical * amp * (-0.5f * cosf(2.0f * r->phase) + 0.1f * sinf(4.0f * r->phase));
-    float roll = g->bobRoll * amp * cosf(r->phase), nod = g->bobPitch * amp * doubleWave;
-    float breath = sinf((float)r->time * 2.0f * PI * g->breathRate) * g->breathAmount * (1.0f - r->blend);
-    Vector3 viewPos = Vector3Add(p, Vector3Add(Vector3Scale(right, g->bobSide * amp * cosf(r->phase)),
-                                               Vector3Scale(flat, g->bobForward * amp * doubleWave)));
-    viewPos.y += bobY + breath;
-    fwd = Vector3Normalize(Vector3RotateByAxisAngle(fwd, right, nod));
-    Vector3 viewUp = Vector3Normalize(Vector3CrossProduct(right, fwd));
-    *cam = (Camera){viewPos, Vector3Add(viewPos, fwd), Vector3Normalize(Vector3RotateByAxisAngle(viewUp, fwd, roll)),
-                    g->fov, CAMERA_PERSPECTIVE};
-    return footfall;
-}
-
-static float FpsTestGap(Vector3 a, Vector3 b) { return Vector3Distance(a, b); }
-
-static void FpsControllerChecks(void)
-{
-    FpsCameraConfig config = FpsCameraDefaults();
-    FpsCamera engine;
-    Vector3 start = {0, FpsTestGround(NULL, 0, 0) + config.eyeHeight, 0};
-    FpsCameraInit(&engine, start, 0.3f, 0.0f, config.fov);
-    FpsReference ref = {.yaw = 0.3f, .prevYaw = 0.3f, .body = start, .camY = start.y};
-    FpsWorld world = {NULL, FpsTestSlide, FpsTestGround};
-    float worst = 0, worstLag = 0, worstPhase = 0;
-    int engineSteps = 0, referenceSteps = 0;
-    for (int i = 0; i < 600; i++)
-    {
-        float dt = (i % 7 == 0) ? 1.0f / 30.0f : 1.0f / 60.0f;      // an uneven frame rate
-        Vector2 look = {(i % 90 < 30) ? 6.0f : ((i % 90 < 45) ? -14.0f : 0.0f), (i % 50 < 10) ? 3.0f : -1.0f};
-        float ix = (i % 200 < 100) ? 1.0f : 0.0f, iz = (i % 240 < 200) ? 1.0f : 0.0f;
-        bool crouch = i % 300 > 260;
-        float speed = (i % 150 < 75 ? config.runSpeed : config.walkSpeed) * (i % 100 < 20 ? 0.45f : 1.0f);
-        FpsInput input = {.move = {ix, 0, iz}, .lookDelta = look, .crouch = crouch, .useSpeed = true, .speed = speed};
-        engineSteps += FpsCameraUpdate(&engine, &config, input, world, dt);
-        Camera reference;
-        referenceSteps += FpsReferenceStep(&ref, &config, look, ix, iz, speed, crouch, dt, &reference);
-        worst = fmaxf(worst, FpsTestGap(engine.current.position, reference.position));
-        worst = fmaxf(worst, FpsTestGap(Vector3Subtract(engine.current.target, engine.current.position),
-                                        Vector3Subtract(reference.target, reference.position)));
-        worst = fmaxf(worst, FpsTestGap(engine.current.up, reference.up));
-        worstLag = fmaxf(worstLag, fmaxf(fabsf(engine.lagYaw - ref.lagYaw), fabsf(engine.lagPitch - ref.lagPitch)));
-        worstPhase = fmaxf(worstPhase, fabsf(engine.phase - ref.phase));
-    }
-    // Float rounding only: measured at 8.6e-6 m and 1.4e-5 rad over these 600 steps.
-    Check(worst < 1e-4f && worstLag < 1e-6f && worstPhase < 1e-4f && engineSteps == referenceSteps &&
-              engineSteps > 10,
-          "the engine's FPS controller reproduces the hand-written game controller step for step");
-    Check(engine.position.x < 5.0f, "the controller slides along what the world says blocks it");
-    FpsInput rooted = {.move = {0, 0, 1}, .useSpeed = true, .speed = 0};
-    Vector3 before = engine.position;
-    for (int i = 0; i < 30; i++)
-        FpsCameraUpdate(&engine, &config, rooted, world, 1.0f / 60.0f);
-    Check(fabsf(engine.position.x - before.x) < 0.2f && fabsf(engine.position.z - before.z) < 0.2f &&
-              engine.bobAmp >= 0.0f,
-          "a speed the game sets holds even at zero, rather than falling back to walking");
-    Vector3 standing = engine.position, facing = Vector3Subtract(engine.current.target, engine.current.position);
-    float lagBefore = engine.lagYaw;
-    FpsCameraLook(&engine, &config, (Vector2){200, 0});
-    Vector3 turned = Vector3Subtract(engine.current.target, engine.current.position);
-    Check(Vector3Distance(engine.position, standing) < 1e-6f && Vector3DotProduct(facing, turned) < 0.95f &&
-              engine.lagYaw == lagBefore,
-          "the view turns while time stands still, and nothing else moves");
 }
 
 // ---- .rig binary loader ----------------------------------------------------------------------
@@ -1888,437 +1401,6 @@ static void WaypointsChecks(void)
           "a full link list refuses one more");
 }
 
-static void PixelDrawChecks(void)
-{
-    Vector2 hex[6]; IsoHexCellCorners((IsoHex){0,0},hex);
-    for(int i=0;i<6;i++) { hex[i].x+=40; hex[i].y+=30; }
-    BeginTextureMode(scratch); ClearBackground(BLACK);
-    Check(CoreDrawPixelPath(hex,6,true,WHITE),"pixel hex path accepts native world coordinates");
-    EndTextureMode();
-    Image native=LoadImageFromTexture(scratch.texture); ImageFlipVertical(&native);
-    BeginTextureMode(scratch); ClearBackground(BLACK);
-    BeginMode2D((Camera2D){.zoom=2});
-    CoreDrawPixelPath(hex,6,true,WHITE);
-    EndMode2D(); EndTextureMode();
-    Image zoomed=LoadImageFromTexture(scratch.texture); ImageFlipVertical(&zoomed);
-    bool exact=true; int visible=0;
-    for(int y=0;y<60;y++) for(int x=0;x<80;x++)
-    {
-        Color a=GetImageColor(native,x,y); visible+=a.r>0;
-        for(int sy=0;sy<2;sy++) for(int sx=0;sx<2;sx++)
-            if(!Same(a,GetImageColor(zoomed,x*2+sx,y*2+sy))) exact=false;
-    }
-    Check(exact && visible>60,"world hex at zoom two is an exact nearest 2x native raster, not screen-width GL lines");
-    Texture2D raster=LoadTextureFromImage(native);
-    SetTextureFilter(raster,TEXTURE_FILTER_POINT);
-    const float scales[]={.5f,1,2};
-    for(int z=0;z<3;z++)
-    {
-        Camera2D camera={.offset={3,5},.zoom=scales[z]};
-        BeginTextureMode(scratch); ClearBackground(BLACK); BeginMode2D(camera);
-        DrawTexture(raster,0,0,WHITE); EndMode2D(); EndTextureMode();
-        Image expected=LoadImageFromTexture(scratch.texture);
-        BeginTextureMode(scratch); ClearBackground(BLACK); BeginMode2D(camera);
-        CoreDrawPixelPath(hex,6,true,WHITE); EndMode2D(); EndTextureMode();
-        Image actual=LoadImageFromTexture(scratch.texture);
-        bool matches=true;
-        int ax0=10000,ay0=10000,ax1=-1,ay1=-1,ex0=10000,ey0=10000,ex1=-1,ey1=-1;
-        for(int y=0;y<actual.height;y++) for(int x=0;x<actual.width;x++)
-        {
-            Color a=GetImageColor(actual,x,y),e=GetImageColor(expected,x,y);
-            if(!Same(a,e)) matches=false;
-            if(a.r) { if(x<ax0) ax0=x; if(x>ax1) ax1=x; if(y<ay0) ay0=y; if(y>ay1) ay1=y; }
-            if(e.r) { if(x<ex0) ex0=x; if(x>ex1) ex1=x; if(y<ey0) ey0=y; if(y>ey1) ey1=y; }
-        }
-        if(scales[z]<1)
-            Check(ax1>=0 && abs(ax0-ex0)<=1 && abs(ax1-ex1)<=1 && abs(ay0-ey0)<=1 && abs(ay1-ey1)<=1,
-                  "half zoom preserves sprite-sized bounds; subpixel detail aliases within one screen pixel");
-        else Check(matches,"world pixel path exactly matches nearest sprite raster at native and double zoom");
-        UnloadImage(actual); UnloadImage(expected);
-    }
-    UnloadTexture(raster);
-    UnloadImage(native); UnloadImage(zoomed);
-    BeginTextureMode(scratch); ClearBackground(BLACK);
-    CoreDrawPixelPath(hex,6,true,(Color){255,255,255,128});
-    EndTextureMode();
-    Check(Pixel(scratch,56,26).r<=129,"pixel path corners are not double-blended");
-    Check(!CoreDrawPixelPath(NULL,6,true,WHITE) &&
-          !CoreDrawPixelLine((Vector2){NAN,0},(Vector2){1,1},WHITE) &&
-          !CoreDrawPixelLine((Vector2){0},(Vector2){100000,0},WHITE),
-          "pixel primitive rejects missing, nonfinite and excessive geometry");
-}
-static void ModelTextureChecks(void)
-{
-    const char *models[] = {"external.fbx", "embedded.fbx", "embedded.glb"};
-    char override[256];
-    snprintf(override, sizeof override, "%s", Scratch("model-override.png"));
-    Image green = GenImageColor(2, 2, GREEN);
-    Check(ExportImage(green, override), "write manual model albedo fixture");
-    UnloadImage(green);
-    Check(!ModelImportSetAlbedo(NULL, override), "null model rejects albedo override");
-    ImportedModel empty = {0};
-    Check(!ModelImportSetAlbedo(&empty, override), "empty model rejects albedo override");
-    for (size_t i = 0; i < sizeof models/sizeof *models; i++)
-    {
-        char path[256];
-        snprintf(path, sizeof path, "tests/regression/fixtures/model-textures/%s", models[i]);
-        ImportedModel model = {0};
-        bool loaded = ModelImport(&model, path, NULL);
-        Check(loaded, "FBX/GLB texture fixture imports");
-        if (!loaded) continue;
-        int material = model.model.meshMaterial[0];
-        MaterialMap original = model.model.materials[material].maps[MATERIAL_MAP_DIFFUSE];
-        Check(original.texture.id != rlGetTextureIdDefault() && original.texture.width == 2,
-              "external FBX and embedded FBX/GLB automatically load base-colour images");
-        Image image = LoadImageFromTexture(original.texture);
-        Color colour = GetImageColor(image, 0, 0);
-        Check(colour.r > colour.g*2 && colour.a == 255, "automatic image pixels reach the GPU");
-        UnloadImage(image);
-        Mesh *meshes = model.model.meshes;
-        Check(ModelImportSetAlbedo(&model, override), "manual albedo loads without reimporting the model");
-        Check(model.model.meshes == meshes && model.originalAlbedo != NULL,
-              "manual override preserves geometry and original materials");
-        bool all = true;
-        for (int m = 0; m < model.model.materialCount; m++)
-            all &= model.model.materials[m].maps[MATERIAL_MAP_DIFFUSE].texture.id == model.albedoOverride.id;
-        Check(all, "override applies to every material");
-        unsigned int retained = model.albedoOverride.id;
-        Check(!ModelImportSetAlbedo(&model, "missing-model-texture.png") && model.albedoOverride.id == retained,
-              "missing override preserves previous valid appearance");
-        Check(ModelImportSetAlbedo(&model, override), "replacing an override is supported");
-        Check(ModelImportSetAlbedo(&model, NULL), "automatic reset restores imported material maps");
-        MaterialMap restored = model.model.materials[material].maps[MATERIAL_MAP_DIFFUSE];
-        Check(restored.texture.id == original.texture.id && restored.color.r == original.color.r &&
-                  !model.albedoOverride.id && !model.originalAlbedo,
-              "reset restores original texture ownership and material tint");
-        image = LoadImageFromTexture(restored.texture);
-        Check(GetImageColor(image, 0, 0).r == colour.r, "original image survives multiple overrides");
-        UnloadImage(image);
-        Check(ModelImportSetAlbedo(&model, override), "active override can be freed with its model");
-        ModelImportFree(&model);
-        ModelImportFree(&model);
-        Check(!model.model.meshes && !model.originalAlbedo && !model.albedoOverride.id,
-              "model free releases override and original maps once and is repeatable");
-    }
-}
-
-static void GroundChunkChecks(void)
-{
-    // Each chunk is its own texture and so its own draw batch: fewer, larger chunks where allowed.
-    static IsoTileset none;
-    IsoMap m = {0};
-    IsoGround g = {0};
-    if (!IsoMapInit(&m, 12, 30, "") || !IsoGroundBuild(&g, &m, &none))
-    {
-        Check(false, "a ground builds for the chunk check");
-        IsoMapFree(&m);
-        return;
-    }
-    int side = CoreMaxTextureSize() >= 1024 ? 512 : 256;
-    Check(g.canvas.width > 512 && g.canvas.height > 512 && g.chunk == side && g.chunks[0].width == side && g.chunks[0].height == side &&
-              g.columns == (g.canvas.width + side - 1) / side,
-          "the ground is cut into 512-texel chunks where the device takes textures of 1024 or more");
-    IsoGroundFree(&g);
-    IsoMapFree(&m);
-}
-static void FogChecks(void)
-{
-    IsoMap m = {0};
-    IsoFog fog = {0};
-    if (!IsoMapInit(&m, 12, 12, "") || !IsoFogBuild(&fog, &m, 2))
-    {
-        Check(false, "a tiny map's fog builds");
-        IsoMapFree(&m);
-        return;
-    }
-    // Read the fog back from its GL_ALPHA8 chunks (raylib cannot), then sample it in world pixels.
-    unsigned char *parts[16] = {0};
-    int count = fog.columns * fog.rows;
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    for (int i = 0; i < count && i < 16; i++)
-    {
-        parts[i] = calloc((size_t)fog.chunks[i].width * (size_t)fog.chunks[i].height, 1);
-        glBindTexture(GL_TEXTURE_2D, fog.chunks[i].id);
-        glGetTexImage(GL_TEXTURE_2D, 0, GL_ALPHA, GL_UNSIGNED_BYTE, parts[i]);
-    }
-    glBindTexture(GL_TEXTURE_2D, 0);
-#define FOG_CHUNK(wx, wy) (((int)(wy) - (int)fog.area.y) / fog.chunk * fog.columns + ((int)(wx) - (int)fog.area.x) / fog.chunk)
-#define FOG_ALPHA(wx, wy) parts[FOG_CHUNK(wx, wy)][(((int)(wy) - (int)fog.area.y) % fog.chunk) * fog.chunks[FOG_CHUNK(wx, wy)].width + \
-                                                  ((int)(wx) - (int)fog.area.x) % fog.chunk]
-    Rectangle bounds = IsoMapBounds(&m);
-    Vector2 centre = {floorf(fog.clear.x + fog.clear.width / 2), floorf(fog.clear.y + fog.clear.height / 2)};
-    Check(fog.chunks[0].width > 0 && fog.chunks[0].format == PIXELFORMAT_UNCOMPRESSED_GRAYSCALE,
-          "the fog is kept as one byte a texel");
-    Check(count <= 16 && fog.clear.width > 0 && FOG_ALPHA(centre.x, centre.y) == 0,
-          "a map's fog is clear at its centre");
-    Check(FOG_ALPHA(fog.area.x, fog.area.y) == 255 && FOG_ALPHA(bounds.x - 1, bounds.y + bounds.height / 2) == 255 &&
-              FOG_ALPHA(fog.area.x + fog.area.width - 1, fog.area.y + fog.area.height - 1) == 255,
-          "a map's fog is solid outside its bounds");
-    bool clear = count <= 16;
-    for (int y = (int)fog.clear.y; clear && y < (int)(fog.clear.y + fog.clear.height); y++)
-        for (int x = (int)fog.clear.x; x < (int)(fog.clear.x + fog.clear.width); x++)
-            clear &= FOG_ALPHA(x, y) == 0;
-    Check(clear, "every pixel of the fog's computed clear middle is transparent");
-    // Drawn at zoom 1 from a whole-pixel camera, the clear middle is skipped and the rest is laid
-    // down: under a blend that writes every fragment, the backdrop survives inside the clear middle only.
-    Camera2D camera = {.offset = {160, 120}, .target = centre, .zoom = 1};
-    BeginTextureMode(scratch);
-    ClearBackground(RED);
-    BeginMode2D(camera);
-    rlSetBlendFactors(RL_ONE, RL_ZERO, RL_FUNC_ADD);
-    BeginBlendMode(BLEND_CUSTOM);
-    IsoFogDraw(&fog, (Rectangle){centre.x - 160, centre.y - 120, 320, 240});
-    EndBlendMode();
-    EndMode2D();
-    EndTextureMode();
-    Image shot = LoadImageFromTexture(scratch.texture);
-    ImageFlipVertical(&shot);
-    int inX = (int)(fog.clear.x - centre.x + 160) + 1, inY = (int)(fog.clear.y - centre.y + 120) + 1;
-    int outX = inX - 3;
-    Check(Same(GetImageColor(shot, 160, 120), RED) && Same(GetImageColor(shot, inX, inY), RED) &&
-              GetImageColor(shot, outX, inY).a == FOG_ALPHA(fog.clear.x - 2, fog.clear.y + 1) &&
-              !Same(GetImageColor(shot, outX, inY), RED),
-          "the fog draws around its clear middle and not over it");
-    UnloadImage(shot);
-#undef FOG_ALPHA
-#undef FOG_CHUNK
-    for (int i = 0; i < count && i < 16; i++)
-        free(parts[i]);
-    IsoFogFree(&fog);
-    Check(!fog.chunks && fog.columns == 0, "a freed fog holds nothing");
-    IsoMapFree(&m);
-}
-static void MapQueryCacheChecks(void)
-{
-    IsoMap m = {0};
-    IsoMapQueryCache cache = {0};
-    static IsoTileset set;
-    set.pathCount = set.propCount = 1;
-    set.paths[0].blocking = true;
-    set.props[0].blocking = true;
-    set.props[0].footprintCount = 1;
-    set.props[0].footprint[0] = (IsoHex){0, 0};
-    Check(!IsoMapCachedBlocking(NULL, &m, &set) && !IsoMapCachedRoofRegion(&cache, &m, (IsoTile){0, 0}),
-          "map query caches reject missing storage and uninitialised maps");
-    if (!IsoMapInit(&m, 4, 3, "")) { Check(false, "query cache map allocates"); return; }
-    unsigned char expected[48];
-    IsoMapSetBlock(&m, (IsoTile){1, 1}, 0, 0);
-    IsoMapSetPath(&m, (IsoHex){6, 4}, 0);
-    IsoMapAddProp(&m, (IsoHex){0, 0}, 0);
-    IsoMapBuildBlocking(&m, &set, expected);
-    const unsigned char *actual = IsoMapCachedBlocking(&cache, &m, &set);
-    Check(actual && !memcmp(actual, expected, sizeof expected), "cached blocking equals uncached blocking byte for byte");
-    unsigned builds = cache.blockingBuilds;
-    IsoMapCachedBlocking(&cache, &m, &set);
-    Check(cache.blockingBuilds == builds, "unchanged collision data is built once");
-    m.blocks[(1 * m.width + 1) * ISO_MAP_LEVELS] = -1;
-    set.paths[0].blocking = false;
-    set.props[0].footprint[0] = (IsoHex){1, 0};
-    IsoMapBuildBlocking(&m, &set, expected);
-    actual = IsoMapCachedBlocking(&cache, &m, &set);
-    Check(actual && !memcmp(actual, expected, sizeof expected) && cache.blockingBuilds == builds + 1,
-          "direct map edits and changed tileset footprints invalidate cached collision");
-    IsoMapSetWall(&m, (IsoTile){2, 1}, 0);
-    actual = IsoMapCachedBlocking(&cache, &m, &set);
-    Check(actual && actual[2 * 8 + 4] && actual[2 * 8 + 5] && actual[3 * 8 + 4] && actual[3 * 8 + 5] &&
-              !actual[2 * 8 + 6] && cache.blockingBuilds == builds + 2,
-          "a wall blocks its tile's four hexes and invalidates cached collision");
-    IsoMapSetWall(&m, (IsoTile){2, 0}, 0);
-    IsoMapSetWall(&m, (IsoTile){3, 1}, 0);
-    Check(IsoMapWallMask(&m, (IsoTile){2, 1}) == 3 && IsoMapWallMask(&m, (IsoTile){2, 0}) == 4 &&
-              IsoMapWallMask(&m, (IsoTile){0, 2}) == 0,
-          "a wall's mask is which of its four neighbours have walls");
-    IsoMapSetRoof(&m, (IsoTile){0, 0}, 2, 0);
-    IsoMapSetRoof(&m, (IsoTile){1, 0}, 2, 0);
-    unsigned char roof[12];
-    IsoMapRoofRegion(&m, (IsoTile){0, 0}, roof);
-    actual = IsoMapCachedRoofRegion(&cache, &m, (IsoTile){0, 0});
-    Check(actual && !memcmp(actual, roof, sizeof roof), "cached roof region equals the original flood fill");
-    builds = cache.roofBuilds;
-    IsoMapCachedRoofRegion(&cache, &m, (IsoTile){0, 0});
-    Check(cache.roofBuilds == builds, "stationary roof visibility reuses its region");
-    m.roofs[1] = -1;
-    actual = IsoMapCachedRoofRegion(&cache, &m, (IsoTile){0, 0});
-    Check(actual && actual[0] == 1 && actual[1] == 0 && cache.roofBuilds == builds + 1,
-          "a direct roof edit invalidates the region");
-    actual = IsoMapCachedRoofRegion(&cache, &m, (IsoTile){3, 2});
-    Check(actual && actual[0] == 0, "moving out of a roof region clears hidden tiles");
-    Check(IsoMapResize(&m, 2, 2), "cached map can resize");
-    actual = IsoMapCachedBlocking(&cache, &m, &set);
-    Check(actual && cache.blockingSize == 16, "resizing automatically resizes query storage");
-    IsoMapQueryCacheFree(&cache);
-    IsoMapQueryCacheFree(&cache);
-    Check(!cache.blocking && !cache.hidden, "query cache release is repeatable");
-    IsoMapFree(&m);
-}
-
-static int WallPixels(const IsoMapPiece *pieces, int count)
-{
-    BeginTextureMode(scratch);
-    ClearBackground(BLACK);
-    for (int i = 0; i < count; i++)
-    {
-        IsoMapPiece p = pieces[i];
-        p.ground = (Vector2){160, 140};
-        IsoMapPieceDraw(&p, WHITE);
-    }
-    EndTextureMode();
-    Image image = LoadImageFromTexture(scratch.texture);
-    Color *pixels = LoadImageColors(image);
-    int coloured = 0;
-    for (int i = 0; i < image.width * image.height; i++)
-        if (pixels[i].r > 100)
-            coloured++;
-    UnloadImageColors(pixels);
-    UnloadImage(image);
-    return coloured;
-}
-static void ConnectedWallChecks(void)
-{
-    static IsoTileset set;
-    memset(&set, 0, sizeof set);
-    IsoMap map = {0};
-    IsoMapPiece pieces[64];
-    Check(IsoMapInit(&map, 5, 5, ""), "connected wall map allocates");
-    Image image = GenImageColor(100, 100, RED);
-    Texture2D texture = LoadTextureFromImage(image);
-    UnloadImage(image);
-    set.wallCount = 1;
-    set.walls[0] = (IsoPiece){.hasArt = true,
-                              .wallWidth = .2f,
-                              .wallLevels = 1,
-                              .art = {.atlas = texture, .meta = {100, 100, 1, 1, 1, 1, true, 50, 70}}};
-    Rectangle visible = {-1000, -1000, 2000, 2000};
-    IsoMapSetWall(&map, (IsoTile){2, 2}, 0);
-    int count = IsoMapCollectPieces(&map, &set, visible, pieces, 64);
-    Check(count == 2 && pieces[0].wallShape.cells == (1u << 4),
-          "an isolated wall is one post using two depth slices");
-    Check(pieces[0].sheet == &set.walls[0].art, "connected walls borrow their existing block atlas");
-    int thin = WallPixels(pieces, count);
-    Check(thin > 100 && thin < 1500, "a narrow wall renders clipped surfaces rather than a full cube");
-    set.walls[0].wallWidth = 1;
-    count = IsoMapCollectPieces(&map, &set, visible, pieces, 64);
-    int wide = WallPixels(pieces, count);
-    Check(wide > thin * 2, "wall width changes the rendered footprint without new sprites");
-    set.walls[0].wallWidth = .2f;
-    IsoMapSetWall(&map, (IsoTile){2, 1}, 0);
-    IsoMapSetWall(&map, (IsoTile){3, 2}, 0);
-    count = IsoMapCollectPieces(&map, &set, visible, pieces, 64);
-    IsoWallShape corner = {0};
-    for (int i = 0; i < count; i++)
-        if (pieces[i].index == 12)
-            corner = pieces[i].wallShape;
-    Check(corner.cells == ((1u << 1) | (1u << 4) | (1u << 5)), "wall arms follow the two painted neighbours");
-    for (int y = 1; y <= 3; y++)
-        for (int x = 1; x <= 3; x++)
-            IsoMapSetWall(&map, (IsoTile){x, y}, 0);
-    set.walls[0].wallFilled = true;
-    count = IsoMapCollectPieces(&map, &set, visible, pieces, 64);
-    for (int i = 0; i < count; i++)
-        if (pieces[i].index == 12)
-            corner = pieces[i].wallShape;
-    Check(corner.cells == 511, "filled interior reuses the top over all nine cells");
-    IsoMapPiece centre[2]; int centreCount=0;
-    for(int i=0;i<count && centreCount<2;i++) if(pieces[i].index==12) centre[centreCount++]=pieces[i];
-    Check(centreCount==2 && WallPixels(centre,centreCount)==wide,
-          "merged fill has the same solid silhouette as a full-width block");
-    set.walls[0].wallPlacement = 1;
-    count = IsoMapCollectPieces(&map, &set, visible, pieces, 64);
-    IsoWallShape outward = {0}, inward = {0};
-    for (int i = 0; i < count; i++)
-        if (pieces[i].index == 11)
-            outward = pieces[i].wallShape;
-    set.walls[0].wallPlacement = -1;
-    count = IsoMapCollectPieces(&map, &set, visible, pieces, 64);
-    for (int i = 0; i < count; i++)
-        if (pieces[i].index == 11)
-            inward = pieces[i].wallShape;
-    Check(fabsf(outward.u[1]) < .0001f && fabsf(inward.u[2] - 1) < .0001f,
-          "outward and inward align the wall to opposite edges of its boundary tile");
-    set.walls[0].wallLevels = 2;
-    count = IsoMapCollectPieces(&map, &set, visible, pieces, 64);
-    Check(pieces[0].wallShape.levels == 2, "wall height reuses vertical sections of the same atlas");
-    set.walls[0].wallLevels=8;
-    Vector2 ground=IsoMapTileCentre((IsoTile){2,2});
-    int middle=IsoMapCollectPieces(&map,&set,(Rectangle){ground.x-2,ground.y-150,4,4},pieces,64);
-    bool hasMiddle=false;
-    for(int i=0;i<middle;i++) hasMiddle|=pieces[i].index==12;
-    Check(hasMiddle,"tall walls remain visible when only their middle crosses the viewport");
-    set.walls[0].wallLevels=2;
-
-    IsoMap copy = {0};
-    Check(IsoMapCopy(&copy, &map) && copy.wallCache != map.wallCache,
-          "undo copies own independent wall topology caches");
-    IsoMapFree(&copy);
-    set.walls[0].wallWidth = 0;
-    count = IsoMapCollectPieces(&map, &set, visible, pieces, 64);
-    Check(!pieces[0].wallShape.cells, "legacy wall atlases retain their existing rendering path");
-    set.walls[0].wallWidth = .2f;
-    IsoMapQueryCache query = {0};
-    IsoMapCachedBlocking(&query, &map, &set);
-    unsigned builds = query.blockingBuilds;
-    set.walls[0].wallPlacement = 0;
-    IsoMapCachedBlocking(&query, &map, &set);
-    Check(query.blockingBuilds == builds + 1, "wall placement invalidates cached navigation");
-    IsoMapQueryCacheFree(&query);
-    IsoMapFree(&map);
-    UnloadTexture(texture);
-}
-
-static void SourcePaletteChecks(void)
-{
-    const Color tones[4] = {{20, 16, 8, 255}, {78, 61, 40, 255}, {117, 105, 86, 255}, {235, 221, 190, 255}};
-    Color original[64], pixels[64];
-    for (int i = 0; i < 64; i++)
-        original[i] = tones[i / 16];
-    memcpy(pixels, original, sizeof pixels);
-    SpriteReducePalette(pixels, 64, 2);
-    bool sourceOnly = true, dark = false, bright = false;
-    unsigned selected = 0;
-    for (int i = 0; i < 64; i++)
-    {
-        bool found = false;
-        for (int j = 0; j < 4; j++)
-            if (pixels[i].r == tones[j].r && pixels[i].g == tones[j].g && pixels[i].b == tones[j].b)
-            {
-                found = true;
-                selected |= 1u << j;
-            }
-        sourceOnly &= found;
-        dark |= pixels[i].r == tones[0].r && pixels[i].g == tones[0].g && pixels[i].b == tones[0].b;
-        bright |= pixels[i].r == tones[3].r && pixels[i].g == tones[3].g && pixels[i].b == tones[3].b;
-    }
-    Check(sourceOnly, "palette reduction chooses source colours instead of RGB averages");
-    Check(dark && bright, "palette reduction keeps the source shadow and highlight range");
-    int used = 0;
-    for (int i = 0; i < 4; i++)
-        used += (selected >> i) & 1;
-    Check(used <= 2, "contrast preservation respects the requested palette size");
-    for (int i = 0; i < 64; i++)
-    {
-        pixels[i] = original[i];
-        pixels[i].a = (unsigned char)(i * 4);
-    }
-    pixels[0] = (Color){0, 255, 255, 0};
-    Color transparent = pixels[0];
-    SpriteReducePalette(pixels, 64, 3);
-    bool alpha = true;
-    for (int i = 0; i < 64; i++)
-        alpha &= pixels[i].a == (unsigned char)(i * 4);
-    Check(alpha && !memcmp(&pixels[0], &transparent, sizeof(Color)),
-          "palette reduction preserves alpha and ignores transparent RGB");
-    Color unchanged[4];
-    memcpy(unchanged, tones, sizeof tones);
-    SpriteReducePalette(unchanged, 4, 0);
-    Check(!memcmp(unchanged, tones, sizeof tones), "disabled palette reduction leaves colours unchanged");
-    SpriteReducePalette(NULL, 64, 2);
-    SpriteReducePalette(unchanged, 4, 256);
-    Check(!memcmp(unchanged, tones, sizeof tones),
-          "a palette larger than the input preserves the input exactly");
-    SpriteReducePalette(unchanged, 4, 257);
-    Check(!memcmp(unchanged, tones, sizeof tones), "invalid palette sizes leave the input unchanged");
-}
-
 // ---- DrawTrenchWorld: Q10 interpolation bridge into the radix-sorted queue ---------------------
 static const char *trenchSolidVS =
     "#version 120\n"
@@ -2571,16 +1653,40 @@ static void DrawTrenchWorldChecks(void)
     TrenchTestExtent(rt, 180, GREEN, &lo2, &hi2);
     Check(lo == lo2 && hi == hi2, "alpha above 1 clamps to the alpha 1 image");
 
-    /* 4. Yaw rotates in local space before the world translation: a cube at x = +2 turned 45
-          degrees keeps its centre on px 220 and widens to sqrt(2) units (~42 px). */
+    /* 4. col_rot rotates in local space before the world translation: a cube at x = +2 turned 45
+          degrees about Y keeps its centre on px 220 and widens to sqrt(2) units (~42 px). */
     trench_world_init(&world);
     uint32_t spun = TrenchTestBody(&world, 0, 2048, 0, 0);
-    world.bodies.col_yaw[trench_handle_slot(spun)] = PI / 4.0f;
+    world.bodies.col_rot[trench_handle_slot(spun)] =
+        (TrenchQuat){0.0f, sinf(PI / 8.0f), 0.0f, cosf(PI / 8.0f)};
     TrenchTestRenderable(&world, spun, 1, 0, 0, white);
     TrenchTestDraw(rt, cam, &world, &assets, 1.0f, NULL, NULL);
-    Check(Same(Pixel(rt, 220, 120), RED) && Same(Pixel(rt, 235, 120), RED) &&
+    Check(Same(Pixel(rt, 220, 120), RED) && Same(Pixel(rt, 238, 120), RED) &&
               Same(Pixel(rt, 245, 120), BLACK),
-          "yaw rotates the mesh about its own centre, then translates (rotation-before-translation order)");
+          "col_rot rotates the mesh about its own centre, then translates (rotation-before-translation order)");
+
+    /* 4b. col_scale scales in local space before col_rot and translation:
+           (a) body at (-2, 0, 0) scaled (3, 2, 1) stretches to 90x60 px centred at (100, 120);
+           (b) body at (+2, 0, 0) scaled (2, 0.5, 1) and rotated 90 deg about Z maps the 2x axis
+               onto Y (60 px tall) and the 0.5x axis onto X (15 px wide) at (220, 120). */
+    trench_world_init(&world);
+    uint32_t scaled = TrenchTestBody(&world, 0, -2048, 0, 0);
+    world.bodies.col_scale[trench_handle_slot(scaled)] = (TrenchVec3){3.0f, 2.0f, 1.0f};
+    TrenchTestRenderable(&world, scaled, 1, 0, 0, white);
+    uint32_t scaledRot = TrenchTestBody(&world, 0, 2048, 0, 0);
+    uint32_t scaledRotSlot = trench_handle_slot(scaledRot);
+    world.bodies.col_scale[scaledRotSlot] = (TrenchVec3){2.0f, 0.5f, 1.0f};
+    world.bodies.col_rot[scaledRotSlot] = (TrenchQuat){0.0f, 0.0f, sinf(PI / 4.0f), cosf(PI / 4.0f)};
+    TrenchTestRenderable(&world, scaledRot, 1, 0, 0, white);
+    TrenchTestDraw(rt, cam, &world, &assets, 1.0f, NULL, NULL);
+    Check(Same(Pixel(rt, 60, 120), RED) && Same(Pixel(rt, 140, 120), RED) &&
+              Same(Pixel(rt, 50, 120), BLACK) && Same(Pixel(rt, 150, 120), BLACK) &&
+              Same(Pixel(rt, 100, 95), RED) && Same(Pixel(rt, 100, 145), RED) &&
+              Same(Pixel(rt, 100, 85), BLACK) && Same(Pixel(rt, 100, 155), BLACK),
+          "col_scale applies anisotropic 3D scaling along X and Y");
+    Check(Same(Pixel(rt, 220, 95), RED) && Same(Pixel(rt, 220, 145), RED) &&
+              Same(Pixel(rt, 232, 120), BLACK) && Same(Pixel(rt, 208, 120), BLACK),
+          "col_scale applies before col_rot and translation (scale-rotate-translate order)");
 
     /* 5. Frustum culling: a frustum looking elsewhere culls a cube that is plainly on screen,
           while the true view frustum keeps it. */
@@ -2657,145 +1763,13 @@ static void DrawTrenchWorldChecks(void)
 
 static void Phase5ArchitectureChecks(void)
 {
-    /* 1. 2.5D Oblique Hardware Depth Math & Pixel-Occlusion FBO Check */
+    /* 1. 64-Bit Radix-Sorted Render Queue, TRENCH_PASS_OVERLAY & uint16_t Indexed Mesh Builder Check */
     {
-        IsoMap map = {0};
-        Check(IsoMapInit(&map, 4, 4, ""), "2.5D depth test map allocates");
-        Vector2 c00 = IsoMapTileCentre((IsoTile){0, 0});
-        Vector2 uv00 = IsoScreenToTileUV(&map, c00);
-        Check(fabsf(uv00.x - 0.5f) < 1e-4f && fabsf(uv00.y - 0.5f) < 1e-4f,
-              "IsoScreenToTileUV exact inverse at tile (0,0) centre");
-        Vector2 c35 = IsoMapTileCentre((IsoTile){3, 5});
-        Vector2 uv35 = IsoScreenToTileUV(&map, c35);
-        Check(fabsf(uv35.x - 3.5f) < 1e-4f && fabsf(uv35.y - 5.5f) < 1e-4f,
-              "IsoScreenToTileUV exact inverse at tile (3,5) centre");
+        TrenchRenderPassTable passTable = TrenchRenderPassTableDefault();
+        Check(passTable.passes[TRENCH_PASS_OVERLAY].enabled &&
+                  passTable.passes[TRENCH_PASS_WORLD_OPAQUE].enabled,
+              "default render pass table enables world opaque and overlay passes");
 
-        float s1 = IsoDepthScalar(1.0f, 1.0f, 0.0f);
-        float s2 = IsoDepthScalar(3.0f, 4.0f, 96.0f);
-        Check(fabsf((s2 - s1) - 192.0f) < 1e-4f,
-              "sightline nullspace step (U+2, V+3, H+96) increases IsoDepthScalar by +192");
-        float z1 = IsoDepthEyeZ(s1);
-        float z2 = IsoDepthEyeZ(s2);
-        Check(z2 > z1 && z2 <= 0.0f && z1 >= -1.0f,
-              "sightline nullspace step produces strictly closer IsoDepthEyeZ nearer 0.0f");
-
-        RenderTexture2D rt = {0};
-        Check(MakeRT(&rt, 320, 240, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, true),
-              "MakeRT creates a depth-attached render target for 2.5D occlusion");
-        if (rt.id)
-        {
-            const Color pureBlue = {0, 0, 255, 255};
-            const Color pureRed = {255, 0, 0, 255};
-            const Color pureGreen = {0, 255, 0, 255};
-            Image blockImg = GenImageColor(96, 96, pureBlue);
-            Image actorImg = GenImageColor(48, 64, pureRed);
-            Image roofImg = GenImageColor(64, 64, pureGreen);
-            Texture2D blockTex = LoadTextureFromImage(blockImg);
-            Texture2D actorTex = LoadTextureFromImage(actorImg);
-            Texture2D roofTex = LoadTextureFromImage(roofImg);
-            UnloadImage(blockImg);
-            UnloadImage(actorImg);
-            UnloadImage(roofImg);
-
-            SpriteSheet blockSheet = {
-                .atlas = blockTex,
-                .meta = {.cellWidth = 96,
-                         .cellHeight = 96,
-                         .columns = 1,
-                         .rows = 1,
-                         .frameCount = 1,
-                         .fps = 1.0f,
-                         .loop = false,
-                         .anchorX = 48,
-                         .anchorY = 64},
-            };
-            SpriteSheet actorSheet = {
-                .atlas = actorTex,
-                .meta = {.cellWidth = 48,
-                         .cellHeight = 64,
-                         .columns = 1,
-                         .rows = 1,
-                         .frameCount = 1,
-                         .fps = 1.0f,
-                         .loop = false,
-                         .anchorX = 24,
-                         .anchorY = 60},
-            };
-            SpriteSheet roofSheet = {
-                .atlas = roofTex,
-                .meta = {.cellWidth = 64,
-                         .cellHeight = 64,
-                         .columns = 1,
-                         .rows = 1,
-                         .frameCount = 1,
-                         .fps = 1.0f,
-                         .loop = false,
-                         .anchorX = 48,
-                         .anchorY = 32},
-            };
-
-            Vector2 centre00 = IsoMapTileCentre((IsoTile){0, 0});
-            Vector2 centre11 = IsoMapTileCentre((IsoTile){1, 1});
-            Vector2 centre22 = IsoMapTileCentre((IsoTile){2, 2});
-
-            IsoMapPiece blockPiece = {
-                .kind = ISO_PIECE_BLOCK,
-                .ground = centre11,
-                .sheet = &blockSheet,
-                .frame = 0,
-                .sliceFrom = -1e6f,
-                .sliceTo = 1e6f,
-                .tile = {1, 1},
-                .baseHeight = 0.0f,
-            };
-            SpritePresentation roofP = SpritePresentationDefault();
-            roofP.ground = (Vector2){centre11.x, centre11.y - 72.0f};
-            roofP.tint = pureGreen;
-            SpritePresentation actor0P = SpritePresentationDefault();
-            actor0P.ground = centre00;
-            actor0P.tint = pureRed;
-            SpritePresentation actor2P = SpritePresentationDefault();
-            actor2P.ground = centre22;
-            actor2P.tint = pureRed;
-
-            Camera2D cam = {.offset = {160.0f, 120.0f}, .target = {0.0f, 0.0f}, .zoom = 1.0f};
-            BeginTextureMode(rt);
-            ClearBackground(BLACK);
-            BeginMode2D(cam);
-            IsoDepthPassBegin(&map);
-            /* Submit the lifted roof BEFORE the block to prove hardware depth resolves occlusion. */
-            IsoSpriteDraw25DLifted(&map, &roofSheet, 0, roofP, 72.0f);
-            IsoBlockDraw25D(&blockPiece, pureBlue);
-            IsoSpriteDraw25D(&map, &actorSheet, 0, actor0P);
-            IsoSpriteDraw25D(&map, &actorSheet, 0, actor2P);
-            IsoDepthPassEnd();
-            EndMode2D();
-            EndTextureMode();
-
-            /* (-66, -10) -> screen (94, 110): roof (S=106) overlaps block left wing (S=91) */
-            Check(Same(Pixel(rt, 160 - 66, 120 - 10), pureGreen),
-                  "hardware depth sorts lifted roof IN FRONT of block despite out-of-order submission");
-            /* (-4, +4) -> screen (156, 124): block (S=114) occludes tile (0,0) actor (S=20) */
-            Check(Same(Pixel(rt, 160 - 4, 120 + 4), pureBlue),
-                  "hardware depth sorts tile (0,0) actor BEHIND block");
-            /* (+4, -30) -> screen (164, 90): unoccluded upper portion of tile (0,0) actor */
-            Check(Same(Pixel(rt, 160 + 4, 120 - 30), pureRed),
-                  "tile (0,0) actor renders outside block silhouette");
-            /* (-40, +42) -> screen (120, 162): tile (2,2) actor (S=126) occludes block (S=78) */
-            Check(Same(Pixel(rt, 160 - 40, 120 + 42), pureRed),
-                  "hardware depth sorts tile (2,2) actor IN FRONT of block");
-
-            IsoDepthShutdown();
-            UnloadTexture(blockTex);
-            UnloadTexture(actorTex);
-            UnloadTexture(roofTex);
-            CoreUnloadRT(&rt);
-        }
-        IsoMapFree(&map);
-    }
-
-    /* 2. 64-Bit Radix-Sorted Render Queue & uint16_t Indexed Mesh Builder Check */
-    {
         MB mb;
         Check(MBInit(&mb, 8), "MBInit initializes quad mesh builder");
         const Vector3 qpos[4] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}};
@@ -2841,8 +1815,10 @@ static void Phase5ArchitectureChecks(void)
         Check(TrenchRenderQueueInit(&rq, 8), "TrenchRenderQueueInit allocates queue");
         Matrix id = MatrixIdentity();
         /* Tag each submission in tint.r (1..7) to check radix-sorted order cleanly. */
-        Check(TrenchRenderQueueSubmit(&rq, TRENCH_PASS_WORLD_OPAQUE, 0, loMesh, matS10T10, id,
-                                      (Color){7, 255, 255, 128}, 10.0f, 100.0f) && /* trans near */
+        Check(TrenchRenderQueueSubmit(&rq, TRENCH_PASS_OVERLAY, 0, loMesh, matS10T10, id,
+                                      (Color){8, 255, 255, 255}, 1.0f, 100.0f) && /* overlay pass */
+                  TrenchRenderQueueSubmit(&rq, TRENCH_PASS_WORLD_OPAQUE, 0, loMesh, matS10T10, id,
+                                          (Color){7, 255, 255, 128}, 10.0f, 100.0f) && /* trans near */
                   TrenchRenderQueueSubmit(&rq, TRENCH_PASS_WORLD_OPAQUE, 0, loMesh, matS20T1, id,
                                           (Color){5, 255, 255, 255}, 5.0f, 100.0f) && /* shader 20 */
                   TrenchRenderQueueSubmit(&rq, TRENCH_PASS_WORLD_OPAQUE, 0, loMesh, matS10T20, id,
@@ -2855,10 +1831,10 @@ static void Phase5ArchitectureChecks(void)
                                           (Color){1, 255, 255, 255}, 20.0f, 100.0f) && /* opaque near */
                   TrenchRenderQueueSubmit(&rq, TRENCH_PASS_WORLD_OPAQUE, 0, hiMesh, matS20T1, id,
                                           (Color){6, 255, 255, 128}, 90.0f, 100.0f), /* trans far */
-              "TrenchRenderQueueSubmit enqueues opaque and translucent draws");
+              "TrenchRenderQueueSubmit enqueues opaque, translucent and overlay draws");
 
         TrenchRenderQueueSort(&rq);
-        bool orderOk = (rq.count == 7u);
+        bool orderOk = (rq.count == 8u);
         for (size_t i = 0; i < rq.count && orderOk; i++)
         {
             if (rq.cmds[i].tint.r != (unsigned char)(i + 1u))
@@ -2867,7 +1843,7 @@ static void Phase5ArchitectureChecks(void)
                 orderOk = false;
         }
         Check(orderOk,
-              "TrenchRenderQueue radix sort orders opaque state-first (shader->tex->mesh->depth) and translucent back-to-front");
+              "TrenchRenderQueue radix sort orders opaque state-first, translucent back-to-front, and TRENCH_PASS_OVERLAY after world passes");
 
         TrenchRenderQueueFree(&rq);
         UnloadMaterial(baseMat);
@@ -2994,19 +1970,23 @@ static void Phase5ArchitectureChecks(void)
     }
 }
 
-// ---- .font_c: one atlas, binary-search glyphs, skinless 2D draws ---------------------------------
+// ---- .font_c: embedded ASCII default, O(1) ASCII LUT, O(log N) non-ASCII, single-atlas batch ---
 static void CoreFontChecks(void)
 {
     CoreFont font = {0};
-    Check(CoreFontLoadDefault(&font), "the default .font_c loads");
+    Check(CoreFontLoadDefault(&font), "the embedded default .font_c loads with zero external files");
     if (!font.atlas.id)
         return;
-    Check(font.atlas.id != 0, "the compiled font owns a real atlas texture");
-    Check(font.glyphCount >= 190 && font.atlas.width <= 2048 && font.atlas.height <= 2048,
-          "the default .font_c stays compact within GL 2.1 2048x2048 texture limits");
-    Check(CoreFontGlyphIndex(&font, 'A') >= 0, "ASCII A is found");
-    Check(CoreFontGlyphIndex(&font, 0x00E9u) >= 0, "Latin-1 e-acute (U+00E9) is found by binary search");
-    Check(CoreFontGlyphIndex(&font, 0x10FFFFu) == -1, "a codepoint the font does not carry answers -1");
+    Check(font.atlas.id != 0, "the embedded default font owns a real atlas texture");
+    Check(font.glyphCount == 95u && font.lineHeight == 16 && font.baseSize == 16 &&
+              font.atlas.width <= 2048 && font.atlas.height <= 2048,
+          "the embedded default .font_c carries 95 printable ASCII (8x16) glyphs within GL 2.1 limits");
+    Check(font.ascii_lut[(uint32_t)'A'] == ('A' - 0x20) &&
+              CoreFontGlyphIndex(&font, 'A') == font.ascii_lut[(uint32_t)'A'] &&
+              font.fallback_index == font.ascii_lut[(uint32_t)'?'],
+          "O(1) ASCII LUT maps printable ASCII directly and caches '?' fallback index");
+    Check(CoreFontGlyphIndex(&font, 0x00E9u) == -1 && CoreFontGlyphIndex(&font, 0x10FFFFu) == -1,
+          "codepoints outside the embedded ASCII font return -1");
     {
         uint32_t syntheticCps[2048];
         for (uint32_t i = 0; i < 2048; i++)
@@ -3019,17 +1999,18 @@ static void CoreFontChecks(void)
     }
     Vector2 one = CoreFontMeasure(&font, "A", (float)font.baseSize, 0);
     Vector2 two = CoreFontMeasure(&font, "AA", (float)font.baseSize, 0);
-    Check(one.x > 0 && two.x > one.x, "measuring advances with the text");
+    Check(one.x == 8.0f && two.x == 16.0f && one.y == 16.0f,
+          "measuring advances by the 8x16 glyph metrics");
 
     // Every draw path lands pixels in the render target under GL 2.1: a solid rect through the
-    // white texel, a nine-slice stretched from a glyph cell, and UTF-8 text.
+    // white texel, a nine-slice stretched from a glyph cell, and text batched on one atlas.
     BeginTextureMode(scratch);
     ClearBackground(BLACK);
     CoreFontDrawRect(&font, (Rectangle){10, 10, 60, 20}, RED);
     int glyph = CoreFontGlyphIndex(&font, 'A');
     CoreFontDrawNineSlice(&font, font.atlas, font.srcRects[glyph], 1, 1, 1, 1,
                           (Rectangle){100, 10, 80, 40}, GREEN);
-    CoreFontDrawText(&font, "Hi \xC3\xA9", (Vector2){10, 60}, 16, 1, WHITE);
+    CoreFontDrawText(&font, "Hi!", (Vector2){10, 60}, 16, 1, WHITE);
     EndTextureMode();
     Image shot = LoadImageFromTexture(scratch.texture);
     ImageFlipVertical(&shot);
@@ -3043,13 +2024,13 @@ static void CoreFontChecks(void)
                 rectPixels += lit;
             if (x >= 100 && x < 180 && y >= 10 && y < 50)
                 slicePixels += lit;
-            if (x >= 10 && x < 120 && y >= 60 && y < 90)
+            if (x >= 10 && x < 60 && y >= 60 && y < 80)
                 textPixels += lit;
         }
     UnloadImage(shot);
     Check(rectPixels > 100, "CoreFontDrawRect fills its rectangle through the white texel");
     Check(slicePixels > 100, "CoreFontDrawNineSlice stretches atlas art into the destination");
-    Check(textPixels > 20, "CoreFontDrawText draws UTF-8 glyphs, CJK included");
+    Check(textPixels > 20, "CoreFontDrawText draws embedded ASCII glyphs");
 
     /* The textureless nine-slice path: the degenerate white source collapses to one solid quad,
        which must still fill the destination rather than returning early. */
@@ -3070,235 +2051,126 @@ static void CoreFontChecks(void)
     UnloadImage(white);
     Check(whitePixels > 1500, "a textureless nine-slice draws a solid white quad");
     CoreFontFree(&font);
-}
 
-// ---- pixel primitives match an independent Bresenham reference, pixel for pixel ------------------
-/* The implementation merges horizontal runs into rectangles; this reference emits one pixel at a
-   time with the same integer-error walk, so any coverage drift in the optimisation shows up as a
-   mismatch. World coordinates map 1:1 to pixels under an identity 2D camera. */
-static unsigned char s_bresRef[320 * 240];
-static void BresRefSegment(Vector2 a, Vector2 b, bool end)
-{
-    int x = (int)roundf(a.x), y = (int)roundf(a.y), tx = (int)roundf(b.x), ty = (int)roundf(b.y);
-    int dx = abs(tx - x), dy = -abs(ty - y), sx = x < tx ? 1 : -1, sy = y < ty ? 1 : -1, err = dx + dy;
-    for (;;)
+    /* Custom .font_c built via TrenchFontCWrite and loaded via CoreFontLoad: tests O(1) ASCII LUT,
+       O(log N) non-ASCII lookup (Latin-1 U+00E9, CJK U+4E2D, supplementary emoji U+1F600),
+       multi-byte UTF-8 decode/fallback, and single-atlas batching of rect + nine-slice + text. */
+    enum { CW = 64, CH = 32 };
+    unsigned char *atlasPixels = calloc((size_t)CW * (size_t)CH * 4u, 1u);
+    const uint32_t cps[8] = {0x20u, 0x3Fu, 0x41u, 0x48u, 0x69u, 0x00E9u, 0x4E2Du, 0x1F600u};
+    TrenchFontCGlyph glyphs[8];
+    for (uint32_t i = 0; i < 8u; i++)
     {
-        bool last = (x == tx && y == ty);
-        if (last && !end)
-            break;
-        if (x >= 0 && x < 320 && y >= 0 && y < 240)
-            s_bresRef[y * 320 + x] = 1;
-        if (last)
-            break;
-        int twice = 2 * err;
-        if (twice >= dy) { err += dy; x += sx; }
-        if (twice <= dx) { err += dx; y += sy; }
-    }
-}
-static bool BresCoverageMatches(void)
-{
-    Image img = LoadImageFromTexture(scratch.texture);
-    ImageFlipVertical(&img);
-    bool ok = true;
-    for (int y = 0; y < 240; y++)
-        for (int x = 0; x < 320; x++)
-            if ((GetImageColor(img, x, y).r > 0) != (s_bresRef[y * 320 + x] != 0))
-                ok = false;
-    UnloadImage(img);
-    return ok;
-}
-static bool BresLineExact(Vector2 a, Vector2 b)
-{
-    memset(s_bresRef, 0, sizeof s_bresRef);
-    BresRefSegment(a, b, true);
-    BeginTextureMode(scratch); ClearBackground(BLACK);
-    BeginMode2D((Camera2D){.zoom = 1});
-    bool drawn = CoreDrawPixelLine(a, b, WHITE);
-    EndMode2D(); EndTextureMode();
-    return drawn && BresCoverageMatches();
-}
-static bool BresPathExact(const Vector2 *p, size_t n, bool closed)
-{
-    memset(s_bresRef, 0, sizeof s_bresRef);
-    size_t segs = closed ? n : n - 1;
-    for (size_t i = 0; i < segs; i++)
-        BresRefSegment(p[i], p[(i + 1) % n], !closed && i == segs - 1);
-    BeginTextureMode(scratch); ClearBackground(BLACK);
-    BeginMode2D((Camera2D){.zoom = 1});
-    bool drawn = CoreDrawPixelPath(p, n, closed, WHITE);
-    EndMode2D(); EndTextureMode();
-    return drawn && BresCoverageMatches();
-}
-static void PixelBresenhamChecks(void)
-{
-    Check(BresLineExact((Vector2){10, 20}, (Vector2){60, 20}), "pixel line: horizontal matches Bresenham exactly");
-    Check(BresLineExact((Vector2){15, 5}, (Vector2){15, 70}), "pixel line: vertical matches Bresenham exactly");
-    Check(BresLineExact((Vector2){10, 10}, (Vector2){70, 28}), "pixel line: shallow matches Bresenham exactly");
-    Check(BresLineExact((Vector2){10, 10}, (Vector2){28, 70}), "pixel line: steep matches Bresenham exactly");
-    Check(BresLineExact((Vector2){10, 10}, (Vector2){60, 60}), "pixel line: diagonal matches Bresenham exactly");
-    Check(BresLineExact((Vector2){60, 10}, (Vector2){10, 60}), "pixel line: anti-diagonal matches Bresenham exactly");
-    Check(BresLineExact((Vector2){30, 30}, (Vector2){30, 30}), "pixel line: a single point draws exactly one pixel");
-    Check(BresLineExact((Vector2){70, 70}, (Vector2){10, 20}), "pixel line: reversed direction matches Bresenham exactly");
-    const Vector2 open[4] = {{10, 10}, {70, 25}, {90, 80}, {30, 90}};
-    Check(BresPathExact(open, 4, false), "pixel path: open matches Bresenham, terminal pixel only on the last segment");
-    Check(BresPathExact(open, 4, true), "pixel path: closed matches Bresenham with no double-owned corners");
-    const Vector2 two[2] = {{20, 20}, {80, 60}};
-    Check(BresPathExact(two, 2, false), "pixel path: two points open is a single segment");
-    Check(BresPathExact(two, 2, true), "pixel path: two points closed covers the segment both ways");
-}
-
-// ---- the importer welds shared corners into indexed uint16 meshes --------------------------------
-static void ModelIndexedMeshChecks(void)
-{
-    /* A quad as two triangles sharing an edge: six corners, four distinct (position, normal, uv,
-       colour, bone) tuples. The importer must weld the shared pair and emit 16-bit indices. */
-    char objPathBuf[256];
-    snprintf(objPathBuf, sizeof objPathBuf, "%s", Scratch("regression_weld.obj"));
-    FILE *f = fopen(objPathBuf, "w");
-    Check(f != NULL, "the welded-quad OBJ fixture opens");
-    if (f)
-    {
-        fputs("v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\n"
-              "vn 0 0 1\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n"
-              "f 1/1/1 2/2/1 3/3/1\nf 1/1/1 3/3/1 4/4/1\n", f);
-        fclose(f);
-    }
-    unsigned int fallback = rlGetTextureIdDefault();
-    Check(glIsTexture(fallback) == GL_TRUE, "raylib's default texture is live before importing");
-    ImportedModel quad = {0};
-    bool loaded = ModelImport(&quad, objPathBuf, NULL);
-    Check(loaded, "the shared-vertex OBJ imports");
-    if (loaded)
-    {
-        Check(quad.model.meshCount >= 1, "the welded quad produces a mesh");
-        const Mesh *m = &quad.model.meshes[0];
-        Check(m->indices != NULL, "the imported mesh is indexed, not a flat triangle soup");
-        Check(m->vertexCount == 4, "the six corners weld to four unique vertices");
-        Check(m->triangleCount == 2, "triangleCount is indexCount/3");
-        bool inRange = m->indices != NULL;
-        if (m->indices)
-            for (int i = 0; i < m->triangleCount * 3; i++)
-                if (m->indices[i] >= m->vertexCount)
-                    inRange = false;
-        Check(inRange, "every 16-bit index names a vertex inside the welded chunk");
-    }
-    ModelImportFree(&quad);
-    Check(glIsTexture(fallback) == GL_TRUE, "freeing a textureless model leaves raylib's default texture intact");
-    remove(objPathBuf);
-
-    /* The raylib glTF path keeps the file's own indexed geometry. */
-    ImportedModel glb = {0};
-    if (ModelImport(&glb, "tests/regression/fixtures/model-textures/embedded.glb", NULL))
-    {
-        const Mesh *m = &glb.model.meshes[0];
-        Check(m->indices != NULL && m->triangleCount == 12 && m->vertexCount == 24,
-              "the glTF cube stays indexed with its original 24 vertices and 12 triangles");
-        ModelImportFree(&glb);
-    }
-    else
-        Check(false, "the embedded glb fixture imports for the indexed check");
-    Check(glIsTexture(fallback) == GL_TRUE, "the default texture still lives after freeing a textured model");
-}
-
-// ---- a >65535-vertex mesh splits at a triangle boundary, never mid-triangle ----------------------
-static void ModelChunkSeamChecks(void)
-{
-    /* A fan of 65599 triangles around one shared centre: 65601 unique positions, so the welder
-       must split into two uint16 chunks. The sharing is the point: with wholly disjoint triangles
-       the unique-vertex count only ever reaches 65535 at a triangle start, but here every triangle
-       after the first adds exactly one new corner, so the chunk fills at a triangle's THIRD corner
-       -- the old mid-triangle flush truncated that triangle and index-misaligned every triangle
-       after it in chunk 1. Triangle i is (centre, a_i, a_{i+1}) with a_i = (i+1, 1, 0): planar,
-       consistent -Z winding, integer coordinates that survive the import bit-exactly. */
-    enum { RING = 65600, TRIS = RING - 1, SEAM = 65531 };
-    char objPathBuf[256];
-    snprintf(objPathBuf, sizeof objPathBuf, "%s", Scratch("regression_seam.obj"));
-    FILE *f = fopen(objPathBuf, "w");
-    Check(f != NULL, "the 65601-vertex fan OBJ fixture opens");
-    if (f)
-    {
-        fputs("v 0 0 0\n", f); /* the shared centre, OBJ index 1 */
-        for (int i = 0; i < RING; i++)
-            fprintf(f, "v %d 1 0\n", i + 1);
-        for (int i = 0; i < TRIS; i++)
-            fprintf(f, "f 1 %d %d\n", i + 2, i + 3);
-        fclose(f);
-    }
-    ImportedModel m = {0};
-    bool loaded = ModelImport(&m, objPathBuf, NULL);
-    Check(loaded, "the >65535-vertex fan imports");
-    if (loaded)
-    {
-        Check(m.model.meshCount == 2, "the fan splits into exactly two welded chunks");
-        int total = 0;
-        bool sane = m.model.meshCount == 2;
-        for (int c = 0; c < m.model.meshCount; c++)
+        uint16_t gx = (uint16_t)(i * 8u);
+        glyphs[i] = (TrenchFontCGlyph){
+            .codepoint = cps[i],
+            .x = gx,
+            .y = 0u,
+            .w = (i == 0u) ? 0u : 8u,
+            .h = (i == 0u) ? 0u : 16u,
+            .xoff = 0,
+            .yoff = 0,
+            .xadvance = 8,
+            .pad = 0,
+        };
+        if (atlasPixels && i > 0u)
         {
-            const Mesh *mesh = &m.model.meshes[c];
-            total += mesh->triangleCount;
-            if (!mesh->indices || mesh->vertexCount > 65535 || mesh->triangleCount <= 0)
-                sane = false;
-            else
-                for (int k = 0; k < mesh->triangleCount * 3; k++)
-                    if (mesh->indices[k] >= mesh->vertexCount)
-                        sane = false;
-        }
-        Check(sane, "every chunk is indexed, holds <=65535 vertices, and every index names its own chunk");
-        Check(total == TRIS, "no triangle is dropped or truncated across the 65535 seam");
-        if (sane)
-        {
-            const Mesh *a = &m.model.meshes[0], *b = &m.model.meshes[1];
-            /* The boundary flush fires at the first triangle start with count > 65532; the fan's
-               count is triangles+2, so chunk 0 holds 65531 triangles and 65533 vertices. */
-            Check(a->triangleCount == SEAM && a->vertexCount == SEAM + 2,
-                  "chunk 0 flushes at a triangle boundary, 65531 whole triangles");
-            Check(b->triangleCount == TRIS - SEAM, "chunk 1 holds exactly the remaining triangles");
-            /* Spot-check the actual coordinates of chunk 1's first triangle: fan triangle SEAM,
-                       corner for corner. Any mid-triangle split shifts these by one or two corners. */
-            const float seamWant[9] = {0, 0, 0, 65532, 1, 0, 65533, 1, 0};
-            bool seamExact = true;
-            for (int k = 0; k < 3; k++)
-            {
-                const float *p = &b->vertices[b->indices[k] * 3];
-                for (int j = 0; j < 3; j++)
-                    if (p[j] != seamWant[k * 3 + j])
-                        seamExact = false;
-            }
-            Check(seamExact, "chunk 1's first triangle is fan triangle 65531 corner-for-corner (zero seam shift)");
-            /* And the whole stream: every triangle of both chunks against the generator, so a
-               misalignment anywhere -- not just at the seam -- fails. */
-            bool aligned = true;
-            for (int c = 0; c < 2 && aligned; c++)
-            {
-                const Mesh *mesh = &m.model.meshes[c];
-                int base = c == 0 ? 0 : SEAM;
-                for (int t = 0; t < mesh->triangleCount && aligned; t++)
+            for (int py = 2; py < 14; py++)
+                for (int px = 1; px < 7; px++)
                 {
-                    int g = base + t;
-                    const float want[9] = {0, 0, 0, (float)(g + 1), 1, 0, (float)(g + 2), 1, 0};
-                    for (int k = 0; k < 3; k++)
-                    {
-                        const float *p = &mesh->vertices[mesh->indices[t * 3 + k] * 3];
-                        for (int j = 0; j < 3; j++)
-                            if (p[j] != want[k * 3 + j])
-                                aligned = false;
-                    }
+                    size_t idx = ((size_t)py * CW + (size_t)(gx + px)) * 4u;
+                    atlasPixels[idx + 0] = 255u;
+                    atlasPixels[idx + 1] = 255u;
+                    atlasPixels[idx + 2] = 255u;
+                    atlasPixels[idx + 3] = 255u;
                 }
-            }
-            Check(aligned, "every triangle in both chunks matches the generated fan exactly");
         }
     }
-    ModelImportFree(&m);
-    remove(objPathBuf);
+    if (atlasPixels)
+    {
+        size_t wp = ((size_t)(CH - 1) * CW + (size_t)(CW - 1)) * 4u;
+        atlasPixels[wp + 0] = atlasPixels[wp + 1] = atlasPixels[wp + 2] = atlasPixels[wp + 3] = 255u;
+    }
+    TrenchFontCData fontData = {
+        .header = {CW, CH, 16u, 16u, CW - 1u, CH - 1u},
+        .glyphCount = 8u,
+        .glyphs = glyphs,
+        .pixels = atlasPixels,
+    };
+    unsigned char *fntcBytes = NULL;
+    uint32_t fntcSize = 0u;
+    bool builtFntc = atlasPixels && TrenchFontCWrite(&fontData, &fntcBytes, &fntcSize);
+    free(atlasPixels);
+    Check(builtFntc && fntcSize > 0u, "TrenchFontCWrite serializes a mixed ASCII/UTF-8 .font_c");
+    const char *fontcPath = Scratch("regression_utf8.font_c");
+    if (builtFntc)
+    {
+        FILE *ff = fopen(fontcPath, "wb");
+        if (ff)
+        {
+            fwrite(fntcBytes, 1, fntcSize, ff);
+            fclose(ff);
+        }
+        free(fntcBytes);
+    }
+    CoreFont utf8Font = {0};
+    Check(CoreFontLoad(&utf8Font, fontcPath), "CoreFontLoad loads the custom UTF-8 .font_c");
+    remove(fontcPath);
+    if (utf8Font.atlas.id)
+    {
+        Check(utf8Font.glyphCount == 8u &&
+                  utf8Font.ascii_lut[(uint32_t)'A'] == 2 &&
+                  utf8Font.ascii_lut[(uint32_t)'Z'] == -1 &&
+                  utf8Font.fallback_index == 1 &&
+                  CoreFontGlyphIndex(&utf8Font, 'A') == 2 &&
+                  CoreFontGlyphIndex(&utf8Font, 0x00E9u) == 5 &&
+                  CoreFontGlyphIndex(&utf8Font, 0x4E2Du) == 6 &&
+                  CoreFontGlyphIndex(&utf8Font, 0x1F600u) == 7 &&
+                  CoreFontGlyphIndex(&utf8Font, 0x3000u) == -1 &&
+                  CoreFontGlyphIndex(&utf8Font, 0x10FFFFu) == -1,
+              "loaded .font_c populates O(1) ASCII LUT and resolves multi-byte UTF-8 via O(log N) binary search");
+        Vector2 utf8Size = CoreFontMeasure(&utf8Font, "Hi \xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80", 16.0f, 0.0f);
+        Check(utf8Size.x == 48.0f && utf8Size.y == 16.0f,
+              "CoreFontMeasure decodes 1-, 2-, 3- and 4-byte UTF-8 sequences accurately");
+        Vector2 fallbackSize = CoreFontMeasure(&utf8Font, "\xE3\x80\x80", 16.0f, 0.0f);
+        Check(fallbackSize.x == 8.0f, "missing UTF-8 codepoint falls back to '?' advance");
+        Check(utf8Font.whiteRec.width == 0.0f && utf8Font.whiteRec.height == 0.0f,
+              "single-atlas whiteRec uses degenerate texel-center rect inside the font atlas");
+
+        BeginTextureMode(scratch);
+        ClearBackground(BLACK);
+        CoreFontDrawRect(&utf8Font, (Rectangle){10, 10, 40, 16}, RED);
+        CoreFontDrawNineSlice(&utf8Font, (Texture2D){0}, (Rectangle){0}, 1, 1, 1, 1,
+                              (Rectangle){60, 10, 40, 16}, GREEN);
+        CoreFontDrawText(&utf8Font, "A\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80", (Vector2){10, 40}, 16.0f, 0.0f, WHITE);
+        EndTextureMode();
+        Image uShot = LoadImageFromTexture(scratch.texture);
+        ImageFlipVertical(&uShot);
+        bool g0 = Same(GetImageColor(uShot, 14, 48), WHITE);
+        bool g1 = Same(GetImageColor(uShot, 22, 48), WHITE);
+        bool g2 = Same(GetImageColor(uShot, 30, 48), WHITE);
+        bool g3 = Same(GetImageColor(uShot, 38, 48), WHITE);
+        Check(Same(GetImageColor(uShot, 20, 18), RED) &&
+                  Same(GetImageColor(uShot, 70, 18), GREEN) &&
+                  g0 && g1 && g2 && g3,
+              "single-atlas batching draws rect, textureless nine-slice, and 1/2/3/4-byte UTF-8 glyphs together");
+        UnloadImage(uShot);
+        CoreFontFree(&utf8Font);
+    }
 }
 
 // ---- the skinned vertex shader links with both its own and a minimal fragment shader -------------
 static void SkinnedShaderLinkChecks(void)
 {
-    ShaderFile pair[1] = {{"core/shaders/skinning.vs", "core/shaders/toonlit.fs"}};
-    Shader toon = {0};
-    Check(CoreLoadShaders(pair, 1, &toon), "skinning.vs links with toonlit.fs");
-    CoreUnloadShaders(&toon, 1);
+    ShaderFile pair[1] = {{"core/shaders/skinning.vs", "core/shaders/textured.fs"}};
+    Shader skinnedTex = {0};
+    Check(CoreLoadShaders(pair, 1, &skinnedTex), "skinning.vs links with textured.fs");
+    CoreUnloadShaders(&skinnedTex, 1);
+
+    ShaderFile litPair[1] = {{"core/shaders/lit.vs", "core/shaders/textured.fs"}};
+    Shader litTex = {0};
+    Check(CoreLoadShaders(litPair, 1, &litTex), "lit.vs links with textured.fs");
+    CoreUnloadShaders(&litTex, 1);
 
     /* A minimal GLSL 120 fragment shader that reads the world-position varying the vertex stage
        writes; the pair must link, not just compile. */
@@ -3370,23 +2242,11 @@ int main(int argc, char **argv)
     InputChecks();
     FileChecks();
     TextureChecks();
-    SourcePaletteChecks();
     ConventionChecks();
-    PixelDrawChecks();
-    PixelBresenhamChecks();
-    ModelTextureChecks();
-    ModelIndexedMeshChecks();
-    ModelChunkSeamChecks();
     PlaybackChecks();
     SpriteSheetChecks();
     SpriteTrimChecks();
     SpritePresentationChecks();
-    IsoGridChecks();
-    GroundChunkChecks();
-    FogChecks();
-    MapQueryCacheChecks();
-    ConnectedWallChecks();
-    IsoMoveChecks();
     NetworkChecks();
     NetClockChecks();
     Collision3DChecks();
@@ -3394,7 +2254,6 @@ int main(int argc, char **argv)
     ParticlesChecks();
     WaypointsChecks();
     AudioChecks();
-    FpsControllerChecks();
     RigFileChecks();
     CompiledAssetChecks();
     Phase5ArchitectureChecks();

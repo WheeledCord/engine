@@ -7,15 +7,13 @@
 #include "core/engine.h"
 #include "core/file.h"
 #include "core/font.h"
-#include "core/fps_camera.h"
 #include "core/frame_uniforms.h"
 #include "core/math.h"
 #include "core/mesh_builder.h"
 #include "core/render_target.h"
 #include "core/shader.h"
-#include "core/uv_bake.h"
-#include "core/viewmodel.h"
 #include "core/world_draw.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,10 +23,7 @@ enum
     SKIN,
     TEXTURED,
     DEPTH,
-    TOONLIT,
-    NORMALENC,
     LITPROP,
-    HEIGHTENC,
     SHADER_COUNT
 };
 typedef struct Project
@@ -41,12 +36,13 @@ typedef struct Project
     int animationCount;
     Actor actor;
     ActorAimJoint aimJoint;
-    FpsCamera camera;
-    FpsCameraConfig cameraConfig;
-    RenderTexture scene, depthView, bakeColor, bakeNormal;
+    Camera3D camera;
+    Vector3 camTarget;
+    float camYaw, camPitch, camDistance;
+    RenderTexture scene, depthView;
     float nearPlane, farPlane;
     int width, height, draws, updates, failures, activeClip;
-    bool smoke, showDepth, capture, showViewmodel, look, hide, fix, noclip;
+    bool smoke, showDepth, capture, look, hide, fix;
     unsigned char *firstImage;
     float *originalVertices;
     size_t vertexBytes;
@@ -290,125 +286,19 @@ static void PoseCheck(Project *p)
                          Vector3LengthSqr(globals[b].scale) == 0;
     Check(p, collapsed, "hide collapses selected bone chain");
 }
-// A quad whose UVs cover the whole 0..1 layout must fill the whole target, and the texel a given UV
-// lands on must be the surface point that owns it -- that is the whole contract. The material here
-// writes object position through as colour, so the result can be checked against the geometry
-// rather than against another rendering of it.
-static void UvBakeCheck(Project *p)
+static void UpdateOrbitCamera(Project *p)
 {
-    RenderTexture target = {0};
-    if (!MakeRT(&target, 16, 16, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, false))
-    {
-        Check(p, false, "uv bake target");
-        return;
-    }
-    BeginTextureMode(target);
-    ClearBackground(BLANK);
-    EndTextureMode();
-    MB builder = {0};
-    Check(p, MBInit(&builder, 6), "uv bake builder");
-    // Object x runs 0..1 across the quad and u matches it, so a baked red channel must equal u.
-    // EmitQuadV winds {0,1,2, 2,1,3}, so the corners go in Z order, not around the edge.
-    Vector3 corners[4] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}};
-    Vector2 uvs[4] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
-    EmitQuadN(&builder, corners, (Vector3){0, 0, 1}, uvs);
-    Mesh mesh = {0};
-    Check(p, MBMesh(&builder, &mesh), "uv bake mesh uploads");
-
-    Shader bake = {0};
-    ShaderFile files[] = {
-        {"core/shaders/uv_unwrap.vs", "tests/integration/core/shaders/bake_position.fs"}};
-    Check(p, CoreLoadShaders(files, 1, &bake), "uv bake shader pair loads");
-    Material material = LoadMaterialDefault();
-    material.shader = bake;
-    Check(p, CoreBakeMeshUV(mesh, material, target, MatrixIdentity()), "uv bake draws the mesh");
-    Mesh bare = mesh;
-    bare.texcoords = NULL;
-    Check(p, !CoreBakeMeshUV(bare, material, target, MatrixIdentity()),
-          "uv bake rejects a mesh with no texture coordinates");
-    Material noShader = material;
-    noShader.shader = (Shader){0};
-    Check(p, !CoreBakeMeshUV(mesh, noShader, target, MatrixIdentity()),
-          "uv bake rejects a material with no shader");
-    Check(p, !CoreDilateUVSeams(NULL, 2), "seam dilation rejects a NULL image");
-    Color seamPixels[3] = {BLANK, {10, 20, 30, 64}, BLANK};
-    Image seamImage = {seamPixels, 3, 1, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
-    Check(p, CoreDilateUVSeams(&seamImage, 1), "seam dilation accepts RGBA8");
-    Check(p, seamPixels[0].r == 10 && seamPixels[0].g == 20 && seamPixels[0].b == 30 &&
-                 seamPixels[0].a == 64 && seamPixels[2].a == 64,
-          "seam dilation preserves an alpha payload");
-
-    // A few rings are right for full-resolution filtering and wrong for mipmaps: a sparse layout
-    // is mostly empty space, and a mip level averages that in. One written texel in a wide row is
-    // that case in miniature -- after a bounded dilation the row is still mostly background, and
-    // the fill has to reach the far end.
-    Check(p, !CoreFillUVBackground(NULL), "background fill rejects a NULL image");
-    Color rowPixels[16];
-    for (int i = 0; i < 16; i++)
-        rowPixels[i] = BLANK;
-    rowPixels[0] = (Color){200, 100, 50, 64};
-    Image rowImage = {rowPixels, 16, 1, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
-    Check(p, CoreDilateUVSeams(&rowImage, 2), "bounded dilation runs");
-    Check(p, rowPixels[15].a == 0, "bounded dilation leaves distant background empty");
-    Check(p, CoreFillUVBackground(&rowImage), "background fill runs");
-    bool rowFilled = true;
-    for (int i = 0; i < 16; i++)
-        if (!rowPixels[i].a || !rowPixels[i].r)
-            rowFilled = false;
-    Check(p, rowFilled, "background fill reaches every texel");
-    Color emptyPixels[4] = {BLANK, BLANK, BLANK, BLANK};
-    Image emptyImage = {emptyPixels, 4, 1, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
-    Check(p, !CoreFillUVBackground(&emptyImage),
-          "background fill reports an image with nothing to spread from");
-
-    Image baked = LoadImageFromTexture(target.texture);
-    ImageFormat(&baked, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
-    Color *texels = (Color *)baked.data;
-    bool covered = true, positioned = true;
-    for (int y = 0; y < baked.height; y++)
-        for (int x = 0; x < baked.width; x++)
-        {
-            Color c = texels[y * baked.width + x];
-            if (!c.a)
-                covered = false;
-            int want = (int)((x + 0.5f) / (float)baked.width * 255.0f);
-            if (c.r < want - 24 || c.r > want + 24)
-                positioned = false;
-        }
-    // A surface map carries height in alpha, so a bake must not blend: the default blend would
-    // scale the colour by that alpha and every baked material would come back darkened by its own
-    // relief. Writing white behind a half alpha catches it -- blended, the white arrives grey.
-    BeginTextureMode(target);
-    ClearBackground(BLANK);
-    EndTextureMode();
-    Shader alphaBake = {0};
-    ShaderFile alphaFiles[] = {
-        {"core/shaders/uv_unwrap.vs", "tests/integration/core/shaders/bake_alpha.fs"}};
-    Check(p, CoreLoadShaders(alphaFiles, 1, &alphaBake), "uv bake alpha shader loads");
-    Material alphaMaterial = LoadMaterialDefault();
-    alphaMaterial.shader = alphaBake;
-    CoreBakeMeshUV(mesh, alphaMaterial, target, MatrixIdentity());
-    Image alphaBaked = LoadImageFromTexture(target.texture);
-    ImageFormat(&alphaBaked, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
-    Color centre = ((Color *)alphaBaked.data)[(alphaBaked.height / 2) * alphaBaked.width +
-                                              alphaBaked.width / 2];
-    Check(p, centre.r > 250 && centre.g > 250 && centre.b > 250,
-          "uv bake stores colour unblended when alpha is not one");
-    Check(p, centre.a > 120 && centre.a < 136, "uv bake stores alpha as written");
-    UnloadImage(alphaBaked);
-    alphaMaterial.shader = (Shader){0};
-    UnloadMaterial(alphaMaterial);
-    CoreUnloadShaders(&alphaBake, 1);
-
-    Check(p, covered, "uv bake fills every texel the layout covers");
-    Check(p, positioned, "uv bake texel carries the surface point that owns it");
-    UnloadImage(baked);
-    UnloadMesh(mesh);
-    MBFree(&builder);
-    material.shader = (Shader){0}; // the shader is unloaded below, not with the material
-    UnloadMaterial(material);
-    CoreUnloadShaders(&bake, 1);
-    CoreUnloadRT(&target);
+    float cp = cosf(p->camPitch);
+    Vector3 offset = {
+        p->camDistance * cp * sinf(p->camYaw),
+        p->camDistance * sinf(p->camPitch),
+        p->camDistance * cp * cosf(p->camYaw),
+    };
+    p->camera.position = Vector3Add(p->camTarget, offset);
+    p->camera.target = p->camTarget;
+    p->camera.up = (Vector3){0.0f, 1.0f, 0.0f};
+    p->camera.fovy = 60.0f;
+    p->camera.projection = CAMERA_PERSPECTIVE;
 }
 
 static bool Init(void *context)
@@ -417,10 +307,7 @@ static bool Init(void *context)
     const ShaderFile shaders[] = {{"core/shaders/skinning.vs", "core/shaders/textured.fs"},
                                   {NULL, "core/shaders/textured.fs"},
                                   {NULL, "tests/integration/core/shaders/depth_preview.fs"},
-                                  {"core/shaders/skinning.vs", "core/shaders/toonlit.fs"},
-                                  {"core/shaders/skinning.vs", "core/shaders/normal_encode.fs"},
-                                  {"core/shaders/lit.vs", "core/shaders/toonlit.fs"},
-                                  {"core/shaders/skinning.vs", "core/shaders/height_encode.fs"}};
+                                  {"core/shaders/lit.vs", "tests/integration/core/shaders/lit_probe.fs"}};
     if (!CoreLoadShaders(shaders, SHADER_COUNT, p->shaders))
         return false;
     if (p->shaders[SKIN].locs[SHADER_LOC_BONE_MATRICES] < 0 ||
@@ -430,19 +317,8 @@ static bool Init(void *context)
         TraceLog(LOG_ERROR, "Required GPU skinning interface absent");
         return false;
     }
-    Check(p,
-          p->shaders[TOONLIT].locs[SHADER_LOC_VERTEX_NORMAL] >= 0 &&
-              p->shaders[TOONLIT].locs[SHADER_LOC_MATRIX_NORMAL] >= 0 &&
-              p->shaders[TOONLIT].locs[SHADER_LOC_BONE_MATRICES] >= 0,
-          "toon-lit shader carries skinned world-space normals");
-    Check(p,
-          p->shaders[NORMALENC].locs[SHADER_LOC_VERTEX_NORMAL] >= 0 &&
-              p->shaders[NORMALENC].locs[SHADER_LOC_MATRIX_NORMAL] >= 0,
-          "normal-encode shader carries skinned world-space normals");
-    Check(p, p->shaders[HEIGHTENC].locs[SHADER_LOC_MATRIX_MODEL] >= 0,
-          "height-encode shader reads the model matrix for world height");
-    /* The same surface without skinning, for props. A static mesh has no bone weights, so skinning
-       one would gather every vertex onto the origin; this path must ask for none. */
+    /* Static-mesh counterpart of skinning.vs must expose the vertex shader's normal interface
+       while asking for no bone matrices. */
     Check(p,
           p->shaders[LITPROP].locs[SHADER_LOC_VERTEX_NORMAL] >= 0 &&
               p->shaders[LITPROP].locs[SHADER_LOC_MATRIX_NORMAL] >= 0,
@@ -451,12 +327,8 @@ static bool Init(void *context)
           "unskinned lit shader asks for no bone matrices");
     FrameUniformDecl uniforms[] = {{"nearPlane", FRAME_FLOAT, 1},
                                    {"farPlane", FRAME_FLOAT, 1},
-                                   {"unusedDeclaredUniform", FRAME_VEC3, 1},
-                                   {"lightDir", FRAME_VEC3, 1},
-                                   {"lightColor", FRAME_VEC3, 1},
-                                   {"ambientColor", FRAME_VEC3, 1},
-                                   {"toonCutoff", FRAME_FLOAT, 1}};
-    if (!FrameUniformsInit(&p->uniforms, uniforms, 7))
+                                   {"unusedDeclaredUniform", FRAME_VEC3, 1}};
+    if (!FrameUniformsInit(&p->uniforms, uniforms, 3))
         return false;
     for (int i = 0; i < SHADER_COUNT; i++)
         if (!FrameUniformsAdd(&p->uniforms, p->shaders[i]))
@@ -502,9 +374,11 @@ static bool Init(void *context)
     if (!built)
         return false;
     p->ground.materials[0].shader = p->shaders[TEXTURED];
-    p->cameraConfig = FpsCameraDefaults();
-    FpsCameraInit(&p->camera, (Vector3){4, 2.8f, 5}, -2.46685f, -0.27f, p->cameraConfig.fov);
-    p->noclip = true;
+    p->camTarget = (Vector3){0.0f, 1.0f, 0.0f};
+    p->camYaw = 0.6747f;
+    p->camPitch = 0.28f;
+    p->camDistance = 6.6f;
+    UpdateOrbitCamera(p);
     p->showDepth = true;
     p->capture = !p->smoke;
     if (p->capture)
@@ -514,7 +388,6 @@ static bool Init(void *context)
     RenderTexture onlyDepth = {0};
     Check(p, MakeRT(&onlyDepth, 32, 32, 0, true), "depth-only target completeness");
     CoreUnloadRT(&onlyDepth);
-    UvBakeCheck(p);
     {   // GLSL has no #include; CoreLoadShaders expands one. The probe calls a function defined
         // only in the included file, so it links only if the paste happened.
         Shader included = {0};
@@ -525,9 +398,6 @@ static bool Init(void *context)
         ShaderFile absent[] = {{NULL, "tests/integration/core/shaders/include_missing.fs"}};
         Check(p, !CoreLoadShaders(absent, 1, &missing), "shader include of a missing file fails");
     }
-    if (!MakeRT(&p->bakeColor, 128, 128, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, true) ||
-        !MakeRT(&p->bakeNormal, 128, 128, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, true))
-        return false;
     p->activeClip = 2;
     ActorPlay(&p->actor, 2, true);
     p->uiSlider = 0.65f;
@@ -561,13 +431,6 @@ static void FrameInput(void *context, const EngineInput *frame)
             EnableCursor();
     }
 }
-static float GroundHeight(void *context, float x, float z)
-{
-    (void)context;
-    (void)x;
-    (void)z;
-    return 0;
-}
 static bool Update(void *context, double dt, const EngineInput *in)
 {
     Project *p = context;
@@ -576,16 +439,12 @@ static bool Update(void *context, double dt, const EngineInput *in)
         return false;
     if (in->pressed[KEY_F1])
         p->showDepth = !p->showDepth;
-    if (in->pressed[KEY_V])
-        p->showViewmodel = !p->showViewmodel;
     if (in->pressed[KEY_L])
         p->look = !p->look;
     if (in->pressed[KEY_H])
         p->hide = !p->hide;
     if (in->pressed[KEY_F])
         p->fix = !p->fix;
-    if (in->pressed[KEY_N])
-        p->noclip = !p->noclip;
     if (in->pressed[KEY_ONE])
     {
         p->activeClip = (p->activeClip + 1) % p->animationCount;
@@ -595,18 +454,32 @@ static bool Update(void *context, double dt, const EngineInput *in)
         ActorPlay(&p->actor, 3, false);
     if (in->pressed[KEY_THREE])
         ActorBlendToIdle(&p->actor, 0, 0, 0.3f);
-    FpsInput input = {0};
-    input.noclip = p->noclip;
-    if (!p->smoke)
+    if (p->smoke)
     {
-        input.move =
-            (Vector3){in->down[KEY_D] - in->down[KEY_A], in->down[KEY_SPACE] - in->down[KEY_LEFT_CONTROL],
-                      in->down[KEY_W] - in->down[KEY_S]};
-        input.lookDelta = p->capture ? in->mouseDelta : (Vector2){0};
-        input.sprint = in->down[KEY_LEFT_SHIFT];
-        input.crouch = in->down[KEY_C];
+        p->camYaw += 0.35f * (float)dt;
     }
-    FpsCameraUpdate(&p->camera, &p->cameraConfig, input, (FpsWorld){NULL, NULL, GroundHeight}, (float)dt);
+    else
+    {
+        if (p->capture)
+        {
+            p->camYaw -= in->mouseDelta.x * 0.003f;
+            p->camPitch += in->mouseDelta.y * 0.003f;
+            if (p->camPitch > 1.3f)
+                p->camPitch = 1.3f;
+            if (p->camPitch < -0.4f)
+                p->camPitch = -0.4f;
+        }
+        float speed = (in->down[KEY_LEFT_SHIFT] ? 8.0f : 3.5f) * (float)dt;
+        Vector3 fwd = {sinf(p->camYaw), 0.0f, cosf(p->camYaw)};
+        Vector3 right = {cosf(p->camYaw), 0.0f, -sinf(p->camYaw)};
+        float moveFwd = (float)(in->down[KEY_S] - in->down[KEY_W]);
+        float moveRight = (float)(in->down[KEY_D] - in->down[KEY_A]);
+        float moveUp = (float)(in->down[KEY_SPACE] - in->down[KEY_LEFT_CONTROL]);
+        p->camTarget = Vector3Add(p->camTarget, Vector3Scale(fwd, moveFwd * speed));
+        p->camTarget = Vector3Add(p->camTarget, Vector3Scale(right, moveRight * speed));
+        p->camTarget.y += moveUp * speed;
+    }
+    UpdateOrbitCamera(p);
     if (p->look)
         ActorLookAt(&p->actor, (Vector3){0, 1.2f, 0}, p->camera.position, 0);
     else
@@ -616,11 +489,6 @@ static bool Update(void *context, double dt, const EngineInput *in)
     if (!p->uiPaused)
         ActorUpdate(&p->actor, (float)dt);
     return true;
-}
-static void DrawHeld(void *context)
-{
-    WorldSurf *held = context;
-    DrawWorldSurfaces(held, 1, NULL);
 }
 static void Readback(Project *p)
 {
@@ -665,54 +533,6 @@ static void Readback(Project *p)
     UnloadImageColors(pixels);
     UnloadImage(color);
 }
-static void BakeCheck(Project *p)
-{
-    WorldSurf held[] = {{&p->character, MatrixIdentity(), WHITE}};
-    Camera camera = FpsCameraInterpolated(&p->camera, 0);
-    BeginTextureMode(p->bakeColor);
-    ClearBackground(BLANK);
-    BeginMode3D(camera);
-    DrawWorldSurfaces(held, 1, &p->shaders[TOONLIT]);
-    EndMode3D();
-    EndTextureMode();
-    BeginTextureMode(p->bakeNormal);
-    ClearBackground(BLANK);
-    BeginMode3D(camera);
-    DrawWorldSurfaces(held, 1, &p->shaders[NORMALENC]);
-    EndMode3D();
-    EndTextureMode();
-    Image color = LoadImageFromTexture(p->bakeColor.texture);
-    ImageFlipVertical(&color);
-    ExportImage(color, "build/core/toonlit.png");
-    Image normal = LoadImageFromTexture(p->bakeNormal.texture);
-    ImageFlipVertical(&normal);
-    ExportImage(normal, "build/core/normals.png");
-    Color *colorPixels = LoadImageColors(color);
-    Color *normalPixels = LoadImageColors(normal);
-    int opaque = 0, normalVariety = 0;
-    Color firstNormal = {0};
-    bool haveFirst = false;
-    for (int i = 0; i < color.width * color.height; i++)
-    {
-        if (colorPixels[i].a <= 10)
-            continue;
-        opaque++;
-        if (!haveFirst)
-        {
-            firstNormal = normalPixels[i];
-            haveFirst = true;
-        }
-        else if (abs(normalPixels[i].r - firstNormal.r) > 8 || abs(normalPixels[i].g - firstNormal.g) > 8 ||
-                 abs(normalPixels[i].b - firstNormal.b) > 8)
-            normalVariety++;
-    }
-    Check(p, opaque > 200, "toon-lit bake pass covers the character silhouette");
-    Check(p, normalVariety > 50, "normal-encode bake pass varies across the silhouette");
-    UnloadImageColors(colorPixels);
-    UnloadImageColors(normalPixels);
-    UnloadImage(color);
-    UnloadImage(normal);
-}
 static void Draw(void *context, float alpha)
 {
     Project *p = context;
@@ -722,35 +542,16 @@ static void Draw(void *context, float alpha)
         return;
     }
     Vector3 unused = {1, 2, 3};
-    Vector3 lightDir = Vector3Normalize((Vector3){-0.4f, 0.9f, -0.3f});
-    Vector3 lightColor = {1.0f, 0.97f, 0.9f};
-    Vector3 ambientColor = {0.35f, 0.38f, 0.45f};
-    float toonCutoff = 0.3f;
-    const void *values[] = {&p->nearPlane,   &p->farPlane, &unused,       &lightDir,
-                            &lightColor, &ambientColor, &toonCutoff};
+    const void *values[] = {&p->nearPlane, &p->farPlane, &unused};
     FrameUniformsBind(&p->uniforms, values);
-    Camera camera = FpsCameraInterpolated(&p->camera, alpha);
     ActorUploadPose(&p->actor, alpha);
     BeginTextureMode(p->scene);
     ClearBackground((Color){24, 31, 45, 255});
-    BeginMode3D(camera);
+    BeginMode3D(p->camera);
     WorldSurf surfaces[] = {{&p->ground, MatrixIdentity(), (Color){105, 122, 140, 255}},
                             {&p->character, MatrixIdentity(), WHITE}};
     DrawWorldSurfaces(surfaces, 2, NULL);
     DrawGrid(24, 1);
-    if (p->showViewmodel)
-    {
-        Vector3 offset;
-        Quaternion rotation;
-        FpsViewmodelInterpolated(&p->camera, alpha, &offset, &rotation);
-        offset = Vector3Add(offset, (Vector3){0.35f, -0.5f, 1.2f});
-        Matrix transform = MatrixMultiply(
-            MatrixMultiply(MatrixScale(0.3f, 0.3f, 0.3f), QuaternionToMatrix(rotation)),
-            ViewmodelTransform(camera.position, Vector3Subtract(camera.target, camera.position), camera.up,
-                               offset));
-        WorldSurf held = {&p->character, transform, WHITE};
-        DrawViewmodel((ViewmodelProjection){54, (float)p->width / p->height, 0.1f}, DrawHeld, &held);
-    }
     EndMode3D();
     EndTextureMode();
     BeginTextureMode(p->depthView);
@@ -771,11 +572,11 @@ static void Draw(void *context, float alpha)
         DrawText("Sampled depth", GetScreenWidth() - 270, 38, 18, WHITE);
     }
     DrawText("CORE TEST | Textured GPU skinning / sampleable depth", 16, 12, 20, WHITE);
-    DrawText("WASD fly | Space/Ctrl up/down | Shift fast | Tab mouse | Esc exit", 16, GetScreenHeight() - 76,
+    DrawText("WASD move | Space/Ctrl up/down | Shift fast | Tab mouse | Esc exit", 16, GetScreenHeight() - 76,
              16, WHITE);
     DrawText("1 clip | 2 one-shot | 3 blend to frame 0 | L aim | H hide | F fix", 16, GetScreenHeight() - 54,
              16, WHITE);
-    DrawText("V viewmodel | N ground/noclip | F1 depth", 16, GetScreenHeight() - 32, 16, WHITE);
+    DrawText("F1 depth", 16, GetScreenHeight() - 32, 16, WHITE);
     CanvasInput canvasInput = {0};
     canvasInput.mouseX = p->uiInput.mousePosition.x;
     canvasInput.mouseY = p->uiInput.mousePosition.y;
@@ -826,8 +627,6 @@ static void Draw(void *context, float alpha)
     }
     if (p->smoke && (!p->firstImage || p->draws == 90))
         Readback(p);
-    if (p->smoke && p->draws == 50)
-        BakeCheck(p);
     if (!CoreCheckGraphicsErrors("frame"))
         p->failures++;
     p->draws++;
@@ -848,8 +647,6 @@ static void Shutdown(void *context)
     FrameUniformsFree(&p->uniforms);
     CoreUnloadRT(&p->scene);
     CoreUnloadRT(&p->depthView);
-    CoreUnloadRT(&p->bakeColor);
-    CoreUnloadRT(&p->bakeNormal);
     /* raylib Model unload doesn't own textures. Release unique asset textures separately. */
     for (int i = 0; i < p->character.materialCount; i++)
     {

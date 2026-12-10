@@ -257,7 +257,9 @@ static void ScriptMealyHardeningChecks(Test *test)
         "(varlet (rootlet) 'b (body-spawn! 2048 0 0 2))\n"
         "(varlet (rootlet) 'tag-seen #f)\n"
         "(varlet (rootlet) 'dt-seen #f)\n"
-        "(varlet (rootlet) 'input-seen #f)\n",
+        "(varlet (rootlet) 'input-seen #f)\n"
+        "(varlet (rootlet) 'rot-seen #f)\n"
+        "(varlet (rootlet) 'scale-seen #f)\n",
         NULL);
     Check(test, ok, "hardening setup eval");
 
@@ -266,8 +268,39 @@ static void ScriptMealyHardeningChecks(Test *test)
     Check(test, !ok, "F1: NaN refused for a u32 field");
     ok = TrenchScriptMealyEval(sm, "(set! (a 'vel_x) (/ 0.0 0.0))", NULL);
     Check(test, !ok, "F1: NaN refused for an i32 field");
-    ok = TrenchScriptMealyEval(sm, "(set! (a 'yaw) (/ 1.0 0.0))", NULL);
-    Check(test, !ok, "F1: infinity refused for an f32 field");
+    ok = TrenchScriptMealyEval(sm, "(set! (a 'rot) (list 0.0 0.0 (/ 1.0 0.0) 1.0))", NULL);
+    Check(test, !ok, "F1: infinity refused for a quat field");
+    ok = TrenchScriptMealyEval(sm, "(set! (a 'scale) (list 1.0 (/ 0.0 0.0) 1.0))", NULL);
+    Check(test, !ok, "F1: NaN refused for a vec3 field");
+
+    /* 3D rot and scale on body outside Stratum 2. */
+    ok = TrenchScriptMealyEval(
+        sm,
+        "(set! (a 'rot) '(0.0 0.0 0.7071068 0.7071068))\n"
+        "(set! (a 'scale) '(2.0 3.0 4.0))\n",
+        NULL);
+    Check(test, ok &&
+              fabsf(mw->bodies.col_rot[0].x - 0.0f) < 1e-6f &&
+              fabsf(mw->bodies.col_rot[0].y - 0.0f) < 1e-6f &&
+              fabsf(mw->bodies.col_rot[0].z - 0.7071068f) < 1e-6f &&
+              fabsf(mw->bodies.col_rot[0].w - 0.7071068f) < 1e-6f &&
+              fabsf(mw->bodies.col_scale[0].x - 2.0f) < 1e-6f &&
+              fabsf(mw->bodies.col_scale[0].y - 3.0f) < 1e-6f &&
+              fabsf(mw->bodies.col_scale[0].z - 4.0f) < 1e-6f,
+          "3D body 'rot and 'scale write outside Stratum 2");
+    char *rot_scale_ans = NULL;
+    ok = TrenchScriptMealyEval(
+        sm,
+        "(and (= (length (a 'rot)) 4) (= (length (a 'scale)) 3)\n"
+        "     (< (abs (- (list-ref (a 'rot) 2) 0.7071068)) 1e-5)\n"
+        "     (< (abs (- (list-ref (a 'rot) 3) 0.7071068)) 1e-5)\n"
+        "     (= (list-ref (a 'scale) 0) 2.0)\n"
+        "     (= (list-ref (a 'scale) 1) 3.0)\n"
+        "     (= (list-ref (a 'scale) 2) 4.0))",
+        &rot_scale_ans);
+    Check(test, ok && rot_scale_ans && strcmp(rot_scale_ans, "#t") == 0,
+          "3D body 'rot and 'scale read back outside Stratum 2");
+    free(rot_scale_ans);
 
     /* F2: Q10 coordinates clamp at write time, not at step end. */
     ok = TrenchScriptMealyEval(sm, "(set! (a 'pos_x) 2147483647)", NULL);
@@ -290,7 +323,7 @@ static void ScriptMealyHardeningChecks(Test *test)
     ok = TrenchScriptMealyEval(sm, "(emit-fx! 70000 0 0 0 1.0)", NULL);
     Check(test, !ok && mw->fx_count == 0, "F6: an out-of-range fx_type is refused");
 
-    /* F8/F9: context accessors and spawn commands inside stratum 2. */
+    /* F8/F9: context accessors, self 'rot/'scale, and spawn commands inside stratum 2. */
     ok = TrenchScriptMealyEval(
         sm,
         "(define (on-body-tick self inbox fired)\n"
@@ -298,40 +331,67 @@ static void ScriptMealyHardeningChecks(Test *test)
         "  (varlet (rootlet) 'tag-seen (ctx-inbox-tag))\n"
         "  (varlet (rootlet) 'input-seen (if (> (ctx-input-count) 0) (ctx-input 0) #f))\n"
         "  (when inbox\n"
-        "    (renderable-spawn! self 5 6 7)\n"
-        "    (iso-actor-spawn! self -3 4 900)))\n",
+        "    (set! (self 'rot) '(0.0 0.0 0.7071068 0.7071068))\n"
+        "    (set! (self 'scale) '(2.0 3.0 4.0))\n"
+        "    (varlet (rootlet) 'rot-seen (self 'rot))\n"
+        "    (varlet (rootlet) 'scale-seen (self 'scale))\n"
+        "    (renderable-spawn! self 5 6 7)))\n",
         NULL);
     Check(test, ok, "F8/F9 handler defined");
     ok = TrenchScriptMealyEval(sm, "(send! b 777)", NULL);
     Check(test, ok, "send with tag queued");
     trench_world_step(mw, NULL, 0, 1024); /* commits the SEND */
-    TrenchInputCmd in = {0};
-    in.tick = 2u;
-    in.player_id = 0u;
-    in.buttons = 5u;
-    in.move_x_q10 = 100;
-    in.move_y_q10 = -100;
-    in.yaw = 0.5f;
+    TrenchInputCmd in = {
+        .tick = 2u,
+        .player_id = 1u,
+        .kind = 7u,
+        .buttons = 5u,
+        .axes = {100, -100, 42, -99}
+    };
     trench_world_step(mw, &in, 1, 1024); /* b wakes with tag 777 and one input */
     char *answer = NULL;
     ok = TrenchScriptMealyEval(
         sm,
-        "(and (eq? dt-seen 1024) (eq? tag-seen 777)\n"
-        "     (list? input-seen) (eq? (list-ref input-seen 2) 5)\n"
-        "     (eq? (list-ref input-seen 3) 100))\n",
+        "(and (= dt-seen 1024) (= tag-seen 777)\n"
+        "     (list? input-seen) (= (length input-seen) 8)\n"
+        "     (= (list-ref input-seen 0) 2)\n"
+        "     (= (list-ref input-seen 1) 1)\n"
+        "     (= (list-ref input-seen 2) 7)\n"
+        "     (= (list-ref input-seen 3) 5)\n"
+        "     (= (list-ref input-seen 4) 100)\n"
+        "     (= (list-ref input-seen 5) -100)\n"
+        "     (= (list-ref input-seen 6) 42)\n"
+        "     (= (list-ref input-seen 7) -99))\n",
         &answer);
     Check(test, ok && answer && strcmp(answer, "#t") == 0,
-          "F8: ctx-dt-q10, ctx-inbox-tag and ctx-input reach the handler");
+          "F8: ctx-dt-q10, ctx-inbox-tag and 8-element ctx-input reach the handler");
     free(answer);
     answer = NULL;
-    Check(test, mw->renderables.count == 1 && mw->iso_actors.count == 1,
-          "F9: stratum-2 renderable/iso-actor spawn commands commit");
+    ok = TrenchScriptMealyEval(
+        sm,
+        "(and (list? rot-seen) (= (length rot-seen) 4)\n"
+        "     (< (abs (- (list-ref rot-seen 2) 0.7071068)) 1e-5)\n"
+        "     (< (abs (- (list-ref rot-seen 3) 0.7071068)) 1e-5)\n"
+        "     (list? scale-seen) (= (length scale-seen) 3)\n"
+        "     (= (list-ref scale-seen 0) 2.0)\n"
+        "     (= (list-ref scale-seen 1) 3.0)\n"
+        "     (= (list-ref scale-seen 2) 4.0))\n",
+        &answer);
+    Check(test, ok && answer && strcmp(answer, "#t") == 0 &&
+              fabsf(mw->bodies.col_rot[1].z - 0.7071068f) < 1e-6f &&
+              fabsf(mw->bodies.col_rot[1].w - 0.7071068f) < 1e-6f &&
+              fabsf(mw->bodies.col_scale[1].x - 2.0f) < 1e-6f &&
+              fabsf(mw->bodies.col_scale[1].y - 3.0f) < 1e-6f &&
+              fabsf(mw->bodies.col_scale[1].z - 4.0f) < 1e-6f,
+          "3D body (self 'rot) and (self 'scale) roundtrip inside Stratum 2");
+    free(answer);
+    answer = NULL;
+    Check(test, mw->renderables.count == 1,
+          "F9: stratum-2 renderable spawn command commits");
     Check(test, mw->renderables.col_mesh_id[0] == 5u && mw->renderables.col_texture_id[0] == 6u &&
               mw->renderables.col_shader_id[0] == 7u &&
-              mw->renderables.col_body[0] == trench_handle_pack(1u, 1u) &&
-              mw->iso_actors.col_hex_q[0] == -3 && mw->iso_actors.col_hex_r[0] == 4 &&
-              mw->iso_actors.col_elevation[0] == 900,
-          "F9: spawned rows carry the command arguments");
+              mw->renderables.col_body[0] == trench_handle_pack(1u, 1u),
+          "F9: spawned renderable carries the command arguments");
     ok = TrenchScriptMealyEval(sm, "(eq? (length (world-bodies)) 2)", &answer);
     Check(test, ok && answer && strcmp(answer, "#t") == 0, "F9: world-bodies enumerates live bodies");
     free(answer);

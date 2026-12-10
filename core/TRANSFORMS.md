@@ -35,7 +35,7 @@ raylib Transform has zero scale and an invalid rotation; it is not an identity. 
 mistake by silently changing the scale.
 
 Forward is **+Z**, up is +Y, right is -X, which is what a right-handed system with +Z forward
-gives you. FpsCamera's zero yaw, ActorLookAt's yaw and glTF models all face +Z as well, so camera
+gives you. ActorLookAt's yaw and glTF models face +Z as well, so camera
 orientation, actor aiming and these helpers can be connected without a conversion. Unity uses +Z
 forward too, but it is left-handed, so its right is +X. Movement takes a
 displacement, not a velocity; multiply by dt once in the caller. World movement ignores rotation;

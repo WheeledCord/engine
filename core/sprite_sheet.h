@@ -52,7 +52,7 @@ Rectangle SpriteSheetFrameOpaqueRect(const SpriteSheet *sheet, int frame);
    2D camera: when texels land on whole pixels from a whole-pixel corner (zoom 1 or 2, unrotated).
    Elsewhere (zoom 0.5, say) pixel centres sit on texel edges, where the texture-coordinate rounding of
    a smaller quad can pick the neighbouring texel, so drawers draw the whole cell there instead.
-   Assumes raylib's one-unit-per-pixel projection. SpriteSheetDraw and IsoMapPieceDraw both ask it. */
+   Assumes raylib's one-unit-per-pixel projection; SpriteSheetDraw asks it before trimming. */
 bool SpriteSheetCanTrim(Vector2 corner, float scale);
 /* The clip this sheet describes, for anything that wants to time it itself. */
 CoreClip SpriteSheetClip(const SpriteSheet *sheet);

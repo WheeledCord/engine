@@ -8,7 +8,7 @@
 #include <stdbool.h>
 
 /* Plain transforms, no entities, hierarchy, ownership or physics. All angles in radians.
-   3D uses raylib Transform: +Z forward, +Y up, -X right, as FpsCamera, ActorLookAt and glTF
+   3D uses raylib Transform: +Z forward, +Y up, -X right, as ActorLookAt and glTF
    models already do. Rotation must be a unit quaternion.
    Initialise with TransformIdentity (a zero scale/quaternion is NOT an identity).
    Local movement/directions use rotation only, so object scale cannot change movement speed. */

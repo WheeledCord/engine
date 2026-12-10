@@ -8,7 +8,6 @@
 #include "core/canvas.h"
 #include "core/collision2d.h"
 #include "core/file.h"
-#include "core/iso_grid.h"
 #include "core/mealy_net.h"
 #include "core/mealy_tick.h"
 #include "core/net_clock.h"
@@ -323,17 +322,6 @@ static void FileChecks(void)
     Check(CoreReadFile("headless_sim_no_such_file") == NULL, "a missing file reads as NULL");
     remove(path);
     remove("headless_sim_file.txt.tmp");
-}
-static void GridChecks(void)
-{
-    IsoHex origin = {0, 0};
-    Check(IsoHexDistance(origin, origin) == 0, "a hex is no steps from itself");
-    for (int dir = 0; dir < ISO_DIR_COUNT; dir++)
-    {
-        IsoHex neighbour = IsoHexNeighbour(origin, (IsoDir)dir);
-        Check(IsoHexDistance(origin, neighbour) == 1, "every neighbour is one step away");
-        Check(IsoHexDistance(neighbour, origin) == 1, "hex distance is symmetric");
-    }
 }
 static void TransformChecks(void)
 {
@@ -745,15 +733,13 @@ static void SchemaMetaChecks(void)
     Check(TRENCH_BODY_KIND_ID == 1u && TRENCH_BODY_CAPACITY == 1024u, "body is kind 1 with 1024 slots");
     Check(TRENCH_RENDERABLE_KIND_ID == 2u && TRENCH_RENDERABLE_CAPACITY == 1024u,
           "renderable is kind 2 with 1024 slots");
-    Check(TRENCH_ISO_ACTOR_KIND_ID == 3u && TRENCH_ISO_ACTOR_CAPACITY == 512u,
-          "iso_actor is kind 3 with 512 slots");
     Check(TRENCH_GAME_STATE_KIND_ID == 4u && TRENCH_GAME_STATE_CAPACITY == 64u,
           "game_state is kind 4 with 64 slots");
     Check(TRENCH_UNIT_KIND_ID == 5u && TRENCH_UNIT_CAPACITY == 64u, "unit is kind 5 with 64 slots");
     Check(TRENCH_PROJECTILE_KIND_ID == 6u && TRENCH_PROJECTILE_CAPACITY == 128u,
           "projectile is kind 6 with 128 slots");
-    Check(TRENCH_BODY_FIELD_COUNT == 13u && TRENCH_RENDERABLE_FIELD_COUNT == 6u &&
-              TRENCH_ISO_ACTOR_FIELD_COUNT == 7u && TRENCH_GAME_STATE_FIELD_COUNT == 5u &&
+    Check(TRENCH_BODY_FIELD_COUNT == 14u && TRENCH_RENDERABLE_FIELD_COUNT == 6u &&
+              TRENCH_GAME_STATE_FIELD_COUNT == 5u &&
               TRENCH_UNIT_FIELD_COUNT == 9u && TRENCH_PROJECTILE_FIELD_COUNT == 4u,
           "every kind exports its field count");
     Check(strcmp(trench_body_fields[0].name, "parent") == 0 &&
@@ -761,9 +747,6 @@ static void SchemaMetaChecks(void)
               trench_body_fields[0].target_kind != NULL &&
               strcmp(trench_body_fields[0].target_kind, "body") == 0,
           "body parent handles target the body kind");
-    Check(trench_iso_actor_fields[0].target_kind != NULL &&
-              strcmp(trench_iso_actor_fields[0].target_kind, "body") == 0,
-          "iso_actor parents target the body kind");
     Check(trench_unit_fields[0].target_kind != NULL &&
               strcmp(trench_unit_fields[0].target_kind, "body") == 0,
           "unit owner handles target the body kind");
@@ -775,7 +758,8 @@ static void SchemaMetaChecks(void)
               trench_body_fields[1].offset == offsetof(TrenchBodyTable, col_pos_x) &&
               trench_body_fields[1].elem_size == sizeof(int32_t),
           "field meta locates the q10 position column");
-    Check(trench_body_fields[10].type == TRENCH_FIELD_F32 &&
+    Check(trench_body_fields[10].type == TRENCH_FIELD_QUAT &&
+              trench_body_fields[11].type == TRENCH_FIELD_VEC3 &&
               trench_renderable_fields[4].type == TRENCH_FIELD_COLOR &&
               trench_renderable_fields[5].type == TRENCH_FIELD_BOOL &&
               trench_projectile_fields[3].type == TRENCH_FIELD_BOOL,
@@ -833,7 +817,11 @@ static void BodyTableChecks(void)
     Check(a == trench_handle_pack(1u, 0u), "the first spawn is slot 0 generation 1");
     Check(trench_body_alive(&body_cur, a), "a spawned body is alive");
     Check(body_cur.count == 1u, "spawn raises the count");
-    Check(body_cur.col_pos_x[0] == 0 && body_cur.col_yaw[0] == 0.0f && body_cur.col_parent[0] == 0u,
+    Check(body_cur.col_pos_x[0] == 0 && body_cur.col_parent[0] == 0u &&
+              body_cur.col_rot[0].x == 0.0f && body_cur.col_rot[0].y == 0.0f &&
+              body_cur.col_rot[0].z == 0.0f && body_cur.col_rot[0].w == 1.0f &&
+              body_cur.col_scale[0].x == 1.0f && body_cur.col_scale[0].y == 1.0f &&
+              body_cur.col_scale[0].z == 1.0f,
           "spawned columns take their defaults");
     uint32_t b = trench_body_spawn(&body_cur);
     uint32_t c = trench_body_spawn(&body_cur);
@@ -854,7 +842,8 @@ static void BodyTableChecks(void)
     body_cur.col_pos_z[0] = 99999999;
     body_cur.col_prev_x[0] = 99999999;
     body_cur.col_vel_x[0] = -42;
-    body_cur.col_yaw[0] = 1.5f;
+    body_cur.col_rot[0] = (TrenchQuat){0.0f, 0.3826834f, 0.0f, 0.9238795f};
+    body_cur.col_scale[0] = (TrenchVec3){2.0f, 1.5f, 0.5f};
     body_cur.col_flags[0] = 0xDEADBEEFu;
     body_cur.col_parent[0] = c;
     body_cur.col_next_think_tick[0] = 99u;
@@ -866,7 +855,8 @@ static void BodyTableChecks(void)
     /* Diverge from the baseline: update a and b2, destroy c, respawn its slot as d, spawn e. */
     memcpy(&body_base, &body_cur, sizeof body_base);
     body_cur.col_pos_x[0] += 1024;
-    body_cur.col_yaw[1] = 3.25f;
+    body_cur.col_rot[1] = (TrenchQuat){0.0f, 0.7071068f, 0.0f, 0.7071068f};
+    body_cur.col_scale[1] = (TrenchVec3){0.5f, 2.5f, 3.0f};
     Check(trench_body_destroy(&body_cur, c), "the delta scenario destroys c");
     uint32_t d = trench_body_spawn(&body_cur);
     Check(trench_handle_slot(d) == 2u && trench_handle_gen(d) == 2u,
@@ -900,7 +890,11 @@ static void BodyTableChecks(void)
     Check(!trench_body_alive(&body_target, c) && !trench_body_alive(&body_target, b),
           "destroyed and stale handles are dead on the client");
     Check(body_target.col_pos_x[0] == 1234 + 1024, "the updated position reconstructs");
-    Check(body_target.col_yaw[1] == 3.25f, "the updated float reconstructs bit-exactly");
+    Check(body_target.col_rot[1].x == 0.0f && body_target.col_rot[1].y == 0.7071068f &&
+              body_target.col_rot[1].z == 0.0f && body_target.col_rot[1].w == 0.7071068f &&
+              body_target.col_scale[1].x == 0.5f && body_target.col_scale[1].y == 2.5f &&
+              body_target.col_scale[1].z == 3.0f,
+          "the updated 3D rotation and scale reconstruct bit-exactly");
     Check(body_target.col_pos_x[2] == -777 && body_target.col_vel_z[2] == 55,
           "the respawned slot's fields reconstruct");
     Check(body_target.col_pos_y[3] == 4096, "the newly spawned slot's fields reconstruct");
@@ -1064,18 +1058,6 @@ static void OtherKindChecks(void)
     Check(trench_renderable_destroy(&render, rh) && !trench_renderable_alive(&render, rh),
           "a renderable destroys");
 
-    /* Iso actor: q10 elevation clamps on snap. */
-    TrenchIsoActorTable actors;
-    trench_iso_actor_init(&actors);
-    uint32_t ah = trench_iso_actor_spawn(&actors);
-    Check(ah != TRENCH_HANDLE_NIL, "an iso actor spawns");
-    actors.col_hex_q[0] = -3;
-    actors.col_hex_r[0] = 5;
-    actors.col_elevation[0] = 99999999;
-    trench_iso_actor_snap_networked(&actors);
-    Check(actors.col_elevation[0] == 8388607, "iso actor elevation clamps on snap");
-    Check(trench_iso_actor_destroy(&actors, ah), "an iso actor destroys");
-
     /* Custom game-schema kinds: projectile & game_state roundtrips, defaults, and color/f32 delta. */
     TrenchProjectileTable proj;
     trench_projectile_init(&proj);
@@ -1147,7 +1129,8 @@ static void MealyTestHandler(TrenchRowCtx *ctx, uint32_t self_handle, uint32_t s
                             trench_ctx_is_awake(ctx);
 
         *ctx->flags = 0xCAFEu;
-        *ctx->yaw = 1.75f;
+        *ctx->rot = (TrenchQuat){0.0f, 0.3826834f, 0.0f, 0.9238795f};
+        *ctx->scale = (TrenchVec3){2.0f, 1.5f, 0.5f};
         trench_ctx_mark_teleported(ctx);
 
         bool ok = trench_ctx_emit_fx(ctx, (TrenchFxEvent){.fx_type = 42u,
@@ -1224,7 +1207,7 @@ static void MealyStratum1And2Checks(void)
     mt_w1.body_handler = MealyTestHandler;
     mt_w1.handler_user = &log;
 
-    TrenchInputCmd in = {.tick = 0u, .player_id = 1u};
+    TrenchInputCmd in = {.tick = 0u, .player_id = 1u, .kind = 0u, .buttons = 0u, .axes = {0, 0, 0, 0}};
     trench_world_step(&mt_w1, &in, 1u, 1024u);
     Check(mt_w1.tick == 1u, "tick advances to 1");
     Check(mt_w1.bodies.col_pos_x[sa] == 1024 && mt_w1.bodies.col_pos_y[sa] == -2048 &&
@@ -1245,7 +1228,11 @@ static void MealyStratum1And2Checks(void)
     Check(log.timer_fires == 1u && log.ctx_verified && log.cmds_pushed,
           "stratum 1 timer fires at next_think_tick and triggers stratum 2 handler");
     Check(mt_w1.bodies.col_next_think_tick[sa] == 0u, "timer clears next_think_tick upon firing");
-    Check(mt_w1.bodies.col_flags[sa] == 0xCAFEu && mt_w1.bodies.col_yaw[sa] == 1.75f &&
+    Check(mt_w1.bodies.col_flags[sa] == 0xCAFEu &&
+              mt_w1.bodies.col_rot[sa].x == 0.0f && mt_w1.bodies.col_rot[sa].y == 0.3826834f &&
+              mt_w1.bodies.col_rot[sa].z == 0.0f && mt_w1.bodies.col_rot[sa].w == 0.9238795f &&
+              mt_w1.bodies.col_scale[sa].x == 2.0f && mt_w1.bodies.col_scale[sa].y == 1.5f &&
+              mt_w1.bodies.col_scale[sa].z == 0.5f &&
               ((mt_w1.bodies.teleported[sa >> 6] >> (sa & 63u)) & UINT64_C(1)) == UINT64_C(1),
           "stratum 2 handler mutates own row columns and teleported bit");
     Check(mt_w1.fx_count == 1u && mt_w1.fx_queue[0].fx_type == 42u &&
@@ -1318,7 +1305,6 @@ static void MealyDeterminismChecks(void)
     Check(mt_w1.tick == mt_w2.tick &&
               memcmp(&mt_w1.bodies, &mt_w2.bodies, sizeof mt_w1.bodies) == 0 &&
               memcmp(&mt_w1.renderables, &mt_w2.renderables, sizeof mt_w1.renderables) == 0 &&
-              memcmp(&mt_w1.iso_actors, &mt_w2.iso_actors, sizeof mt_w1.iso_actors) == 0 &&
               memcmp(mt_w1.world_x, mt_w2.world_x, sizeof mt_w1.world_x) == 0 &&
               memcmp(mt_w1.world_y, mt_w2.world_y, sizeof mt_w1.world_y) == 0 &&
               memcmp(mt_w1.world_z, mt_w2.world_z, sizeof mt_w1.world_z) == 0 &&
@@ -1413,9 +1399,7 @@ static void MealyRingChecks(void)
     uint32_t b0 = trench_body_spawn(&mt_srv.bodies);
     uint32_t b1 = trench_body_spawn(&mt_srv.bodies);
     uint32_t r0 = trench_renderable_spawn(&mt_srv.renderables);
-    uint32_t ia0 = trench_iso_actor_spawn(&mt_srv.iso_actors);
-    Check(b0 != TRENCH_HANDLE_NIL && b1 != TRENCH_HANDLE_NIL && r0 != TRENCH_HANDLE_NIL &&
-              ia0 != TRENCH_HANDLE_NIL,
+    Check(b0 != TRENCH_HANDLE_NIL && b1 != TRENCH_HANDLE_NIL && r0 != TRENCH_HANDLE_NIL,
           "ring test baseline entities spawn");
 
     uint8_t delta_buf[16384];
@@ -1444,15 +1428,13 @@ static void MealyRingChecks(void)
     uint32_t s0 = trench_handle_slot(b0);
     mt_srv.bodies.col_pos_x[s0] = 99999999;
     mt_srv.bodies.col_pos_y[s0] = -99999999;
-    mt_srv.bodies.col_yaw[s0] = 2.25f;
+    mt_srv.bodies.col_rot[s0] = (TrenchQuat){0.0f, 0.3826834f, 0.0f, 0.9238795f};
+    mt_srv.bodies.col_scale[s0] = (TrenchVec3){2.0f, 1.5f, 0.5f};
     mt_srv.bodies.col_flags[s0] = 0x1234u;
-    mt_srv.iso_actors.col_elevation[trench_handle_slot(ia0)] = 99999999;
 
     Check(trench_renderable_destroy(&mt_srv.renderables, r0), "ring delta destroys r0");
     uint32_t r1 = trench_renderable_spawn(&mt_srv.renderables);
     mt_srv.renderables.col_tint[trench_handle_slot(r1)] = (TrenchColor){10, 20, 30, 255};
-    uint32_t ia1 = trench_iso_actor_spawn(&mt_srv.iso_actors);
-    mt_srv.iso_actors.col_hex_q[trench_handle_slot(ia1)] = -4;
 
     trench_world_push_cmd(&mt_srv, (TrenchCmd){.type = TRENCH_CMD_DESTROY_BODY, .seq = 1u, .target = b1});
     trench_world_step(&mt_srv, NULL, 0u, 1024u);
@@ -1481,18 +1463,19 @@ static void MealyRingChecks(void)
               trench_body_alive(&mt_cli.bodies, b2),
           "ring delta reconstructs spawned, destroyed, and reused handles");
     Check(mt_cli.bodies.col_pos_x[s0] == 8388607 && mt_cli.bodies.col_pos_y[s0] == -8388608 &&
-              mt_cli.bodies.col_yaw[s0] == 2.25f && mt_cli.bodies.col_flags[s0] == 0x1234u,
+              mt_cli.bodies.col_rot[s0].x == 0.0f && mt_cli.bodies.col_rot[s0].y == 0.3826834f &&
+              mt_cli.bodies.col_rot[s0].z == 0.0f && mt_cli.bodies.col_rot[s0].w == 0.9238795f &&
+              mt_cli.bodies.col_scale[s0].x == 2.0f && mt_cli.bodies.col_scale[s0].y == 1.5f &&
+              mt_cli.bodies.col_scale[s0].z == 0.5f &&
+              mt_cli.bodies.col_flags[s0] == 0x1234u,
           "ring delta reconstructs clamped Q10 and updated body fields");
     Check(mt_cli.bodies.col_pos_z[s2] == 8388607, "ring delta clamps unclamped Q10 values on the wire");
     Check(mt_cli.world_x[s2] == 8388607 + 500 && mt_cli.world_y[s2] == -8388608 - 600,
           "ring delta propagates parented world coordinates after reconstruction");
     Check(!trench_renderable_alive(&mt_cli.renderables, r0) &&
               trench_renderable_alive(&mt_cli.renderables, r1) &&
-              mt_cli.renderables.col_tint[trench_handle_slot(r1)].r == 10 &&
-              trench_iso_actor_alive(&mt_cli.iso_actors, ia1) &&
-              mt_cli.iso_actors.col_hex_q[trench_handle_slot(ia1)] == -4 &&
-              mt_cli.iso_actors.col_elevation[trench_handle_slot(ia0)] == 8388607,
-          "ring delta reconstructs renderable and iso_actor tables with Q10 clamp");
+              mt_cli.renderables.col_tint[trench_handle_slot(r1)].r == 10,
+          "ring delta reconstructs renderable table");
 }
 
 static void ExtTableRingChecks(void)
@@ -1591,7 +1574,7 @@ static void MealyTickChecks(void)
     ExtTableRingChecks();
 }
 
-/* ---- Verified Binary Assets (.rig_c, .spr_c, .map_c, .font_c) -------------------------------- */
+/* ---- Verified Binary Assets (.rig_c, .spr_c, .font_c) --------------------------------------- */
 
 static void BinAssetsChecks(void)
 {
@@ -1668,33 +1651,7 @@ static void BinAssetsChecks(void)
               memcmp(spr_out.pixels, spr_pixels, sizeof spr_pixels) == 0,
           ".spr_c roundtrips through TrenchBinViewOpen and TrenchSprCRead");
 
-    /* 3. .map_c roundtrip */
-    uint8_t map_terr[24], map_wall[24];
-    uint32_t map_prop[24];
-    for (uint32_t i = 0; i < 24u; i++)
-    {
-        map_terr[i] = (uint8_t)(i + 1u);
-        map_wall[i] = (uint8_t)(i ^ 0x5Au);
-        map_prop[i] = i * 100u + 7u;
-    }
-    TrenchMapCData map_in = {.header = {.width = 4u, .height = 3u, .levels = 2u, .flags = 9u},
-                             .terrain = map_terr,
-                             .walls = map_wall,
-                             .props = map_prop};
-    unsigned char *map_bytes = NULL;
-    uint32_t map_size = 0u;
-    Check(TrenchMapCWrite(&map_in, &map_bytes, &map_size) && map_bytes != NULL, ".map_c writes cleanly");
-    TrenchBinView map_view;
-    TrenchMapCData map_out;
-    Check(TrenchBinViewOpen(&map_view, map_bytes, map_size, TRENCH_MAGIC_MAPC) &&
-              TrenchMapCRead(&map_view, &map_out) &&
-              memcmp(&map_out.header, &map_in.header, sizeof map_in.header) == 0 &&
-              memcmp(map_out.terrain, map_terr, sizeof map_terr) == 0 &&
-              memcmp(map_out.walls, map_wall, sizeof map_wall) == 0 &&
-              memcmp(map_out.props, map_prop, sizeof map_prop) == 0,
-          ".map_c roundtrips through TrenchBinViewOpen and TrenchMapCRead");
-
-    /* 4. .font_c roundtrip */
+    /* 3. .font_c roundtrip */
     unsigned char font_pixels[16u * 16u * 4u];
     memset(font_pixels, 0xFF, sizeof font_pixels);
     TrenchFontCGlyph glyphs[2] = {
@@ -1724,70 +1681,41 @@ static void BinAssetsChecks(void)
               memcmp(font_out.pixels, font_pixels, sizeof font_pixels) == 0,
           ".font_c roundtrips through TrenchBinViewOpen and TrenchFontCRead");
 
-    /* 5. Adversarial corruption: unaligned section offset */
-    unsigned char *corrupt = malloc(map_size);
+    /* 4. Adversarial corruption: unaligned section offset */
+    unsigned char *corrupt = malloc(spr_size);
     Check(corrupt != NULL, "corruption scratch allocates");
     if (corrupt)
     {
-        memcpy(corrupt, map_bytes, map_size);
+        memcpy(corrupt, spr_bytes, spr_size);
         TrenchBinSection sec;
         memcpy(&sec, corrupt + sizeof(TrenchBinHeader), sizeof sec);
         sec.offset += 1u;
         memcpy(corrupt + sizeof(TrenchBinHeader), &sec, sizeof sec);
-        Check(!TrenchBinViewOpen(&map_view, corrupt, map_size, TRENCH_MAGIC_MAPC),
+        Check(!TrenchBinViewOpen(&spr_view, corrupt, spr_size, TRENCH_MAGIC_SPRC),
               "unaligned section offset is rejected");
 
         /* Truncated buffer */
-        Check(!TrenchBinViewOpen(&map_view, map_bytes, map_size - 1u, TRENCH_MAGIC_MAPC),
+        Check(!TrenchBinViewOpen(&spr_view, spr_bytes, spr_size - 1u, TRENCH_MAGIC_SPRC),
               "truncated buffer (size - 1) is rejected");
-        Check(!TrenchBinViewOpen(&map_view, map_bytes, 12u, TRENCH_MAGIC_MAPC),
+        Check(!TrenchBinViewOpen(&spr_view, spr_bytes, 12u, TRENCH_MAGIC_SPRC),
               "truncated buffer below header size is rejected");
 
         /* UINT32_MAX count*stride overflow in section table and builder */
-        memcpy(corrupt, map_bytes, map_size);
+        memcpy(corrupt, spr_bytes, spr_size);
         memcpy(&sec, corrupt + sizeof(TrenchBinHeader), sizeof sec);
         sec.count = UINT32_MAX;
         sec.stride = 16u;
         memcpy(corrupt + sizeof(TrenchBinHeader), &sec, sizeof sec);
-        Check(!TrenchBinViewOpen(&map_view, corrupt, map_size, TRENCH_MAGIC_MAPC),
+        Check(!TrenchBinViewOpen(&spr_view, corrupt, spr_size, TRENCH_MAGIC_SPRC),
               "UINT32_MAX count*stride overflow in section table is rejected");
         free(corrupt);
     }
 
     TrenchBinBuilder overflow_builder;
-    TrenchBinBuilderInit(&overflow_builder, TRENCH_MAGIC_MAPC);
-    Check(!TrenchBinBuilderAddSection(&overflow_builder, TRENCH_TAG_PROP, map_prop, UINT32_MAX, 4u),
+    TrenchBinBuilderInit(&overflow_builder, TRENCH_MAGIC_SPRC);
+    Check(!TrenchBinBuilderAddSection(&overflow_builder, TRENCH_TAG_FRAM, spr_frames, UINT32_MAX, 32u),
           "TrenchBinBuilderAddSection rejects UINT32_MAX count*stride overflow");
     TrenchBinBuilderFree(&overflow_builder);
-
-    /* Map header dimensions that overflow 32-bit cell count */
-    {
-        TrenchBinBuilder b;
-        TrenchBinBuilderInit(&b, TRENCH_MAGIC_MAPC);
-        TrenchMapCHeader bad_map_hdr = {.width = 65536u, .height = 65536u, .levels = 1u, .flags = 0u};
-        unsigned char *bad_bytes = NULL;
-        uint32_t bad_size = 0u;
-        uint8_t dummy1 = 0u;
-        uint32_t dummy4 = 0u;
-        if (TrenchBinBuilderAddSection(&b, TRENCH_TAG_HEAD, &bad_map_hdr, 1u, sizeof bad_map_hdr) &&
-            TrenchBinBuilderAddSection(&b, TRENCH_TAG_TERR, &dummy1, 1u, 1u) &&
-            TrenchBinBuilderAddSection(&b, TRENCH_TAG_WALL, &dummy1, 1u, 1u) &&
-            TrenchBinBuilderAddSection(&b, TRENCH_TAG_PROP, &dummy4, 1u, 4u) &&
-            TrenchBinBuilderFinish(&b, &bad_bytes, &bad_size))
-        {
-            TrenchBinView v;
-            TrenchMapCData mo;
-            Check(TrenchBinViewOpen(&v, bad_bytes, bad_size, TRENCH_MAGIC_MAPC) &&
-                      !TrenchMapCValidate(&v) && !TrenchMapCRead(&v, &mo),
-                  "64-bit overflowing map dimensions are rejected");
-            free(bad_bytes);
-        }
-        else
-        {
-            TrenchBinBuilderFree(&b);
-            Check(false, "adversarial map container builds");
-        }
-    }
 
     /* Cyclic bone parent in .rig_c (both Write refusal and crafted container Validate/Read refusal) */
     {
@@ -2073,7 +2001,6 @@ static void BinAssetsChecks(void)
 
     free(rig_bytes);
     free(spr_bytes);
-    free(map_bytes);
     free(font_bytes);
 }
 
@@ -2153,29 +2080,22 @@ static void MealyHardeningChecks(void)
               w->world_x[s2] == 8388607 + 8388607,
           "world propagation adds snapped Q10 coords without overflow");
 
-    /* Stratum-3 spawn commands for the other kinds, with dead-handle validation. */
-    uint32_t rc0 = w->renderables.count, ac0 = w->iso_actors.count;
+    /* Stratum-3 spawn command for renderable, with dead-handle validation. */
+    uint32_t rc0 = w->renderables.count;
     trench_world_push_cmd(w, (TrenchCmd){.type = TRENCH_CMD_SPAWN_RENDERABLE, .seq = 0u,
                                          .arg0 = h0, .arg1 = 5, .arg2 = 6, .arg3 = 7});
-    trench_world_push_cmd(w, (TrenchCmd){.type = TRENCH_CMD_SPAWN_ISO_ACTOR, .seq = 1u,
-                                         .arg0 = h0, .arg1 = -3, .arg2 = 4, .arg3 = 900});
-    trench_world_push_cmd(w, (TrenchCmd){.type = TRENCH_CMD_SPAWN_RENDERABLE, .seq = 2u,
+    trench_world_push_cmd(w, (TrenchCmd){.type = TRENCH_CMD_SPAWN_RENDERABLE, .seq = 1u,
                                          .arg0 = 0xDEAD0001u, .arg1 = 1, .arg2 = 1, .arg3 = 1});
     trench_world_step(w, NULL, 0u, 0u);
-    Check(w->renderables.count == rc0 + 1u && w->iso_actors.count == ac0 + 1u,
-          "SPAWN_RENDERABLE/SPAWN_ISO_ACTOR commit in stratum 3");
-    bool found_r = false, found_a = false;
+    Check(w->renderables.count == rc0 + 1u,
+          "SPAWN_RENDERABLE commits in stratum 3");
+    bool found_r = false;
     for (uint32_t s = 0; s < TRENCH_RENDERABLE_CAPACITY; s++)
         if ((w->renderables.live[s >> 6] & (UINT64_C(1) << (s & 63u))) != 0u &&
             w->renderables.col_mesh_id[s] == 5u && w->renderables.col_texture_id[s] == 6u &&
             w->renderables.col_shader_id[s] == 7u && w->renderables.col_body[s] == h0)
             found_r = true;
-    for (uint32_t s = 0; s < TRENCH_ISO_ACTOR_CAPACITY; s++)
-        if ((w->iso_actors.live[s >> 6] & (UINT64_C(1) << (s & 63u))) != 0u &&
-            w->iso_actors.col_hex_q[s] == -3 && w->iso_actors.col_hex_r[s] == 4 &&
-            w->iso_actors.col_elevation[s] == 900 && w->iso_actors.col_parent[s] == h0)
-            found_a = true;
-    Check(found_r && found_a, "spawn commands populate columns from arg0..arg3");
+    Check(found_r, "spawn command populates columns from arg0..arg3");
     Check(w->renderables.count == rc0 + 1u, "a dead body handle refuses the renderable spawn");
 
     /* Delta monotonicity: a blob whose tick does not advance past the base is rejected. */
@@ -2259,7 +2179,8 @@ static void MealyNetChecks(void)
     trench_world_init(cw);
     uint32_t b0 = trench_body_spawn(&sw->bodies);
     sw->bodies.col_pos_x[trench_handle_slot(b0)] = 4096;
-    sw->bodies.col_yaw[trench_handle_slot(b0)] = 1.5f;
+    sw->bodies.col_rot[trench_handle_slot(b0)] = (TrenchQuat){0.0f, 0.3826834f, 0.0f, 0.9238795f};
+    sw->bodies.col_scale[trench_handle_slot(b0)] = (TrenchVec3){2.0f, 1.5f, 0.5f};
     uint32_t r0 = trench_renderable_spawn(&sw->renderables);
     sw->renderables.col_mesh_id[trench_handle_slot(r0)] = 42u;
 
@@ -2282,27 +2203,38 @@ static void MealyNetChecks(void)
     Check(NearCurrent(cli, sw) && cli->tick > 0u, "the client replicates the server tick");
     Check(trench_body_alive(&cw->bodies, b0) &&
               cw->bodies.col_pos_x[trench_handle_slot(b0)] == 4096 &&
-              cw->bodies.col_yaw[trench_handle_slot(b0)] == 1.5f &&
+              cw->bodies.col_rot[trench_handle_slot(b0)].x == 0.0f &&
+              cw->bodies.col_rot[trench_handle_slot(b0)].y == 0.3826834f &&
+              cw->bodies.col_rot[trench_handle_slot(b0)].z == 0.0f &&
+              cw->bodies.col_rot[trench_handle_slot(b0)].w == 0.9238795f &&
+              cw->bodies.col_scale[trench_handle_slot(b0)].x == 2.0f &&
+              cw->bodies.col_scale[trench_handle_slot(b0)].y == 1.5f &&
+              cw->bodies.col_scale[trench_handle_slot(b0)].z == 0.5f &&
               trench_renderable_alive(&cw->renderables, r0) &&
               cw->renderables.col_mesh_id[trench_handle_slot(r0)] == 42u,
           "FULL snapshot replicates bodies and renderables");
     Check(MealyNetRenderTick(cli) > 0.0, "the render interpolator advances after snapshots");
 
-    /* Input replication: clamped moves, sanitized non-finite angles, player id gate. */
-    TrenchInputCmd in = {0};
-    in.tick = cli->tick + 1u;
-    in.player_id = cli->player_id;
-    in.buttons = 3u;
-    in.move_x_q10 = INT32_MAX; /* clamps to the Q10 ceiling server-side */
-    in.move_y_q10 = -500;
-    in.yaw = NAN;
-    in.pitch = 0.25f;
+    /* Input replication: genre-agnostic kind, 32-bit buttons, 4 int32 axes, player id gate. */
+    TrenchInputCmd in = {
+        .tick = cli->tick + 1u,
+        .player_id = cli->player_id,
+        .kind = 0x1234u,
+        .buttons = 0x80000003u,
+        .axes = {INT32_MAX, -500, 123456, INT32_MIN}
+    };
     Check(MealyNetSendInput(cli, &in), "client sends an input");
     Pump(srv, cli, 12);
-    Check(st.last_input_count >= 1u && st.last_inputs[0].move_x_q10 == 8388607 &&
-              st.last_inputs[0].move_y_q10 == -500 && st.last_inputs[0].yaw == 0.0f &&
-              st.last_inputs[0].buttons == 3u,
-          "server clamps moves and sanitizes NaN yaw on replicated input");
+    Check(st.last_input_count >= 1u &&
+              st.last_inputs[0].tick == in.tick &&
+              st.last_inputs[0].player_id == in.player_id &&
+              st.last_inputs[0].kind == 0x1234u &&
+              st.last_inputs[0].buttons == 0x80000003u &&
+              st.last_inputs[0].axes[0] == INT32_MAX &&
+              st.last_inputs[0].axes[1] == -500 &&
+              st.last_inputs[0].axes[2] == 123456 &&
+              st.last_inputs[0].axes[3] == INT32_MIN,
+          "server receives TrenchInputCmd (kind, 32-bit buttons, axes[0..3]) verbatim");
     TrenchInputCmd bad = in;
     bad.tick = sw->tick + 100u; /* outside the [-32, +8] window */
     bad.player_id = 99u;        /* and the wrong player */
@@ -2479,6 +2411,40 @@ static void MealyNetChecks(void)
     MealyNetLeave(cli);
     MealyNetLeave(srv);
 
+    /* Custom tick_rate and send_rate: reject send_rate > tick_rate, accept e.g. 120/30. */
+    trench_world_init(sw);
+    trench_world_init(cw);
+    MealyConfig badrate = cfg;
+    badrate.tick_rate = 60u;
+    badrate.send_rate = 120u;
+    Check(!MealyNetHost(srv, sw, &badrate, 0), "MealyNetHost rejects send_rate > tick_rate");
+    Check(!MealyNetJoin(cli, cw, &badrate, "127.0.0.1", 12345u), "MealyNetJoin rejects send_rate > tick_rate");
+
+    MealyConfig fastcfg = cfg;
+    fastcfg.tick_rate = 120u;
+    fastcfg.send_rate = 30u;
+    memset(&st, 0, sizeof st);
+    uint32_t fb0 = trench_body_spawn(&sw->bodies);
+    sw->bodies.col_pos_x[trench_handle_slot(fb0)] = 2048;
+    Check(MealyNetHost(srv, sw, &fastcfg, 0) &&
+              srv->cfg.tick_rate == 120u && srv->cfg.send_rate == 30u,
+          "MealyNetHost accepts custom tick_rate=120 and send_rate=30");
+    Check(MealyNetJoin(cli, cw, &fastcfg, "127.0.0.1", MealyNetPort(srv)) &&
+              cli->cfg.tick_rate == 120u && cli->cfg.send_rate == 30u,
+          "MealyNetJoin accepts custom tick_rate=120 and send_rate=30");
+    for (int i = 0; i < 240; i++)
+    {
+        MealyNetStep(srv, 1.0 / 120.0);
+        MealyNetStep(cli, 1.0 / 120.0);
+    }
+    Check(cli->state == MEALY_CLIENT_ACTIVE && st.steps >= 230u && sw->tick >= 230u &&
+              cli->tick <= sw->tick && (sw->tick - cli->tick) <= 6u &&
+              trench_body_alive(&cw->bodies, fb0) &&
+              cw->bodies.col_pos_x[trench_handle_slot(fb0)] == 2048,
+          "custom tick_rate=120 / send_rate=30 steps and replicates at the configured rates");
+    MealyNetLeave(cli);
+    MealyNetLeave(srv);
+
 done:
     free(srv);
     free(cli);
@@ -2573,7 +2539,6 @@ static void MealyNetExtChecks(void)
            then truncate inside unit (#1) so game_state decodes cleanly and unit fails. */
         memcpy(&bad_w->bodies, &cw->bodies, sizeof cw->bodies);
         memcpy(&bad_w->renderables, &cw->renderables, sizeof cw->renderables);
-        memcpy(&bad_w->iso_actors, &cw->iso_actors, sizeof cw->iso_actors);
         memcpy(bad_g, cg, sizeof *bad_g);
         memcpy(bad_u, cu, sizeof *bad_u);
         bad_w->tick = held_tick + 1u;
@@ -2589,7 +2554,6 @@ static void MealyNetExtChecks(void)
         const void *base_g = cg_ring + (size_t)(held_tick & (TRENCH_SNAPSHOT_RING_SIZE - 1u)) * trench_game_state_vtable.byte_size;
         wrote_g_only = trench_body_write_delta(&base_snap->bodies, &bad_w->bodies, &bw_hdr) &&
                        trench_renderable_write_delta(&base_snap->renderables, &bad_w->renderables, &bw_hdr) &&
-                       trench_iso_actor_write_delta(&base_snap->iso_actors, &bad_w->iso_actors, &bw_hdr) &&
                        trench_game_state_write_delta(base_g, bad_g, &bw_hdr);
         if (wrote_g_only)
             trench_bw_put_bits(&bw_hdr, UINT64_C(1), 1u); /* start unit block_changed=1, omit its masks so unit read_delta fails */
@@ -2864,7 +2828,8 @@ static void WorldSaveLoadChecks(void)
     sw->bodies.col_vel_x[pslot] = 64;
     sw->bodies.col_vel_y[pslot] = -32;
     sw->bodies.col_vel_z[pslot] = 16;
-    sw->bodies.col_yaw[pslot] = 1.25f;
+    sw->bodies.col_rot[pslot] = (TrenchQuat){0.0f, 0.3826834f, 0.0f, 0.9238795f};
+    sw->bodies.col_scale[pslot] = (TrenchVec3){2.0f, 1.5f, 0.5f};
     sw->bodies.col_flags[pslot] = 7u;
 
     uint32_t c = trench_body_spawn(&sw->bodies);
@@ -2883,16 +2848,6 @@ static void WorldSaveLoadChecks(void)
     sw->renderables.col_shader_id[rslot] = 2u;
     sw->renderables.col_tint[rslot] = (TrenchColor){10u, 20u, 30u, 200u};
     sw->renderables.col_visible[rslot] = true;
-
-    uint32_t a = trench_iso_actor_spawn(&sw->iso_actors);
-    uint32_t aslot = trench_handle_slot(a);
-    sw->iso_actors.col_parent[aslot] = p;
-    sw->iso_actors.col_hex_q[aslot] = -3;
-    sw->iso_actors.col_hex_r[aslot] = 5;
-    sw->iso_actors.col_elevation[aslot] = 1024;
-    sw->iso_actors.col_facing[aslot] = 2;
-    sw->iso_actors.col_anim_clip[aslot] = 4u;
-    sw->iso_actors.col_anim_frame[aslot] = 11u;
 
     uint32_t g0 = trench_game_state_spawn(sg);
     uint32_t gslot = trench_handle_slot(g0);
@@ -2942,22 +2897,24 @@ static void WorldSaveLoadChecks(void)
               lw->bodies.col_prev_z[pslot] == -512 &&
               lw->bodies.col_vel_x[pslot] == 64 &&
               lw->bodies.col_vel_y[pslot] == -32 && lw->bodies.col_vel_z[pslot] == 16 &&
-              lw->bodies.col_yaw[pslot] == 1.25f && lw->bodies.col_flags[pslot] == 7u &&
+              lw->bodies.col_rot[pslot].x == 0.0f && lw->bodies.col_rot[pslot].y == 0.3826834f &&
+              lw->bodies.col_rot[pslot].z == 0.0f && lw->bodies.col_rot[pslot].w == 0.9238795f &&
+              lw->bodies.col_scale[pslot].x == 2.0f && lw->bodies.col_scale[pslot].y == 1.5f &&
+              lw->bodies.col_scale[pslot].z == 0.5f &&
+              lw->bodies.col_rot[cslot].x == 0.0f && lw->bodies.col_rot[cslot].y == 0.0f &&
+              lw->bodies.col_rot[cslot].z == 0.0f && lw->bodies.col_rot[cslot].w == 1.0f &&
+              lw->bodies.col_scale[cslot].x == 1.0f && lw->bodies.col_scale[cslot].y == 1.0f &&
+              lw->bodies.col_scale[cslot].z == 1.0f &&
+              lw->bodies.col_flags[pslot] == 7u &&
               lw->bodies.col_flags[cslot] == 9u &&
               lw->depth[cslot] == 1u &&
               lw->world_x[cslot] == 1280 && lw->world_y[cslot] == 2560 && lw->world_z[cslot] == -384,
-          "load restores parent-child hierarchy, velocities/yaw/flags, and propagates world_{x,y,z}");
+          "load restores parent-child hierarchy, velocities/rot/scale/flags, and propagates world_{x,y,z}");
     Check(trench_renderable_alive(&lw->renderables, r) &&
               lw->renderables.col_body[rslot] == c && lw->renderables.col_mesh_id[rslot] == 3u &&
               lw->renderables.col_texture_id[rslot] == 4u && lw->renderables.col_shader_id[rslot] == 2u &&
               lw->renderables.col_tint[rslot].r == 10u && lw->renderables.col_visible[rslot],
           "load restores renderables");
-    Check(trench_iso_actor_alive(&lw->iso_actors, a) &&
-              lw->iso_actors.col_parent[aslot] == p && lw->iso_actors.col_hex_q[aslot] == -3 &&
-              lw->iso_actors.col_hex_r[aslot] == 5 && lw->iso_actors.col_elevation[aslot] == 1024 &&
-              lw->iso_actors.col_facing[aslot] == 2 && lw->iso_actors.col_anim_clip[aslot] == 4u &&
-              lw->iso_actors.col_anim_frame[aslot] == 11u,
-          "load restores iso_actors");
     Check(trench_game_state_alive(lg, g0) && lg->col_seed[gslot] == 777 &&
               lg->col_phase[gslot] == 2 && lg->col_phase_t[gslot] == 0.75f &&
               lg->col_active[gslot] && lg->col_tint[gslot].r == 9u &&
@@ -2972,6 +2929,9 @@ static void WorldSaveLoadChecks(void)
     Check(raw != NULL && raw_len > 16u, "read raw save bytes for tamper tests");
     if (raw != NULL && raw_len > 16u)
     {
+        Check(raw[0] == 'T' && raw[1] == 'W' && raw[2] == 'L' && raw[3] == 'D' &&
+                  raw[4] == 0u && raw[5] == 2u,
+              "TWLD save file carries version 2 header");
         lw->tick = 55u;
         lu->col_hp[uslot] = 77;
 
@@ -3039,7 +2999,6 @@ int main(void)
 {
     CanvasHeadlessChecks();
     FileChecks();
-    GridChecks();
     TransformChecks();
     NetClockChecks();
     TimerChecks();
