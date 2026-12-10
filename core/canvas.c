@@ -150,8 +150,8 @@ void CanvasBegin(TrenchCanvas *c, float screenWidth, float screenHeight, CanvasI
     c->index = NULL;
     c->indexMask = 0;
     c->hoveredId = c->clickedId = 0;
-    c->screenW = screenWidth > 0 ? screenWidth : 0;
-    c->screenH = screenHeight > 0 ? screenHeight : 0;
+    c->screenW = (isfinite(screenWidth) && screenWidth > 0.0f) ? screenWidth : 0.0f;
+    c->screenH = (isfinite(screenHeight) && screenHeight > 0.0f) ? screenHeight : 0.0f;
     c->input = input;
     c->begun = false;
     /* The implicit root viewport box: everything top-level lays out inside it. */
@@ -237,8 +237,8 @@ static CanvasRect Intersect(CanvasRect a, CanvasRect b)
 
 static bool Contains(CanvasRect r, float x, float y)
 {
-    return r.width > 0 && r.height > 0 && x >= r.x && x < r.x + r.width && y >= r.y &&
-           y < r.y + r.height;
+    return isfinite(r.width) && isfinite(r.height) && r.width > 0.0f && r.height > 0.0f &&
+           x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
 }
 
 /* Pass 1, top-down: fixed sizes are definite; percentages are definite only against a definite

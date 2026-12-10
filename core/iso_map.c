@@ -132,14 +132,22 @@ static bool LoadMaterial(IsoMaterial *m, const char *tilesetPath)
         return false;
     }
     ImageFormat(&picture, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
-    free(m->texels);
-    m->texels = malloc((size_t)picture.width * picture.height * sizeof(Color));
-    if (!m->texels)
+    if (!picture.data || picture.width <= 0 || picture.height <= 0 ||
+        (size_t)picture.width > SIZE_MAX / (size_t)picture.height / sizeof(Color))
     {
         UnloadImage(picture);
         return false;
     }
-    memcpy(m->texels, picture.data, (size_t)picture.width * picture.height * sizeof(Color));
+    size_t bytes = (size_t)picture.width * (size_t)picture.height * sizeof(Color);
+    Color *texels = malloc(bytes);
+    if (!texels)
+    {
+        UnloadImage(picture);
+        return false;
+    }
+    memcpy(texels, picture.data, bytes);
+    free(m->texels);
+    m->texels = texels;
     m->width = picture.width;
     m->height = picture.height;
     UnloadImage(picture);
@@ -404,7 +412,7 @@ bool IsoTilesetLoad(IsoTileset *t, const char *path)
         TraceLog(LOG_ERROR, "ISO MAP: no tileset at %s", path);
         return false;
     }
-    bool ok = true;
+    bool ok = true, sawHeader = false;
     int number = 0;
     for (char *line = text, *next; line && ok; line = next)
     {
@@ -416,9 +424,19 @@ bool IsoTilesetLoad(IsoTileset *t, const char *path)
         int count = Words(line, words, 32);
         if (count == 0)
             continue;
-        if (number == 1 || (count == 2 && !strcmp(words[0], "trench_tileset")))
+        if (!sawHeader)
         {
             ok = count == 2 && !strcmp(words[0], "trench_tileset") && !strcmp(words[1], "1");
+            sawHeader = true;
+            if (!ok)
+                TraceLog(LOG_ERROR, "ISO MAP: %s:%d could not be read or loaded", path, number);
+            continue;
+        }
+        if (count == 2 && !strcmp(words[0], "trench_tileset"))
+        {
+            ok = !strcmp(words[1], "1");
+            if (!ok)
+                TraceLog(LOG_ERROR, "ISO MAP: %s:%d could not be read or loaded", path, number);
             continue;
         }
         IsoLayer layer = !strcmp(words[0], "floor") ? ISO_LAYER_FLOOR
@@ -489,12 +507,14 @@ bool IsoTilesetLoad(IsoTileset *t, const char *path)
             TraceLog(LOG_ERROR, "ISO MAP: %s:%d could not be read or loaded", path, number);
     }
     CoreFreeFile(text);
-    if (!ok)
+    if (!ok || !sawHeader)
+    {
         IsoTilesetUnload(t);
-    else
-        for (int i = 0; i < t->wallCount; i++)
-            BindWallSource(t, &t->walls[i]);
-    return ok;
+        return false;
+    }
+    for (int i = 0; i < t->wallCount; i++)
+        BindWallSource(t, &t->walls[i]);
+    return true;
 }
 
 static void WriteMaterial(FILE *f, const char *kind, const IsoMaterial *m, bool path)
@@ -613,15 +633,24 @@ bool IsoMapCopy(IsoMap *to, const IsoMap *from)
     memcpy(to->walls, from->walls, Tiles(from));
     memcpy(to->roofs, from->roofs, Tiles(from));
     memcpy(to->roofLevel, from->roofLevel, Tiles(from));
-    for (int i = 0; i < from->propCount; i++)
+    bool ok = true;
+    for (int i = 0; i < from->propCount && ok; i++)
     {
         int added = IsoMapAddProp(to, from->props[i].hex, from->props[i].kind);
-        if (added >= 0)
+        if (added < 0)
+            ok = false;
+        else
             to->props[added].variant = from->props[i].variant;
     }
-    for (int i = 0; i < from->objectCount; i++)
-        IsoMapAddObject(to, from->objects[i].hex, from->objects[i].kind, from->objects[i].fields);
-    return to->propCount == from->propCount && to->objectCount == from->objectCount;
+    for (int i = 0; i < from->objectCount && ok; i++)
+        if (IsoMapAddObject(to, from->objects[i].hex, from->objects[i].kind, from->objects[i].fields) < 0)
+            ok = false;
+    if (!ok || to->propCount != from->propCount || to->objectCount != from->objectCount)
+    {
+        IsoMapFree(to);
+        return false;
+    }
+    return true;
 }
 bool IsoMapResize(IsoMap *m, int width, int height)
 {
@@ -641,16 +670,25 @@ bool IsoMapResize(IsoMap *m, int width, int height)
     for (int y = 0; y < height * 2 && y < m->height * 2; y++)
         for (int x = 0; x < width * 2 && x < m->width * 2; x++)
             IsoMapSetPath(&grown, (IsoHex){x, y}, IsoMapPathAt(m, (IsoHex){x, y}));
-    for (int i = 0; i < m->propCount; i++)
+    bool ok = true;
+    for (int i = 0; i < m->propCount && ok; i++)
         if (IsoMapHexInside(&grown, m->props[i].hex))
         {
             int added = IsoMapAddProp(&grown, m->props[i].hex, m->props[i].kind);
-            if (added >= 0)
+            if (added < 0)
+                ok = false;
+            else
                 grown.props[added].variant = m->props[i].variant;
         }
-    for (int i = 0; i < m->objectCount; i++)
+    for (int i = 0; i < m->objectCount && ok; i++)
         if (IsoMapHexInside(&grown, m->objects[i].hex))
-            IsoMapAddObject(&grown, m->objects[i].hex, m->objects[i].kind, m->objects[i].fields);
+            if (IsoMapAddObject(&grown, m->objects[i].hex, m->objects[i].kind, m->objects[i].fields) < 0)
+                ok = false;
+    if (!ok)
+    {
+        IsoMapFree(&grown);
+        return false;
+    }
     IsoMapFree(m);
     *m = grown;
     return true;
@@ -1107,12 +1145,17 @@ bool IsoMapLoad(IsoMap *m, const char *path, const IsoTileset *t)
     }
     IsoMap loaded = {0};
     /* map[layer][number in the file] = number in the tileset */
-    static int remap[ISO_LAYER_COUNT][ISO_MAP_KINDS];
+    int (*remap)[ISO_MAP_KINDS] = malloc(sizeof(int[ISO_LAYER_COUNT][ISO_MAP_KINDS]));
+    if (!remap)
+    {
+        CoreFreeFile(text);
+        return false;
+    }
     for (int l = 0; l < ISO_LAYER_COUNT; l++)
         for (int i = 0; i < ISO_MAP_KINDS; i++)
             remap[l][i] = i < IsoTilesetCount(t, (IsoLayer)l) ? i : -1;
     int section = 0, row = 0, number = 0;
-    bool ok = true, sized = false;
+    bool ok = true, sized = false, sawHeader = false;
     char tileset[ISO_MAP_PATH] = "";
     for (char *line = text, *next; line && ok; line = next)
     {
@@ -1124,15 +1167,23 @@ bool IsoMapLoad(IsoMap *m, const char *path, const IsoTileset *t)
         int count = Words(line, words, (int)(sizeof words / sizeof *words));
         if (count == 0)
             continue;
-        if (number == 1)
+        if (!sawHeader)
         {
             ok = count == 2 && !strcmp(words[0], "trench_map") && !strcmp(words[1], "1");
+            sawHeader = true;
+            if (!ok)
+                TraceLog(LOG_ERROR, "ISO MAP: %s:%d cannot be read", path, number);
             continue;
         }
         if (!strcmp(words[0], "tileset") && count == 2)
             snprintf(tileset, sizeof tileset, "%s", words[1]);
         else if (!strcmp(words[0], "size") && count == 3)
-            ok = sized = IsoMapInit(&loaded, atoi(words[1]), atoi(words[2]), tileset);
+        {
+            if (sized)
+                ok = false;
+            else
+                ok = sized = IsoMapInit(&loaded, atoi(words[1]), atoi(words[2]), tileset);
+        }
         else if (!strcmp(words[0], "names") && count >= 2)
         {
             int layer = 0;
@@ -1210,8 +1261,9 @@ bool IsoMapLoad(IsoMap *m, const char *path, const IsoTileset *t)
         if (!ok)
             TraceLog(LOG_ERROR, "ISO MAP: %s:%d cannot be read", path, number);
     }
+    free(remap);
     CoreFreeFile(text);
-    if (!ok || !sized)
+    if (!ok || !sized || !sawHeader)
     {
         IsoMapFree(&loaded);
         return false;
@@ -1235,9 +1287,12 @@ bool IsoMapLoad(IsoMap *m, const char *path, const IsoTileset *t)
    trench_check_aligned_slice inside TrenchMapCValidate before any byte is read. */
 bool IsoMapSaveBinary(const IsoMap *m, const char *path)
 {
-    if (!m || !path || m->width < 1 || m->height < 1 || !m->floor || !m->paths || !m->blocks ||
-        !m->walls || !m->roofs || !m->roofLevel)
+    if (!m || !path || m->width < 1 || m->height < 1 || m->propCount < 0 || !m->floor || !m->paths ||
+        !m->blocks || !m->walls || !m->roofs || !m->roofLevel)
         return false;
+    for (int i = 0; i < m->propCount; i++)
+        if (m->props[i].kind < 0)
+            return false;
     uint64_t tiles = (uint64_t)m->width * (uint64_t)m->height;
     /* The props layer must hold the 256-byte tileset path plus 16 bytes per prop record. */
     uint64_t need = 256 + 16 * (uint64_t)m->propCount;
@@ -1281,7 +1336,7 @@ bool IsoMapSaveBinary(const IsoMap *m, const char *path)
                 w[4 + q] = (uint8_t)(pk < 0 ? 0 : pk + 1);
             }
         }
-    char tileset[ISO_MAP_PATH];
+    char tileset[ISO_MAP_PATH] = {0};
     snprintf(tileset, sizeof tileset, "%s", m->tileset);
     memcpy(propLayer, tileset, ISO_MAP_PATH);
     for (int i = 0; i < m->propCount; i++)
@@ -1536,49 +1591,52 @@ static Color GroundPixel(const IsoMap *map, const IsoTileset *ts, int px, int py
     Color colour = Texel(&ts->floors[kind], point);
     /* Paths: every path material near here competes, drawn in tileset order so later ones lie over
        earlier ones. */
-    IsoHex centre = IsoScreenToHex(point);
-    float field[ISO_MAP_KINDS];
-    int present[8], presentCount = 0;
-    for (int dy = -2; dy <= 2; dy++)
-        for (int dx = -2; dx <= 2; dx++)
-        {
-            IsoHex h = {centre.x + dx, centre.y + dy};
-            int p = IsoMapPathAt(map, h);
-            if (p < 0 || p >= ts->pathCount)
-                continue;
-            bool seen = false;
-            for (int i = 0; i < presentCount; i++)
-                seen |= present[i] == p;
-            if (!seen)
-            {
-                if (presentCount == 8)
-                    continue;
-                present[presentCount++] = p;
-                field[p] = 0;
-            }
-            Vector2 c = IsoHexToScreen(h);
-            float ddx = gx - c.x / METRE_X, ddy = gy - c.y / METRE_Y;
-            field[p] += Kernel(ddx * ddx + ddy * ddy, 1.3f * 1.3f);
-        }
-    for (int order = 0; order < ts->pathCount && presentCount; order++)
+    if (ts->pathCount > 0)
     {
-        bool here = false;
-        for (int i = 0; i < presentCount; i++)
-            here |= present[i] == order;
-        if (!here)
-            continue;
-        const IsoMaterial *m = &ts->paths[order];
-        float value = field[order] + Noise(gx, gy, seed + 31u * (unsigned)(order + 1)) * (0.15f + 0.6f * m->edge);
-        /* A narrow stippled band at the edge, the way the rest of the art dithers its transitions. */
-        const float band = 0.06f;
-        float t = (value - 0.5f) / band;
-        bool inside = t >= 1 || (t > -1 && (t + 1) * 0.5f > Bayer(px, py));
-        if (inside)
+        IsoHex centre = IsoScreenToHex(point);
+        float field[ISO_MAP_KINDS];
+        int present[8], presentCount = 0;
+        for (int dy = -2; dy <= 2; dy++)
+            for (int dx = -2; dx <= 2; dx++)
+            {
+                IsoHex h = {centre.x + dx, centre.y + dy};
+                int p = IsoMapPathAt(map, h);
+                if (p < 0 || p >= ts->pathCount)
+                    continue;
+                bool seen = false;
+                for (int i = 0; i < presentCount; i++)
+                    seen |= present[i] == p;
+                if (!seen)
+                {
+                    if (presentCount == 8)
+                        continue;
+                    present[presentCount++] = p;
+                    field[p] = 0;
+                }
+                Vector2 c = IsoHexToScreen(h);
+                float ddx = gx - c.x / METRE_X, ddy = gy - c.y / METRE_Y;
+                field[p] += Kernel(ddx * ddx + ddy * ddy, 1.3f * 1.3f);
+            }
+        for (int order = 0; order < ts->pathCount && presentCount; order++)
         {
-            Color overlay = Texel(m, point);
-            // Invisible blocking paths must not erase the painted floor.
-            if (overlay.a > 0)
-                colour = overlay;
+            bool here = false;
+            for (int i = 0; i < presentCount; i++)
+                here |= present[i] == order;
+            if (!here)
+                continue;
+            const IsoMaterial *m = &ts->paths[order];
+            float value = field[order] + Noise(gx, gy, seed + 31u * (unsigned)(order + 1)) * (0.15f + 0.6f * m->edge);
+            /* A narrow stippled band at the edge, the way the rest of the art dithers its transitions. */
+            const float band = 0.06f;
+            float t = (value - 0.5f) / band;
+            bool inside = t >= 1 || (t > -1 && (t + 1) * 0.5f > Bayer(px, py));
+            if (inside)
+            {
+                Color overlay = Texel(m, point);
+                // Invisible blocking paths must not erase the painted floor.
+                if (overlay.a > 0)
+                    colour = overlay;
+            }
         }
     }
     return colour;
@@ -1618,7 +1676,14 @@ static void Upload(IsoGround *g, int x0, int y0, int x1, int y1)
 bool IsoGroundBuild(IsoGround *g, const IsoMap *map, const IsoTileset *ts)
 {
     IsoGroundFree(g);
+    if (!map || map->width < 1 || map->height < 1)
+        return false;
     g->bounds = IsoMapBounds(map);
+    if (!isfinite(g->bounds.width) || !isfinite(g->bounds.height) ||
+        g->bounds.width <= 0.0f || g->bounds.height <= 0.0f ||
+        g->bounds.width > 65536.0f || g->bounds.height > 65536.0f ||
+        (size_t)g->bounds.width > SIZE_MAX / (size_t)g->bounds.height / sizeof(Color))
+        return false;
     g->seed = 1013u;
     g->canvas = GenImageColor((int)g->bounds.width, (int)g->bounds.height, BLANK);
     ImageFormat(&g->canvas, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
@@ -1736,7 +1801,12 @@ bool IsoFogBuild(IsoFog *fog, const IsoMap *map, float depthTiles)
     if (depthTiles <= 0.0f || depthTiles > maxDepth)
         depthTiles = maxDepth;
     Rectangle bounds = IsoMapBounds(map);
+    if (!isfinite(bounds.width) || !isfinite(bounds.height) || bounds.width <= 0.0f || bounds.height <= 0.0f ||
+        bounds.width > 65536.0f || bounds.height > 65536.0f)
+        return false;
     int w = (int)bounds.width + 2 * FOG_PAD, h = (int)bounds.height + 2 * FOG_PAD;
+    if (w <= 0 || h <= 0 || (size_t)w > SIZE_MAX / (size_t)h / sizeof(float) / 2u)
+        return false;
     size_t count = (size_t)w * (size_t)h;
     fog->area = (Rectangle){bounds.x - FOG_PAD, bounds.y - FOG_PAD, (float)w, (float)h};
     fog->chunk = CoreMaxTextureSize() >= 1024 ? 512 : 256;
@@ -2042,7 +2112,9 @@ static int RoofOrder(const void *a, const void *b)
         return pl.y < pr.y ? -1 : 1;
     if (pl.x != pr.x)
         return pl.x < pr.x ? -1 : 1;
-    return l->order - r->order;
+    if (l->order != r->order)
+        return (l->order > r->order) - (l->order < r->order);
+    return (l->index > r->index) - (l->index < r->index);
 }
 /* How many roofed tiles run on from this one in a direction, at the same level. */
 static int Run(const IsoMap *m, IsoTile t, int dx, int dy)

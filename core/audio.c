@@ -64,8 +64,13 @@ bool CoreAudioInit(CoreAudio *a)
     *a = (CoreAudio){0};
     a->listenerForward = (Vector3){0, 0, 1};
     a->listenerUp = (Vector3){0, 1, 0};
-    return CoreAudioAddBus(a, "master", 1) && CoreAudioAddBus(a, "sfx", 1) &&
-           CoreAudioAddBus(a, "music", 1);
+    if (!CoreAudioAddBus(a, "master", 1) || !CoreAudioAddBus(a, "sfx", 1) ||
+        !CoreAudioAddBus(a, "music", 1))
+    {
+        CoreAudioFree(a);
+        return false;
+    }
+    return true;
 }
 
 void CoreAudioFree(CoreAudio *a)
@@ -101,10 +106,12 @@ bool CoreAudioAddBus(CoreAudio *a, const char *name, float volume)
         return false;
     if (a->busCount == a->busCapacity && !Grow((void **)&a->buses, &a->busCapacity, sizeof *a->buses))
         return false;
-    a->buses[a->busCount++] = (CoreAudioBus){.volume = volume < 0 ? 0 : volume};
+    a->buses[a->busCount++] = (CoreAudioBus){.volume = (!isfinite(volume) || volume < 0.0f) ? 0.0f : volume};
     strcpy(a->buses[a->busCount - 1].name, name);
     return true;
 }
+
+static float HeldGain(const CoreAudio *a, const CoreAudioHeldVoice *h);
 
 // Every voice on a bus hears a change to it at once: fire-and-forget, held, and music.
 static void ApplyBus(CoreAudio *a, size_t bus, bool all)
@@ -117,14 +124,17 @@ static void ApplyBus(CoreAudio *a, size_t bus, bool all)
     for (size_t i = 0; i < a->musicCount; i++)
         if (all || a->music[i].bus == bus)
             SetMusicVolume(a->music[i].music, Volume(a, a->music[i].bus));
+    for (size_t i = 0; i < a->heldCount; i++)
+        if (a->held[i].live && (all || a->held[i].bus == bus))
+            SetSoundVolume(a->held[i].alias, Volume(a, a->held[i].bus) * HeldGain(a, &a->held[i]));
 }
 
 bool CoreAudioSetBusVolume(CoreAudio *a, const char *name, float volume)
 {
     size_t bus = a ? Bus(a, name) : SIZE_MAX;
-    if (bus == SIZE_MAX)
+    if (bus == SIZE_MAX || !isfinite(volume))
         return false;
-    a->buses[bus].volume = volume < 0 ? 0 : volume;
+    a->buses[bus].volume = volume < 0.0f ? 0.0f : volume;
     ApplyBus(a, bus, !strcmp(name, "master"));
     return true;
 }
@@ -151,10 +161,12 @@ void CoreAudioSetListener(CoreAudio *a, Vector3 position, Vector3 forward, Vecto
 
 float CoreAudioFalloff(float distance, float range)
 {
-    if (!(range > 0))
+    if (!isfinite(distance))
+        return 0.0f;
+    if (!isfinite(range) || !(range > 0.0f))
         return 1.0f;
     float left = 1.0f - distance / range;
-    return left > 0 ? left : 0.0f;
+    return left > 0.0f ? left : 0.0f;
 }
 
 float CoreAudioPanAt(const CoreAudio *a, Vector3 position)
@@ -178,8 +190,9 @@ float CoreAudioPanAt(const CoreAudio *a, Vector3 position)
 
 float CoreAudioGainAt(const CoreAudio *a, Vector3 position, float range, float gain)
 {
-    if (!a)
-        return 0;
+    if (!a || !isfinite(gain) || gain < 0.0f ||
+        !isfinite(position.x) || !isfinite(position.y) || !isfinite(position.z))
+        return 0.0f;
     return gain * CoreAudioFalloff(Vector3Distance(position, a->listenerPosition), range);
 }
 
@@ -241,9 +254,9 @@ static int FreeVoice(CoreAudioSound *s)
 static bool Start(CoreAudio *a, CoreAudioSound *s, float gain, float pan)
 {
     int v = FreeVoice(s);
-    s->voiceGain[v] = gain < 0 ? 0 : gain;
+    s->voiceGain[v] = (!isfinite(gain) || gain < 0.0f) ? 0.0f : gain;
     SetSoundVolume(s->voices[v], Volume(a, s->bus) * s->voiceGain[v]);
-    SetSoundPan(s->voices[v], pan);
+    SetSoundPan(s->voices[v], isfinite(pan) ? Clamp(pan, 0.0f, 1.0f) : 0.5f);
     PlaySound(s->voices[v]);
     return true;
 }
@@ -395,7 +408,7 @@ CoreAudioVoice CoreAudioVoiceCreate(CoreAudio *a, const char *path, const char *
         a->held[a->heldCount++] = (CoreAudioHeldVoice){0};
     }
     CoreAudioHeldVoice *h = &a->held[slot];
-    uint32_t generation = h->generation;
+    uint32_t generation = h->generation ? h->generation : 1u;
     *h = (CoreAudioHeldVoice){.alias = alias, .bus = s->bus, .gain = 1, .live = true,
                               .generation = generation};
     return (CoreAudioVoice){(uint32_t)slot, generation};
@@ -408,7 +421,7 @@ bool CoreAudioVoicePlay(CoreAudio *a, CoreAudioVoice voice, float gain)
     CoreAudioHeldVoice *h = Held(a, voice);
     if (!h)
         return false;
-    h->gain = gain < 0 ? 0 : gain;
+    h->gain = (!isfinite(gain) || gain < 0.0f) ? 0.0f : gain;
     h->placed = false;
     h->playing = true;
     Place(a, h);
@@ -421,10 +434,10 @@ bool CoreAudioVoicePlayAt(CoreAudio *a, CoreAudioVoice voice, Vector3 position, 
     CoreAudioHeldVoice *h = Held(a, voice);
     if (!h)
         return false;
-    h->gain = gain < 0 ? 0 : gain;
+    h->gain = (!isfinite(gain) || gain < 0.0f) ? 0.0f : gain;
     h->placed = true;
     h->position = position;
-    h->range = range;
+    h->range = isfinite(range) ? range : 0.0f;
     h->playing = true;
     Place(a, h);
     PlaySound(h->alias);
@@ -445,9 +458,9 @@ bool CoreAudioVoiceMove(CoreAudio *a, CoreAudioVoice voice, Vector3 position)
 bool CoreAudioVoiceSetGain(CoreAudio *a, CoreAudioVoice voice, float gain)
 {
     CoreAudioHeldVoice *h = Held(a, voice);
-    if (!h)
+    if (!h || !isfinite(gain))
         return false;
-    h->gain = gain < 0 ? 0 : gain;
+    h->gain = gain < 0.0f ? 0.0f : gain;
     Place(a, h);
     return true;
 }
@@ -490,7 +503,9 @@ bool CoreAudioVoiceFree(CoreAudio *a, CoreAudioVoice voice)
         return false;
     StopSound(h->alias);
     UnloadSoundAlias(h->alias);
-    uint32_t generation = h->generation + 1;
+    uint32_t generation = h->generation + 1u;
+    if (generation == 0u)
+        generation = 1u;
     *h = (CoreAudioHeldVoice){.generation = generation};
     return true;
 }

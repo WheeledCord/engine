@@ -4,6 +4,7 @@
 #include "collision3d.h"
 
 #include "raymath.h"
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -40,7 +41,7 @@ void CoreCollision3DInvalidateCache(void)
 static uint32_t MeshCoordHash(const float *v, int vertexCount)
 {
     uint32_t h = 2166136261u;
-    const int bases[2] = {0, (vertexCount - 1) * 3};
+    const size_t bases[2] = {0, (size_t)(vertexCount - 1) * 3u};
     for (int k = 0; k < 2; k++)
         for (int c = 0; c < 3; c++)
         {
@@ -136,28 +137,39 @@ CoreRayHit CoreCollision3DRay(const CoreCollision3D *collision, Ray ray, float m
             BoundingBox local;
             if (!MeshLocalBox(mesh, &local))
                 continue;
-            const Vector3 corner[8] = {
-                {local.min.x, local.min.y, local.min.z}, {local.max.x, local.min.y, local.min.z},
-                {local.min.x, local.max.y, local.min.z}, {local.max.x, local.max.y, local.min.z},
-                {local.min.x, local.min.y, local.max.z}, {local.max.x, local.min.y, local.max.z},
-                {local.min.x, local.max.y, local.max.z}, {local.max.x, local.max.y, local.max.z}};
-            BoundingBox world = {Vector3Transform(corner[0], entry->model->transform),
-                                 Vector3Transform(corner[0], entry->model->transform)};
-            for (int ci = 1; ci < 8; ci++)
-            {
-                Vector3 p = Vector3Transform(corner[ci], entry->model->transform);
-                world.min = Vector3Min(world.min, p);
-                world.max = Vector3Max(world.max, p);
-            }
+            Matrix M = entry->model->transform;
+            Vector3 center = {
+                (local.min.x + local.max.x) * 0.5f,
+                (local.min.y + local.max.y) * 0.5f,
+                (local.min.z + local.max.z) * 0.5f
+            };
+            Vector3 ext = {
+                (local.max.x - local.min.x) * 0.5f,
+                (local.max.y - local.min.y) * 0.5f,
+                (local.max.z - local.min.z) * 0.5f
+            };
+            Vector3 worldCenter = Vector3Transform(center, M);
+            Vector3 worldExt = {
+                fabsf(M.m0) * ext.x + fabsf(M.m4) * ext.y + fabsf(M.m8) * ext.z,
+                fabsf(M.m1) * ext.x + fabsf(M.m5) * ext.y + fabsf(M.m9) * ext.z,
+                fabsf(M.m2) * ext.x + fabsf(M.m6) * ext.y + fabsf(M.m10) * ext.z
+            };
+            BoundingBox world = {
+                Vector3Subtract(worldCenter, worldExt),
+                Vector3Add(worldCenter, worldExt)
+            };
             /* GetRayCollisionBox reports a negative distance when the origin is inside the box;
                that ray can still hit the mesh, so accept it separately. The box distance is a
                lower bound on any mesh hit, so a box farther than the best hit so far is skipped. */
             bool inside = ray.position.x > world.min.x && ray.position.x < world.max.x &&
                           ray.position.y > world.min.y && ray.position.y < world.max.y &&
                           ray.position.z > world.min.z && ray.position.z < world.max.z;
-            RayCollision boxHit = GetRayCollisionBox(ray, world);
-            if (!inside && (!boxHit.hit || boxHit.distance > best.distance))
-                continue;
+            if (!inside)
+            {
+                RayCollision boxHit = GetRayCollisionBox(ray, world);
+                if (!boxHit.hit || boxHit.distance > best.distance)
+                    continue;
+            }
             RayCollision hit = GetRayCollisionMesh(ray, *mesh, entry->model->transform);
             if (hit.hit && hit.distance > 0 && hit.distance < best.distance)
             {

@@ -5,6 +5,8 @@
 #include "uv_bake.h"
 #include "rlgl.h"
 #include <config.h> /* raylib build configuration: material map array size */
+#include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -70,9 +72,12 @@ bool CoreDilateUVSeams(Image *image, int rings)
 {
     if (!image || !image->data || image->format != PIXELFORMAT_UNCOMPRESSED_R8G8B8A8)
         return false;
+    int w = image->width, h = image->height;
+    if (w <= 0 || h <= 0 || (size_t)w > (size_t)INT_MAX / (size_t)h ||
+        (size_t)w > SIZE_MAX / (size_t)h / 4u)
+        return false;
     if (rings <= 0)
         return true;
-    int w = image->width, h = image->height;
     Color *pixels = (Color *)image->data;
     Color *previous = malloc((size_t)w * (size_t)h * sizeof *previous);
     if (!previous)
@@ -88,17 +93,94 @@ bool CoreFillUVBackground(Image *image)
     if (!image || !image->data || image->format != PIXELFORMAT_UNCOMPRESSED_R8G8B8A8)
         return false;
     int w = image->width, h = image->height;
-    Color *pixels = (Color *)image->data;
-    Color *previous = malloc((size_t)w * (size_t)h * sizeof *previous);
-    if (!previous)
+    if (w <= 0 || h <= 0 || (size_t)w > (size_t)INT_MAX / (size_t)h ||
+        (size_t)w > SIZE_MAX / (size_t)h / sizeof(Color))
         return false;
-    /* Each pass reaches one texel further, so the worst case is the longest run of empty space,
-       bounded by the image itself. Stopping when a pass fills nothing ends it as soon as the image
-       is full -- and also ends it immediately when there was nothing written to spread from, which
-       is the false below rather than a silent success on an untouched image. */
-    int filled = 0, total = 0;
-    while ((filled = DilateRing(pixels, previous, w, h)) > 0)
-        total += filled;
-    free(previous);
+    size_t count = (size_t)w * (size_t)h;
+    if (count > SIZE_MAX / sizeof(int))
+        return false;
+    Color *pixels = (Color *)image->data;
+    int *queue = malloc(count * sizeof *queue);
+    Color *ringColors = malloc(count * sizeof *ringColors);
+    unsigned char *state = calloc(count, 1);
+    if (!queue || !ringColors || !state)
+    {
+        free(queue);
+        free(ringColors);
+        free(state);
+        return false;
+    }
+    for (size_t i = 0; i < count; i++)
+        if (pixels[i].a)
+            state[i] = 2u;
+    size_t head = 0, tail = 0;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+        {
+            size_t idx = (size_t)y * (size_t)w + (size_t)x;
+            if (state[idx] != 2u)
+                continue;
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++)
+                {
+                    int nx = x + dx, ny = y + dy;
+                    if (nx < 0 || ny < 0 || nx >= w || ny >= h)
+                        continue;
+                    size_t n = (size_t)ny * (size_t)w + (size_t)nx;
+                    if (state[n] == 0u)
+                    {
+                        state[n] = 1u;
+                        queue[tail++] = (int)n;
+                    }
+                }
+        }
+    size_t total = 0;
+    while (head < tail)
+    {
+        size_t ringEnd = tail;
+        for (size_t i = head; i < ringEnd; i++)
+        {
+            int p = queue[i];
+            int x = p % w, y = p / w;
+            int r = 0, g = 0, b = 0, a = 0, found = 0;
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++)
+                {
+                    int nx = x + dx, ny = y + dy;
+                    if (nx < 0 || ny < 0 || nx >= w || ny >= h)
+                        continue;
+                    size_t n = (size_t)ny * (size_t)w + (size_t)nx;
+                    if (state[n] == 2u)
+                    {
+                        Color c = pixels[n];
+                        r += c.r;
+                        g += c.g;
+                        b += c.b;
+                        a += c.a;
+                        found++;
+                    }
+                    else if (state[n] == 0u)
+                    {
+                        state[n] = 1u;
+                        queue[tail++] = (int)n;
+                    }
+                }
+            ringColors[i] = found > 0
+                                ? (Color){(unsigned char)(r / found), (unsigned char)(g / found),
+                                          (unsigned char)(b / found), (unsigned char)(a / found)}
+                                : (Color){0};
+        }
+        for (size_t i = head; i < ringEnd; i++)
+        {
+            int p = queue[i];
+            pixels[p] = ringColors[i];
+            state[p] = 2u;
+        }
+        total += ringEnd - head;
+        head = ringEnd;
+    }
+    free(queue);
+    free(ringColors);
+    free(state);
     return total > 0;
 }

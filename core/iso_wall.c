@@ -9,6 +9,7 @@
 #include "iso_wall_internal.h"
 #include "raymath.h"
 #include "rlgl.h"
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,9 +51,9 @@ static bool Outside(const IsoMap *m, int x, int y)
 }
 bool IsoWallPrepare(const IsoMap *m)
 {
-    struct IsoWallCache *c = m->wallCache;
-    if (!c || !m->walls)
+    if (!m || !m->wallCache || !m->walls || m->width <= 0 || m->height <= 0 || m->width > INT_MAX / m->height)
         return false;
+    struct IsoWallCache *c = m->wallCache;
     int size = m->width * m->height;
     uint64_t key = UINT64_C(1469598103934665603);
     for (int i = 0; i < size; i++)
@@ -64,8 +65,19 @@ bool IsoWallPrepare(const IsoMap *m)
     {
         free(c->outside);
         free(c->queue);
-        c->outside = calloc((size_t)size, 1);
-        c->queue = malloc((size_t)size * sizeof(int));
+        c->outside = NULL;
+        c->queue = NULL;
+        c->size = 0;
+        unsigned char *outside = calloc((size_t)size, 1);
+        int *queue = malloc((size_t)size * sizeof(int));
+        if (!outside || !queue)
+        {
+            free(outside);
+            free(queue);
+            return false;
+        }
+        c->outside = outside;
+        c->queue = queue;
         c->size = size;
     }
     if (!c->outside || !c->queue)
@@ -212,6 +224,10 @@ static int ClipX(const WallVertex *in, int count, WallVertex *out, float edge, b
 }
 static void Quad(const IsoMapPiece *p, const Vector2 dst[4], const Vector2 src[4], Color tint)
 {
+    if (!p || !p->sheet || p->sheet->atlas.width <= 0 || p->sheet->atlas.height <= 0)
+        return;
+    float invW = 1.0f / (float)p->sheet->atlas.width;
+    float invH = 1.0f / (float)p->sheet->atlas.height;
     WallVertex a[12], b[12];
     Rectangle cell = SpriteSheetFrameRect(p->sheet, p->frame);
     for (int i = 0; i < 4; i++)
@@ -238,7 +254,7 @@ static void Quad(const IsoMapPiece *p, const Vector2 dst[4], const Vector2 src[4
         for (int j = 0; j < 3; j++)
         {
             WallVertex q = a[order[j]];
-            rlTexCoord2f(q.uv.x / p->sheet->atlas.width, q.uv.y / p->sheet->atlas.height);
+            rlTexCoord2f(q.uv.x * invW, q.uv.y * invH);
             rlVertex2f(roundf(p->ground.x) + q.p.x, roundf(p->ground.y) + q.p.y);
         }
     }
@@ -354,6 +370,10 @@ void IsoWallDraw(const IsoMapPiece *p, Color tint)
 static void Quad25D(const IsoMapPiece *p, const Vector2 dst[4], const Vector2 src[4], const Vector2 tileUV[4],
                     const float lift[4], Color tint)
 {
+    if (!p || !p->sheet || p->sheet->atlas.width <= 0 || p->sheet->atlas.height <= 0)
+        return;
+    float invW = 1.0f / (float)p->sheet->atlas.width;
+    float invH = 1.0f / (float)p->sheet->atlas.height;
     Rectangle cell = SpriteSheetFrameRect(p->sheet, p->frame);
     float gx = roundf(p->ground.x), gy = roundf(p->ground.y);
     rlSetTexture(p->sheet->atlas.id);
@@ -372,8 +392,8 @@ static void Quad25D(const IsoMapPiece *p, const Vector2 dst[4], const Vector2 sr
         for (int j = 0; j < 3; j++)
         {
             int k = order[j];
-            rlTexCoord2f((cell.x + p->sheet->meta.anchorX + src[k].x) / p->sheet->atlas.width,
-                         (cell.y + p->sheet->meta.anchorY + src[k].y) / p->sheet->atlas.height);
+            rlTexCoord2f((cell.x + p->sheet->meta.anchorX + src[k].x) * invW,
+                         (cell.y + p->sheet->meta.anchorY + src[k].y) * invH);
             rlVertex3f(gx + dst[k].x, gy + dst[k].y,
                        IsoDepthEyeZ(IsoDepthScalar((float)p->tile.x + tileUV[k].x, (float)p->tile.y + tileUV[k].y,
                                                    p->baseHeight + lift[k])));

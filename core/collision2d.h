@@ -35,7 +35,7 @@ typedef struct Collision2DWorld
     Collision2DLink *links;
     int *buckets;
     int capacity, bucketCount, linkCount, linkCapacity;
-    float cellSize;
+    float cellSize, invCellSize;
     uint32_t queryStamp;
     bool dirty;
 } Collision2DWorld;

@@ -3,7 +3,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 #include "iso_grid.h"
+#include <limits.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 
 /* Floor division and remainder by two, defined the same either side of zero, so a grid that runs
@@ -11,7 +13,8 @@
    int is left to the implementation by C99; this is not. */
 static int FloorHalf(int v)
 {
-    return v >= 0 ? v / 2 : -((-v + 1) / 2);
+    int64_t x = v;
+    return (int)(x >= 0 ? x / 2 : -((-x + 1) / 2));
 }
 static int Parity(int v)
 {
@@ -45,6 +48,8 @@ Vector2 IsoTileToScreen(IsoTile tile)
 }
 IsoHex IsoScreenToHex(Vector2 screen)
 {
+    if (!isfinite(screen.x) || !isfinite(screen.y))
+        return (IsoHex){0, 0};
     float v = screen.y / 12.0f;
     float u = (screen.x - 16.0f * v) / 32.0f;
     /* Cube rounding: round all three, then correct whichever moved furthest, so the result is
@@ -56,14 +61,21 @@ IsoHex IsoScreenToHex(Vector2 screen)
         ru = -rv - rw;
     else if (dv > dw)
         rv = -ru - rw;
+    if (!isfinite(ru) || !isfinite(rv) || fabsf(ru) >= 1073741824.0f || fabsf(rv) >= 1073741824.0f)
+        return (IsoHex){0, 0};
     return AxialToHex((int)ru, (int)rv);
 }
 IsoTile IsoScreenToTile(Vector2 screen)
 {
+    if (!isfinite(screen.x) || !isfinite(screen.y))
+        return (IsoTile){0, 0};
     /* The inverse of the tile basis [(-48,+12),(+32,+24)], whose determinant is -1536. */
-    float x = (32.0f * screen.y - 24.0f * screen.x) / 1536.0f;
-    float y = (12.0f * screen.x + 48.0f * screen.y) / 1536.0f;
-    return (IsoTile){(int)floorf(x), (int)floorf(y)};
+    float x = floorf((32.0f * screen.y - 24.0f * screen.x) / 1536.0f);
+    float y = floorf((12.0f * screen.x + 48.0f * screen.y) / 1536.0f);
+    if (!isfinite(x) || !isfinite(y) || x < -2147483648.0f || x >= 2147483648.0f ||
+        y < -2147483648.0f || y >= 2147483648.0f)
+        return (IsoTile){0, 0};
+    return (IsoTile){(int)x, (int)y};
 }
 
 /* Neighbours differ by parity of x, because the x axis zigzags: the same direction is a different
@@ -157,25 +169,29 @@ void IsoHexCellCorners(IsoHex hex, Vector2 out[6])
 static int DepthOrder(const void *lhs, const void *rhs)
 {
     const IsoDrawItem *a = lhs, *b = rhs;
-    Vector2 pa = IsoHexToScreen(a->hex), pb = IsoHexToScreen(b->hex);
+    int64_t halfA = FloorHalf(a->hex.x), halfB = FloorHalf(b->hex.x);
+    int64_t ya = halfA + a->hex.y, yb = halfB + b->hex.y;
     /* Screen y is depth here: of the six steps, the four that move toward or away from the viewer
        change it and the two level ones do not, so equal y really is equal depth rather than a
-       coincidence. x then hex break the remaining ties, only so that the result is the same every
-       time it is asked for. */
-    if (pa.y != pb.y)
-        return pa.y < pb.y ? -1 : 1;
-    if (pa.x != pb.x)
-        return pa.x < pb.x ? -1 : 1;
-    if (a->hex.x != b->hex.x)
-        return a->hex.x < b->hex.x ? -1 : 1;
+       coincidence. x then order and hex break the remaining ties deterministically. */
+    if (ya != yb)
+        return ya < yb ? -1 : 1;
+    int64_t xa = -2 * (int64_t)a->hex.x + ya, xb = -2 * (int64_t)b->hex.x + yb;
+    if (xa != xb)
+        return xa < xb ? -1 : 1;
+    bool aNan = isnan((double)a->order), bNan = isnan((double)b->order);
+    if (aNan != bNan)
+        return aNan ? 1 : -1;
+    if (!aNan && a->order != b->order)
+        return a->order < b->order ? -1 : 1;
     if (a->hex.y != b->hex.y)
         return a->hex.y < b->hex.y ? -1 : 1;
-    if (a->order != b->order)
-        return a->order < b->order ? -1 : 1;
+    if (a->hex.x != b->hex.x)
+        return a->hex.x < b->hex.x ? -1 : 1;
     return 0;
 }
 void IsoDepthSort(IsoDrawItem *items, int count)
 {
-    if (count > 1)
+    if (items && count > 1)
         qsort(items, (size_t)count, sizeof *items, DepthOrder);
 }

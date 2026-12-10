@@ -123,7 +123,8 @@ bool MBDeduplicateChunk(const float *verts, const float *norms, const float *uvs
     if (!out)
         return false;
     *out = (Mesh){0};
-    if (!verts || !norms || !uvs || tri_count == 0 || tri_count > (size_t)INT_MAX / 3u)
+    if (!verts || !norms || !uvs || tri_count == 0 || tri_count > (size_t)INT_MAX / 3u ||
+        tri_start > (size_t)UINT32_MAX / 3u)
         return false;
 
     size_t raw_count = tri_count * 3u;
@@ -182,6 +183,11 @@ bool MBDeduplicateChunk(const float *verts, const float *norms, const float *uvs
 
         if (found_id == UINT32_MAX)
         {
+            if (unique_count >= MB_MAX_U16_VERTS)
+            {
+                unique_count = MB_MAX_U16_VERTS + 1u;
+                break;
+            }
             uint32_t uid = (uint32_t)unique_count++;
             memcpy(u_verts + (size_t)uid * 3u, verts + src * 3u, 3u * sizeof(float));
             memcpy(u_norms + (size_t)uid * 3u, norms + src * 3u, 3u * sizeof(float));
@@ -296,12 +302,19 @@ bool MBModel(MB *m, Model *out)
         if (!MBMesh(m, &mesh))
             return false;
         *out = LoadModelFromMesh(mesh);
-        return out->meshCount > 0;
+        if (out->meshCount <= 0)
+        {
+            UnloadMesh(mesh);
+            *out = (Model){0};
+            return false;
+        }
+        return true;
     }
 
     size_t total_tris = m->count / 3u;
     size_t chunk_count = (total_tris + MB_MAX_CHUNK_TRIS - 1u) / MB_MAX_CHUNK_TRIS;
-    if (chunk_count > (size_t)INT_MAX)
+    if (chunk_count > (size_t)INT_MAX || chunk_count > (size_t)UINT_MAX / sizeof(Mesh) ||
+        chunk_count > (size_t)UINT_MAX / sizeof(int))
         return false;
 
     Mesh *meshes = (Mesh *)MemAlloc((unsigned int)(chunk_count * sizeof(Mesh)));

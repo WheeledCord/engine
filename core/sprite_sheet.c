@@ -138,7 +138,7 @@ static bool ParseMeta(const char *text, SpriteSheetMeta *out)
    atlas uses it too, so a .spr_c carries exactly the rects the text path would have found. */
 Rectangle *SpriteSheetOpaqueRects(Image image, const SpriteSheetMeta *m)
 {
-    if (image.width <= 0 || image.height <= 0)
+    if (!m || !SpriteSheetMetaValid(m) || image.width <= 0 || image.height <= 0)
         return NULL;
     /* The grid must fit the decoded buffer, checked in 64-bit: columns*cellWidth and rows*cellHeight
        each reach 10^10, and a wrapped 32-bit product would let the scan below read past the pixels. */
@@ -331,7 +331,7 @@ bool SpriteSheetSaveCompiled(const char *path, const SpriteSheet *sheet, Image a
         return false;
     const SpriteSheetMeta *m = &sheet->meta;
     if (!atlasImage.data || atlasImage.width <= 0 || atlasImage.height <= 0 ||
-        atlasImage.format >= PIXELFORMAT_COMPRESSED_DXT1_RGB)
+        atlasImage.format <= 0 || atlasImage.format >= PIXELFORMAT_COMPRESSED_DXT1_RGB)
         return false; /* ImageFormat cannot decompress; refuse instead of writing wrong bytes */
     /* Every frame rect is validated against the pixel buffer, so the grid must fit the atlas. */
     uint64_t gridW = (uint64_t)m->columns * (uint64_t)m->cellWidth;
@@ -344,8 +344,10 @@ bool SpriteSheetSaveCompiled(const char *path, const SpriteSheet *sheet, Image a
     {
         /* ImageFormat frees the buffer it converts, so convert a deep copy: atlasImage stays
            intact for its owner and the temporary is released with UnloadImage below. */
-        size_t bytes =
-            (size_t)GetPixelDataSize(atlasImage.width, atlasImage.height, atlasImage.format);
+        int rawBytes = GetPixelDataSize(atlasImage.width, atlasImage.height, atlasImage.format);
+        if (rawBytes <= 0)
+            return false;
+        size_t bytes = (size_t)rawBytes;
         rgba.data = malloc(bytes);
         if (!rgba.data)
             return false;
@@ -518,9 +520,15 @@ void SpriteSheetDraw(const SpriteSheet *sheet, int frame, SpritePresentation p)
 void SpriteAnimDraw(const SpriteAnim *anim, SpritePresentation p) { if(anim && anim->sheet) SpriteSheetDraw(anim->sheet, SpriteAnimFrame(anim), p); }
 int SpriteDrawItemCompare(const void *left, const void *right)
 {
-    const SpriteDrawItem *a=left,*b=right;
-    if(a->presentation.layer != b->presentation.layer) return a->presentation.layer < b->presentation.layer ? -1 : 1;
-    if(a->presentation.order != b->presentation.order) return a->presentation.order < b->presentation.order ? -1 : 1;
+    const SpriteDrawItem *a = left, *b = right;
+    if (a->presentation.layer != b->presentation.layer)
+        return a->presentation.layer < b->presentation.layer ? -1 : 1;
+    bool aNan = isnan(a->presentation.order);
+    bool bNan = isnan(b->presentation.order);
+    if (aNan != bNan)
+        return aNan ? 1 : -1;
+    if (!aNan && a->presentation.order != b->presentation.order)
+        return a->presentation.order < b->presentation.order ? -1 : 1;
     return a->sequence == b->sequence ? 0 : (a->sequence < b->sequence ? -1 : 1);
 }
 bool SpriteSheetWriteMeta(const char *sheetPath, const SpriteSheetMeta *meta)

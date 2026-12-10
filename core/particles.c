@@ -37,14 +37,13 @@ static float CoreParticleNoise3D(float x, float y, float z)
     u = u * u * (3 - 2 * u);
     v = v * v * (3 - 2 * v);
     w = w * w * (3 - 2 * w);
-    return CoreParticleNoiseHash(xi, yi, zi) * (1 - u) * (1 - v) * (1 - w) +
-           CoreParticleNoiseHash(xi, yi, zi + 1) * (1 - u) * (1 - v) * w +
-           CoreParticleNoiseHash(xi, yi + 1, zi) * (1 - u) * v * (1 - w) +
-           CoreParticleNoiseHash(xi, yi + 1, zi + 1) * (1 - u) * v * w +
-           CoreParticleNoiseHash(xi + 1, yi, zi) * u * (1 - v) * (1 - w) +
-           CoreParticleNoiseHash(xi + 1, yi, zi + 1) * u * (1 - v) * w +
-           CoreParticleNoiseHash(xi + 1, yi + 1, zi) * u * v * (1 - w) +
-           CoreParticleNoiseHash(xi + 1, yi + 1, zi + 1) * u * v * w;
+    float c00 = Lerp(CoreParticleNoiseHash(xi, yi, zi), CoreParticleNoiseHash(xi + 1, yi, zi), u);
+    float c10 = Lerp(CoreParticleNoiseHash(xi, yi + 1, zi), CoreParticleNoiseHash(xi + 1, yi + 1, zi), u);
+    float c01 = Lerp(CoreParticleNoiseHash(xi, yi, zi + 1), CoreParticleNoiseHash(xi + 1, yi, zi + 1), u);
+    float c11 = Lerp(CoreParticleNoiseHash(xi, yi + 1, zi + 1), CoreParticleNoiseHash(xi + 1, yi + 1, zi + 1), u);
+    float c0 = Lerp(c00, c10, v);
+    float c1 = Lerp(c01, c11, v);
+    return Lerp(c0, c1, w);
 }
 // curl of psi = (N(x,y,z), N(x,y+31.4,z), N(x,y,z+57.1)) -- 12 noise samples.
 static Vector3 CoreParticleCurlNoise(Vector3 p, float time)
@@ -67,15 +66,16 @@ static Vector3 CoreParticleCurlNoise(Vector3 p, float time)
 
 bool CoreParticlesInit(CoreParticles *pool, int capacity)
 {
-    if (!pool || capacity <= 0)
+    if (!pool)
+        return false;
+    *pool = (CoreParticles){0};
+    if (capacity <= 0)
         return false;
     CoreParticle *items = calloc((size_t)capacity, sizeof(CoreParticle));
     if (!items)
         return false;
     pool->items = items;
-    pool->count = 0;
     pool->capacity = capacity;
-    pool->clock = 0.0f;
     return true;
 }
 
@@ -107,7 +107,7 @@ void CoreParticlesUpdate(CoreParticles *pool, float dt, CoreParticleStepFn step,
     {
         CoreParticle *p = &pool->items[i];
         p->age += dt;
-        if (p->age >= p->life)
+        if (!(p->age < p->life))
         {
             pool->items[i] = pool->items[--pool->count];
             continue;
@@ -160,17 +160,29 @@ static void CoreParticleDrawOne(const CoreParticle *p, Camera camera, CorePartic
 
 void CoreParticlesDraw(const CoreParticles *pool, Camera camera, CoreParticleLookFn look, void *user)
 {
-    if (!pool)
+    if (!pool || pool->count <= 0 || !pool->items)
         return;
     rlDrawRenderBatchActive(); // flush prior geometry under the old depth state before masking writes
     rlDisableDepthMask(); // depth-test, don't depth-write: particles don't occlude each other
+    bool hasAdditive = false;
     BeginBlendMode(BLEND_ALPHA);
     for (int i = 0; i < pool->count; i++)
-        CoreParticleDrawOne(&pool->items[i], camera, look, user, CORE_PARTICLE_ALPHA);
+    {
+        const CoreParticle *p = &pool->items[i];
+        if (p->blend == CORE_PARTICLE_ADDITIVE)
+        {
+            hasAdditive = true;
+            continue;
+        }
+        CoreParticleDrawOne(p, camera, look, user, CORE_PARTICLE_ALPHA);
+    }
     EndBlendMode();
-    BeginBlendMode(BLEND_ADDITIVE);
-    for (int i = 0; i < pool->count; i++)
-        CoreParticleDrawOne(&pool->items[i], camera, look, user, CORE_PARTICLE_ADDITIVE);
-    EndBlendMode();
+    if (hasAdditive)
+    {
+        BeginBlendMode(BLEND_ADDITIVE);
+        for (int i = 0; i < pool->count; i++)
+            CoreParticleDrawOne(&pool->items[i], camera, look, user, CORE_PARTICLE_ADDITIVE);
+        EndBlendMode();
+    }
     rlEnableDepthMask();
 }

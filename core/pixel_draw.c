@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "pixel_draw.h"
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 static bool Valid(Vector2 a, Vector2 b)
 {
@@ -59,39 +61,72 @@ bool CoreDrawPixelPath(const Vector2 *points, size_t count, bool closed, Color c
    buffer, so the band thresholds land on the same pixels. */
 bool PixelDitherDensity(const unsigned char *density, unsigned char *ink, int width, int height)
 {
-    if (!density || !ink || width<1 || height<1) return false;
+    if (!density || !ink || width < 1 || height < 1)
+        return false;
     /* Widen before adding the halo: width+2 in int would overflow for width > INT_MAX-2. */
-    float *err=calloc(((size_t)width+2)*((size_t)height+2),sizeof *err);
-    if (!err) return false;
-#define ERR(x, y) err[(size_t)(y)*((size_t)width+2)+(size_t)(x)]
-    for (int y=0;y<height;y++)
-        for (int x=0;x<width;x++)
+    if ((size_t)width > SIZE_MAX / (size_t)height ||
+        (size_t)width > SIZE_MAX / 2u / sizeof(float) - 2u)
+        return false;
+    float density_lut[256];
+    unsigned char mode_lut[256];
+    float ny = 128.0f / 255.0f * 2.0f - 1.0f;
+    for (int d = 0; d < 256; d++)
+    {
+        float z = d == 0 ? 0.0f : d == 255 ? -1.0f : -(.25f + .5f * (float)d / 255.0f);
+        float nx = (unsigned char)roundf((sqrtf(fmaxf(0.0f, 1.0f - z * z)) * .5f + .5f) * 255.0f) / 255.0f * 2.0f - 1.0f;
+        float nz = (unsigned char)roundf((z * .5f + .5f) * 255.0f) / 255.0f * 2.0f - 1.0f;
+        float length = sqrtf(nx * nx + ny * ny + nz * nz);
+        float dotL = length != 0.0f ? nz * (1.0f / length) : nz;
+        if (-dotL >= .75f)
         {
-            size_t i=(size_t)y*(size_t)width+(size_t)x;
-            float z=density[i]==0?0:density[i]==255?-1:-(.25f+.5f*density[i]/255.0f);
-            float nx=(unsigned char)roundf((sqrtf(fmaxf(0,1-z*z))*.5f+.5f)*255)/255.0f*2-1;
-            float ny=128/255.0f*2-1;
-            float nz=(unsigned char)roundf((z*.5f+.5f)*255)/255.0f*2-1;
-            float length=sqrtf(nx*nx+ny*ny+nz*nz);
-            float dotL=length!=0?nz*(1.0f/length):nz; /* dot(N,(0,0,1)) after normalising */
-            bool black=-dotL>=.75f;                  /* hard shadow: flat black, no error carried */
-            if (!black && -dotL>=.25f)
-            {
-                float v=(-dotL-.25f)/(.75f-.25f);
-                v=v<0?0:(v>1?1:v);
-                float old=v+ERR(x+1,y+1);
-                int q=old>=.5f?1:0;
-                float e=old-(float)q;
-                ERR(x+2,y+1)+=e*7.0f/16.0f;
-                ERR(x,y+2)+=e*3.0f/16.0f;
-                ERR(x+1,y+2)+=e*5.0f/16.0f;
-                ERR(x+2,y+2)+=e*1.0f/16.0f;
-                black=q==1;
-            }
-            /* Endpoints must stay exact even after normal-buffer quantization. */
-            ink[i]=density[i]==255||(density[i]>0&&black)?255:0;
+            mode_lut[d] = d > 0 ? 2u : 0u;
+            density_lut[d] = 0.0f;
         }
-#undef ERR
-    free(err);
+        else if (-dotL >= .25f)
+        {
+            float v = (-dotL - .25f) / (.75f - .25f);
+            density_lut[d] = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+            mode_lut[d] = d > 0 ? 1u : 0u;
+        }
+        else
+        {
+            mode_lut[d] = d == 255 ? 2u : 0u;
+            density_lut[d] = 0.0f;
+        }
+    }
+    size_t stride = (size_t)width + 2u;
+    float *rows = calloc(2u * stride, sizeof *rows);
+    if (!rows)
+        return false;
+    float *cur = rows;
+    float *nxt = rows + stride;
+    for (int y = 0; y < height; y++)
+    {
+        size_t rowBase = (size_t)y * (size_t)width;
+        for (int x = 0; x < width; x++)
+        {
+            size_t i = rowBase + (size_t)x;
+            unsigned char d = density[i];
+            unsigned char mode = mode_lut[d];
+            if (mode == 1u)
+            {
+                float old = density_lut[d] + cur[x + 1];
+                int q = old >= .5f ? 1 : 0;
+                float e = old - (float)q;
+                cur[x + 2] += e * (7.0f / 16.0f);
+                nxt[x] += e * (3.0f / 16.0f);
+                nxt[x + 1] += e * (5.0f / 16.0f);
+                nxt[x + 2] += e * (1.0f / 16.0f);
+                ink[i] = q ? 255u : 0u;
+            }
+            else
+                ink[i] = mode == 2u ? 255u : 0u;
+        }
+        float *tmp = cur;
+        cur = nxt;
+        nxt = tmp;
+        memset(nxt, 0, stride * sizeof *nxt);
+    }
+    free(rows);
     return true;
 }

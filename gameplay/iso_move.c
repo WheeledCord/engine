@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 #include "iso_move.h"
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -256,16 +257,21 @@ bool IsoMoverGoTo(IsoMover *mover, IsoPathfinder *finder, IsoHex target, IsoBloc
 }
 void IsoMoverTruncate(IsoMover *mover, int maxSteps)
 {
-    if (maxSteps < 0 || !IsoMoverMoving(mover))
+    if (!mover || maxSteps < 0 || !IsoMoverMoving(mover))
         return;
-    if (mover->path.count - 1 > maxSteps)
-        mover->path.count = maxSteps + 1;
-    if (mover->path.count < 2)
+    int minSteps = mover->progress > 0.0f ? 1 : 0;
+    int keep = maxSteps < minSteps ? minSteps : maxSteps;
+    if (keep < mover->path.count - mover->step)
+        mover->path.count = mover->step + keep;
+    if (mover->path.count < 2 || mover->step >= mover->path.count)
         IsoMoverStop(mover);
+    else if (mover->step < 0)
+        mover->step = 0;
 }
 void IsoMoverUpdate(IsoMover *mover, float dt)
 {
-    if (!IsoMoverMoving(mover) || dt <= 0)
+    if (!mover || !IsoMoverMoving(mover) || !isfinite(dt) || dt <= 0.0f ||
+        !isfinite(mover->hexesPerSecond) || mover->hexesPerSecond <= 0.0f)
         return;
     mover->progress += mover->hexesPerSecond * dt;
     while (mover->progress >= 1.0f)

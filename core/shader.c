@@ -47,13 +47,31 @@ static char *Expand(const char *path, int depth)
         char *piece = NULL;
         bool freePiece = false;
         char quoted[512];
-        /* Anchor the directive to this line: sscanf's leading space would skip newlines and let
-           a blank line borrow the next line's #include, expanding it twice. */
+        /* Anchor the directive to this line and never scan past its newline for a closing quote. */
         char *kw = cursor;
         while (*kw == ' ' || *kw == '\t')
             kw++;
-        if (strncmp(kw, "#include", 8) == 0 &&
-            sscanf(kw, "#include \"%511[^\"]\"", quoted) == 1)
+        bool isInclude = false;
+        if (strncmp(kw, "#include", 8) == 0 && (kw[8] == ' ' || kw[8] == '\t'))
+        {
+            const char *lineEnd = end ? end : cursor + length;
+            const char *q = kw + 8;
+            while (q < lineEnd && (*q == ' ' || *q == '\t'))
+                q++;
+            if (q < lineEnd && *q == '"')
+            {
+                const char *start = q + 1;
+                const char *close = memchr(start, '"', (size_t)(lineEnd - start));
+                if (close && (size_t)(close - start) < sizeof quoted)
+                {
+                    size_t qlen = (size_t)(close - start);
+                    memcpy(quoted, start, qlen);
+                    quoted[qlen] = 0;
+                    isInclude = true;
+                }
+            }
+        }
+        if (isInclude)
         {
             char *inner = Expand(quoted, depth + 1);
             if (!inner)

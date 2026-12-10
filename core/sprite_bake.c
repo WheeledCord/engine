@@ -9,7 +9,9 @@
 #include "world_draw.h"
 #include "raymath.h"
 #include "rlgl.h"
+#include <limits.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -35,7 +37,11 @@ SpriteLight SpriteLightScenery(void)
 }
 bool SpriteLightValid(const SpriteLight *light, bool castsShadow)
 {
-    if (!light || light->shadowHard <= light->shadowSoft || light->highlightHard <= light->highlightSoft)
+    if (!light ||
+        !isfinite(light->direction.x) || !isfinite(light->direction.y) || !isfinite(light->direction.z) ||
+        !isfinite(light->shadowSoft) || !isfinite(light->shadowHard) ||
+        !isfinite(light->highlightSoft) || !isfinite(light->highlightHard) ||
+        light->shadowHard <= light->shadowSoft || light->highlightHard <= light->highlightSoft)
         return false;
     if (Vector3Length(light->direction) < 1e-4f)
         return false;
@@ -48,10 +54,14 @@ bool SpriteLightValid(const SpriteLight *light, bool castsShadow)
 static void DitherFrame(Color *color, const Color *normal, int w, int h, Vector3 light, float shadowSoft,
                         float shadowHard, float highlightSoft, float highlightHard)
 {
-    float *err = calloc((size_t)(w + 2) * (size_t)(h + 2), sizeof(float));
+    if (w <= 0 || h <= 0 || (size_t)w + 2u > SIZE_MAX / ((size_t)h + 2u) / sizeof(float))
+        return;
+    float *err = calloc(((size_t)w + 2u) * ((size_t)h + 2u), sizeof(float));
     if (!err)
         return;
-#define ERR(x, y) err[(size_t)(y) * (size_t)(w + 2) + (size_t)(x)]
+    bool canSoftShadow = isfinite(shadowHard - shadowSoft) && shadowHard > shadowSoft;
+    bool canSoftBright = isfinite(highlightHard - highlightSoft) && highlightHard > highlightSoft;
+#define ERR(x, y) err[(size_t)(y) * ((size_t)w + 2u) + (size_t)(x)]
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++)
         {
@@ -63,8 +73,8 @@ static void DitherFrame(Color *color, const Color *normal, int w, int h, Vector3
             n = Vector3Normalize(n);
             float dotL = Vector3DotProduct(n, light);
             bool hardShadow = -dotL >= shadowHard, hardBright = dotL >= highlightHard;
-            bool softShadow = -dotL >= shadowSoft && !hardShadow;
-            bool softBright = dotL >= highlightSoft && !hardBright;
+            bool softShadow = canSoftShadow && -dotL >= shadowSoft && !hardShadow;
+            bool softBright = canSoftBright && dotL >= highlightSoft && !hardBright;
             unsigned char a = color[idx].a;
             if (hardShadow)
             {
@@ -98,10 +108,13 @@ static void DitherFrame(Color *color, const Color *normal, int w, int h, Vector3
 static void DitherGround(Color *color, const Color *normal, const Color *heights, int w, int h, float shade,
                          float groundHeight)
 {
-    float *err = calloc((size_t)(w + 2) * (size_t)(h + 2), sizeof(float));
+    if (w <= 0 || h <= 0 || !isfinite(groundHeight) || groundHeight <= 0.0f ||
+        (size_t)w + 2u > SIZE_MAX / ((size_t)h + 2u) / sizeof(float))
+        return;
+    float *err = calloc(((size_t)w + 2u) * ((size_t)h + 2u), sizeof(float));
     if (!err)
         return;
-#define ERR(x, y) err[(size_t)(y) * (size_t)(w + 2) + (size_t)(x)]
+#define ERR(x, y) err[(size_t)(y) * ((size_t)w + 2u) + (size_t)(x)]
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++)
         {
@@ -144,6 +157,9 @@ bool SpriteDitherDensity(const unsigned char *density, unsigned char *ink, int w
 Matrix SpriteGroundProjection(Vector3 light, float height)
 {
     Matrix m = MatrixIdentity();
+    if (!isfinite(light.x) || !isfinite(light.y) || !isfinite(light.z) ||
+        !isfinite(height) || fabsf(light.y) <= 1e-6f)
+        return m;
     m.m4 = -light.x / light.y;
     m.m5 = 0.00001f; /* keep the normal matrix invertible; sub-pixel at any supported bake size */
     m.m6 = -light.z / light.y;
@@ -183,10 +199,19 @@ static bool LoadVariant(SpriteRenderer *r, int skinned)
     for (int pass = 0; pass < 3; pass++)
         if (!FrameUniformsAdd(&r->uniforms, r->shaders[skinned][pass]))
         {
-            /* Unload the whole variant, not just the failing pass: the programs already loaded for
-               the earlier passes would otherwise leak, and r->loaded stays false so the next attempt
-               would load fresh programs into the same slots on top of them. */
+            /* Unload the whole variant and free r->uniforms so no deleted shader IDs remain. */
             CoreUnloadShaders(r->shaders[skinned], 3);
+            for (int v = 0; v < 2; v++)
+                if (r->loaded[v])
+                {
+                    CoreUnloadShaders(r->shaders[v], 3);
+                    r->loaded[v] = false;
+                }
+            if (r->uniformsReady)
+            {
+                FrameUniformsFree(&r->uniforms);
+                r->uniformsReady = false;
+            }
             return false;
         }
     r->loaded[skinned] = true;
@@ -208,7 +233,12 @@ bool SpriteRendererInit(SpriteRenderer *r)
         return false;
     r->uniformsReady = true;
     /* Static shaders are what every prop needs; skinned ones load the first time a rig is drawn. */
-    return LoadVariant(r, 0);
+    if (!LoadVariant(r, 0))
+    {
+        SpriteRendererFree(r);
+        return false;
+    }
+    return true;
 }
 
 void SpriteRendererFree(SpriteRenderer *r)
@@ -340,18 +370,38 @@ static int Channel(Color c, int k)
 {
     return k == 0 ? c.r : k == 1 ? c.g : c.b;
 }
-static int SortChannel;
-static int ByChannel(const void *a, const void *b)
+static int ByChannelR(const void *a, const void *b)
 {
     Color x = *(const Color *)a, y = *(const Color *)b;
-    int difference = Channel(x, SortChannel) - Channel(y, SortChannel);
-    if (difference)
-        return difference;
     if (x.r != y.r)
         return (int)x.r - y.r;
     if (x.g != y.g)
         return (int)x.g - y.g;
-    return (int)x.b - y.b;
+    if (x.b != y.b)
+        return (int)x.b - y.b;
+    return (int)x.a - y.a;
+}
+static int ByChannelG(const void *a, const void *b)
+{
+    Color x = *(const Color *)a, y = *(const Color *)b;
+    if (x.g != y.g)
+        return (int)x.g - y.g;
+    if (x.r != y.r)
+        return (int)x.r - y.r;
+    if (x.b != y.b)
+        return (int)x.b - y.b;
+    return (int)x.a - y.a;
+}
+static int ByChannelB(const void *a, const void *b)
+{
+    Color x = *(const Color *)a, y = *(const Color *)b;
+    if (x.b != y.b)
+        return (int)x.b - y.b;
+    if (x.r != y.r)
+        return (int)x.r - y.r;
+    if (x.g != y.g)
+        return (int)x.g - y.g;
+    return (int)x.a - y.a;
 }
 static long PaletteDistance(Color a, Color b)
 {
@@ -427,8 +477,9 @@ void SpriteReducePalette(Color *texels, int count, int colours)
         if (widest < 0)
             break;
         Box *box = &boxes[widest];
-        SortChannel = widestChannel;
-        qsort(sorted + box->from, (size_t)(box->to - box->from), sizeof *sorted, ByChannel);
+        typedef int (*ChannelCmp)(const void *, const void *);
+        static const ChannelCmp cmps[3] = {ByChannelR, ByChannelG, ByChannelB};
+        qsort(sorted + box->from, (size_t)(box->to - box->from), sizeof *sorted, cmps[widestChannel]);
         int middle = (box->from + box->to) / 2;
         boxes[boxCount++] = (Box){middle, box->to};
         box->to = middle;
@@ -484,10 +535,39 @@ static void BoxPass(Color *out, const Color *in, int w, int h, int radius, bool 
                           (unsigned char)(sum[3] / n)};
         }
 }
-static int ByValue(const void *a, const void *b)
+#define PIX_SORT(a, b)                                                                                     \
+    do                                                                                                     \
+    {                                                                                                      \
+        unsigned char lo = (a) < (b) ? (a) : (b);                                                          \
+        unsigned char hi = (a) < (b) ? (b) : (a);                                                          \
+        (a) = lo;                                                                                          \
+        (b) = hi;                                                                                          \
+    } while (0)
+
+static inline unsigned char Median9(unsigned char p[9])
 {
-    return *(const unsigned char *)a - *(const unsigned char *)b;
+    PIX_SORT(p[1], p[2]);
+    PIX_SORT(p[4], p[5]);
+    PIX_SORT(p[7], p[8]);
+    PIX_SORT(p[0], p[1]);
+    PIX_SORT(p[3], p[4]);
+    PIX_SORT(p[6], p[7]);
+    PIX_SORT(p[1], p[2]);
+    PIX_SORT(p[4], p[5]);
+    PIX_SORT(p[7], p[8]);
+    PIX_SORT(p[0], p[3]);
+    PIX_SORT(p[5], p[8]);
+    PIX_SORT(p[4], p[7]);
+    PIX_SORT(p[3], p[6]);
+    PIX_SORT(p[1], p[4]);
+    PIX_SORT(p[2], p[5]);
+    PIX_SORT(p[4], p[7]);
+    PIX_SORT(p[4], p[2]);
+    PIX_SORT(p[6], p[4]);
+    PIX_SORT(p[4], p[2]);
+    return p[4];
 }
+
 /* The median of each 3x3 neighbourhood, channel by channel: speckle goes, edges stay. */
 static void MedianPass(Color *out, const Color *in, int w, int h)
 {
@@ -502,18 +582,20 @@ static void MedianPass(Color *out, const Color *in, int w, int h)
                     Color c = in[((y + dy + h) % h) * w + (x + dx + w) % w];
                     r[n] = c.r, g[n] = c.g, b[n] = c.b;
                 }
-            qsort(r, 9, 1, ByValue);
-            qsort(g, 9, 1, ByValue);
-            qsort(b, 9, 1, ByValue);
-            out[y * w + x] = (Color){r[4], g[4], b[4], in[y * w + x].a};
+            out[y * w + x] = (Color){Median9(r), Median9(g), Median9(b), in[y * w + x].a};
         }
 }
 
 void SpriteFilterImage(Image *image, const SpriteTextureFilter *f)
 {
-    if (!image || !image->data || !SpriteTextureFilterActive(f))
+    if (!image || !image->data || image->width <= 0 || image->height <= 0 ||
+        (size_t)image->width > (size_t)INT_MAX / (size_t)image->height ||
+        !SpriteTextureFilterActive(f))
         return;
     ImageFormat(image, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+    if (!image->data || image->width <= 0 || image->height <= 0 ||
+        (size_t)image->width > (size_t)INT_MAX / (size_t)image->height)
+        return;
     int w = image->width, h = image->height, count = w * h;
     Color *pixels = image->data, *scratch = malloc((size_t)count * sizeof *scratch);
     if (!scratch)
@@ -523,7 +605,7 @@ void SpriteFilterImage(Image *image, const SpriteTextureFilter *f)
         MedianPass(scratch, pixels, w, h);
         memcpy(pixels, scratch, (size_t)count * sizeof *pixels);
     }
-    int radius = (int)lroundf(f->blur);
+    int radius = isfinite(f->blur) ? (int)lroundf(f->blur) : 0;
     for (int pass = 0; radius > 0 && pass < 2; pass++) /* two box passes: close enough to a gaussian */
     {
         BoxPass(scratch, pixels, w, h, radius, false);

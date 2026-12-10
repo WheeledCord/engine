@@ -6,6 +6,8 @@
 #include <string.h>
 void EngineInputAccumulate(EngineInput *p, const EngineInput *f)
 {
+    if (!p || !f)
+        return;
     for (int i = 0; i < CORE_KEY_COUNT; i++)
     {
         p->down[i] = f->down[i];
@@ -22,11 +24,20 @@ void EngineInputAccumulate(EngineInput *p, const EngineInput *f)
     p->mouseDelta.x += f->mouseDelta.x;
     p->mouseDelta.y += f->mouseDelta.y;
     p->wheel += f->wheel;
-    for (int i = 0; i < f->textCount && p->textCount < CORE_TEXT_INPUT_COUNT; i++)
+    int textCount = f->textCount;
+    if (textCount < 0)
+        textCount = 0;
+    else if (textCount > CORE_TEXT_INPUT_COUNT)
+        textCount = CORE_TEXT_INPUT_COUNT;
+    if (p->textCount < 0)
+        p->textCount = 0;
+    for (int i = 0; i < textCount && p->textCount < CORE_TEXT_INPUT_COUNT; i++)
         p->text[p->textCount++] = f->text[i];
 }
 void EngineInputDrain(EngineInput *p)
 {
+    if (!p)
+        return;
     memset(p->pressed, 0, sizeof p->pressed);
     memset(p->released, 0, sizeof p->released);
     memset(p->mousePressed, 0, sizeof p->mousePressed);

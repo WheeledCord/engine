@@ -12,7 +12,7 @@ bool CoreTimerUpdate(CoreTimer *timer, float dt)
        countdown backwards; a non-finite or non-positive wait makes the period meaningless (NaN
        comparisons fire forever, +Inf never fires, zero/negative fire every step). Refuse all of
        them without touching the timer. */
-    if (!isfinite(dt) || dt < 0.0f || !isfinite(timer->wait) || timer->wait <= 0.0f)
+    if (!isfinite(dt) || dt <= 0.0f || !isfinite(timer->wait) || timer->wait <= 0.0f)
         return false;
     /* A poisoned countdown restarts from a full period rather than spreading NaN. */
     if (!isfinite(timer->left))
@@ -31,7 +31,11 @@ bool CoreTimerUpdate(CoreTimer *timer, float dt)
            firing once per frame until the backlog is paid off: fmodf folds any dt/wait ratio
            (even 1e12/1e-6) into a single remainder inside the next period. */
         float rem = fmodf(-timer->left, timer->wait);
+        if (!isfinite(rem) || rem < 0.0f)
+            rem = 0.0f;
         timer->left = timer->wait - rem;
+        if (!(timer->left > 0.0f) || !isfinite(timer->left))
+            timer->left = timer->wait;
     }
     return true;
 }

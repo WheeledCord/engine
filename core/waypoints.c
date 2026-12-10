@@ -4,6 +4,7 @@
 #include "waypoints.h"
 
 #include "raymath.h"
+#include <math.h>
 
 void CoreWaypointsClear(CoreWaypoints *w)
 {
@@ -14,7 +15,8 @@ void CoreWaypointsClear(CoreWaypoints *w)
 
 int CoreWaypointsAdd(CoreWaypoints *w, Vector3 position)
 {
-    if (!w || w->count >= CORE_WAYPOINTS_MAX)
+    if (!w || w->count < 0 || w->count >= CORE_WAYPOINTS_MAX ||
+        !isfinite(position.x) || !isfinite(position.y) || !isfinite(position.z))
         return -1;
     int i = w->count++;
     w->position[i] = position;
@@ -25,7 +27,8 @@ int CoreWaypointsAdd(CoreWaypoints *w, Vector3 position)
 
 bool CoreWaypointsLink(CoreWaypoints *w, int a, int b)
 {
-    if (!w || a < 0 || a >= w->count || b < 0 || b >= w->count || a == b)
+    if (!w || w->count < 0 || w->count > CORE_WAYPOINTS_MAX ||
+        a < 0 || a >= w->count || b < 0 || b >= w->count || a == b)
         return false;
     int freeA = -1, freeB = -1;
     for (int k = 0; k < CORE_WAYPOINT_LINKS; k++)
@@ -47,14 +50,15 @@ bool CoreWaypointsLink(CoreWaypoints *w, int a, int b)
 
 int CoreWaypointsNearest(const CoreWaypoints *w, Vector3 at)
 {
-    if (!w || w->count == 0)
+    if (!w || w->count <= 0 || w->count > CORE_WAYPOINTS_MAX ||
+        !isfinite(at.x) || !isfinite(at.y) || !isfinite(at.z))
         return -1;
     int best = -1;
     float bestD = 0.0f;
     for (int i = 0; i < w->count; i++)
     {
         float d = Vector3DistanceSqr(w->position[i], at);
-        if (best < 0 || d < bestD)
+        if (isfinite(d) && (best < 0 || d < bestD))
         {
             best = i;
             bestD = d;
@@ -95,14 +99,15 @@ static bool Solve(const CoreWaypoints *w, int from, int to, int prev[CORE_WAYPOI
         for (int k = 0; k < CORE_WAYPOINT_LINKS; k++)
         {
             int e = w->links[best][k];
-            if (e < 0 || closed[e])
+            if (e < 0 || e >= w->count || closed[e])
                 continue;
             float tentative = g[best] + Vector3Distance(w->position[best], w->position[e]);
-            if (open[e] && tentative >= g[e])
+            float est = tentative + Vector3Distance(w->position[e], w->position[to]);
+            if (!isfinite(est) || (open[e] && tentative >= g[e]))
                 continue; // no better than the path already known
             prev[e] = best;
             g[e] = tentative;
-            f[e] = tentative + Vector3Distance(w->position[e], w->position[to]);
+            f[e] = est;
             open[e] = true;
         }
     }
@@ -110,7 +115,8 @@ static bool Solve(const CoreWaypoints *w, int from, int to, int prev[CORE_WAYPOI
 
 int CoreWaypointsNextHop(const CoreWaypoints *w, int from, int to)
 {
-    if (!w || from < 0 || from >= w->count || to < 0 || to >= w->count)
+    if (!w || w->count <= 0 || w->count > CORE_WAYPOINTS_MAX ||
+        from < 0 || from >= w->count || to < 0 || to >= w->count)
         return -1;
     if (from == to)
         return from;
@@ -118,14 +124,17 @@ int CoreWaypointsNextHop(const CoreWaypoints *w, int from, int to)
     if (!Solve(w, from, to, prev))
         return -1;
     int c = to;
-    while (prev[c] != from)
+    for (int steps = 0; steps < w->count && c >= 0 && c < w->count && prev[c] != from; steps++)
         c = prev[c];
+    if (c < 0 || c >= w->count || prev[c] != from)
+        return -1;
     return c;
 }
 
 int CoreWaypointsPath(const CoreWaypoints *w, int from, int to, int *out, int capacity)
 {
-    if (!w || !out || capacity <= 0 || from < 0 || from >= w->count || to < 0 || to >= w->count)
+    if (!w || !out || capacity <= 0 || w->count <= 0 || w->count > CORE_WAYPOINTS_MAX ||
+        from < 0 || from >= w->count || to < 0 || to >= w->count)
         return 0;
     if (from == to)
     {
@@ -136,11 +145,17 @@ int CoreWaypointsPath(const CoreWaypoints *w, int from, int to, int *out, int ca
     if (!Solve(w, from, to, prev))
         return 0;
     int count = 1;
-    for (int c = to; c != from; c = prev[c])
-        count++;
-    if (count > capacity)
-        return 0;
     int c = to;
+    for (int steps = 0; steps < w->count && c != from; steps++)
+    {
+        c = prev[c];
+        if (c < 0 || c >= w->count)
+            return 0;
+        count++;
+    }
+    if (c != from || count > capacity)
+        return 0;
+    c = to;
     for (int i = count - 1; i >= 0; i--)
     {
         out[i] = c;

@@ -4,6 +4,8 @@
 
 #include "fps_camera.h"
 #include "raymath.h"
+#include <limits.h>
+#include <math.h>
 FpsCameraConfig FpsCameraDefaults(void)
 {
     return (FpsCameraConfig){.sensitivity = 0.0026f,
@@ -42,11 +44,18 @@ static Vector3 Forward(float yaw, float pitch)
 {
     return (Vector3){cosf(pitch) * sinf(yaw), sinf(pitch), cosf(pitch) * cosf(yaw)};
 }
+static Vector3 SafeRight(Vector3 f, float yaw)
+{
+    Vector3 right = Vector3CrossProduct(f, (Vector3){0, 1, 0});
+    if (Vector3LengthSqr(right) < 1e-12f)
+        return (Vector3){cosf(yaw), 0.0f, -sinf(yaw)};
+    return Vector3Normalize(right);
+}
 // The view from where the body is, bobbed and breathing by the gait the last step left.
 static void BuildView(FpsCamera *s, const FpsCameraConfig *c)
 {
     Vector3 f = Forward(s->yaw, s->pitch), flat = Forward(s->yaw, 0),
-            right = Vector3Normalize(Vector3CrossProduct(f, (Vector3){0, 1, 0}));
+            right = SafeRight(f, s->yaw);
     float amp = s->bobAmp, wave = sinf(2 * s->phase);
     float y = c->bobVertical * amp * (-0.5f * cosf(2 * s->phase) + 0.1f * sinf(4 * s->phase));
     float roll = c->bobRoll * amp * cosf(s->phase), nod = c->bobPitch * amp * wave;
@@ -75,7 +84,7 @@ void FpsCameraInit(FpsCamera *s, Vector3 pos, float yaw, float pitch, float fov)
 }
 int FpsCameraUpdate(FpsCamera *s, const FpsCameraConfig *c, FpsInput input, FpsWorld world, float dt)
 {
-    if (dt <= 0)
+    if (!s || !c || !isfinite(dt) || dt <= 0.0f)
         return 0;
     s->previous = s->current;
     s->previousVmOffset = s->vmOffset;
@@ -90,7 +99,7 @@ int FpsCameraUpdate(FpsCamera *s, const FpsCameraConfig *c, FpsInput input, FpsW
     s->lagYaw += (-limit * tanhf(yawDelta / dt / response / limit) - s->lagYaw) * follow;
     s->lagPitch += (-limit * tanhf(pitchDelta / dt / response / limit) - s->lagPitch) * follow;
     Vector3 f = Forward(s->yaw, s->pitch), flat = Forward(s->yaw, 0),
-            right = Vector3Normalize(Vector3CrossProduct(f, (Vector3){0, 1, 0}));
+            right = SafeRight(f, s->yaw);
     Vector3 movement = input.move;
     if (Vector3LengthSqr(movement) > 1)
         movement = Vector3Normalize(movement);
@@ -128,9 +137,22 @@ int FpsCameraUpdate(FpsCamera *s, const FpsCameraConfig *c, FpsInput input, FpsW
     float run = Clamp((actual - c->walkSpeed) / fmaxf(c->runSpeed - c->walkSpeed, 0.01f), 0, 1);
     s->bobBlend +=
         (Clamp(actual / fmaxf(c->walkSpeed, 0.01f), 0, 1) - s->bobBlend) * (1 - expf(-c->bobResponse * dt));
-    float next = s->phase + travelled * PI / fmaxf(Lerp(c->stepWalk, c->stepRun, run), 0.01f);
-    s->footfalls = (int)(next / PI) - (int)(s->phase / PI);
-    s->phase = fmodf(next, 2 * PI);
+    float stepLen = fmaxf(Lerp(c->stepWalk, c->stepRun, run), 0.01f);
+    float deltaPhase = isfinite(travelled) ? travelled * PI / stepLen : 0.0f;
+    float next = s->phase + deltaPhase;
+    if (!isfinite(next))
+    {
+        s->footfalls = 0;
+        s->phase = 0.0f;
+    }
+    else
+    {
+        float steps = floorf(next / PI) - floorf(s->phase / PI);
+        s->footfalls = steps >= (float)INT_MAX ? INT_MAX : (steps <= 0.0f ? 0 : (int)steps);
+        s->phase = fmodf(next, 2.0f * PI);
+        if (s->phase < 0.0f)
+            s->phase += 2.0f * PI;
+    }
     s->elapsed += dt;
     s->bobAmp = s->bobBlend * Lerp(1, c->bobRunScale, run);
     s->runMix = run;

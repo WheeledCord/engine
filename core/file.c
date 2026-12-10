@@ -5,6 +5,8 @@
 // fsync and fileno are POSIX, outside strict C99.
 #define _POSIX_C_SOURCE 200809L
 #include "file.h"
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,11 +78,9 @@ void CoreSetDataRoot(const char *path)
 
 const char *CoreResolvePath(const char *path, char *buf, size_t buflen)
 {
-    if (!path)
+    if (!path || !buf || buflen == 0)
         return NULL;
     if (!s_root[0] || IsAbsolutePath(path) || IsRegularFile(path))
-        return path;
-    if (!buf || buflen == 0)
         return path;
     // A path that will not fit is a miss, not a silently shortened path that names something else.
     if ((size_t)snprintf(buf, buflen, "%s/%s", s_root, path) >= buflen)
@@ -97,6 +97,12 @@ unsigned char *CoreReadData(const char *path, size_t *outSize)
     FILE *f = actual ? fopen(actual, "rb") : NULL;
     if (!f)
         return NULL;
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode))
+    {
+        fclose(f);
+        return NULL;
+    }
     if (fseek(f, 0, SEEK_END))
     {
         fclose(f);
@@ -164,7 +170,27 @@ FILE *CoreAtomicBegin(CoreAtomicFile *atomic, const char *path)
         (size_t)snprintf(atomic->temporary, sizeof atomic->temporary, "%s.tmp", path) >=
             sizeof atomic->temporary)
         return NULL;
-    atomic->file = fopen(atomic->temporary, "wb");
+    int flags = O_CREAT | O_EXCL | O_WRONLY;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    int fd = open(atomic->temporary, flags, 0666);
+    if (fd < 0 && errno == EEXIST)
+    {
+        struct stat st;
+        if (lstat(atomic->temporary, &st) == 0 && S_ISREG(st.st_mode) &&
+            unlink(atomic->temporary) == 0)
+            fd = open(atomic->temporary, flags, 0666);
+    }
+    if (fd < 0)
+        return NULL;
+    atomic->file = fdopen(fd, "wb");
+    if (!atomic->file)
+    {
+        close(fd);
+        unlink(atomic->temporary);
+        return NULL;
+    }
     return atomic->file;
 }
 
