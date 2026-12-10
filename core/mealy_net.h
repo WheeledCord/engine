@@ -28,10 +28,12 @@ enum { MEALY_REFUSE_NONE = 0, MEALY_REFUSE_PROTOCOL = 1, MEALY_REFUSE_VERSION = 
 enum { MEALY_ACTOR_OFF = 0, MEALY_ACTOR_WELCOMED = 1, MEALY_ACTOR_ACTIVE = 2 };
 enum { MEALY_CLIENT_CONNECTING = 0, MEALY_CLIENT_BUILDING = 1, MEALY_CLIENT_ACTIVE = 2, MEALY_CLIENT_FAILED = 3 };
 
-/* Single authority: only the host steps the sim via `step` (wrap trench_world_step). `allow_cmd` is
-   the game's policy for discrete client commands; NULL allows all. */
+/* Single-authority: only the host steps the sim via `step` (wrap trench_world_step). `allow_cmd` is
+   the game's policy for discrete client commands; NULL allows all. `tick_rate` and `send_rate`
+   default to MEALY_TICK_RATE (60) and MEALY_SEND_RATE (20) when 0. */
 typedef struct MealyConfig {
     uint32_t game_version, world_seed;
+    uint32_t tick_rate, send_rate;
     void *user;
     void (*step)(void *user, TrenchWorld *world, const TrenchInputCmd *inputs, uint32_t input_count, uint32_t dt_q10);
     bool (*allow_cmd)(void *user, uint16_t player_id, const TrenchCmd *cmd);

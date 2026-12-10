@@ -14,7 +14,7 @@ extern "C" {
 #define TRENCH_BODY_KIND_ID (1u)
 #define TRENCH_BODY_CAPACITY (1024u)
 #define TRENCH_BODY_WORDS (16u)
-#define TRENCH_BODY_FIELD_COUNT (13u)
+#define TRENCH_BODY_FIELD_COUNT (14u)
 
 typedef struct TrenchBodyTable {
     TRENCH_ALIGN16 uint64_t live[TRENCH_BODY_WORDS];
@@ -35,7 +35,8 @@ typedef struct TrenchBodyTable {
     TRENCH_ALIGN16 int32_t col_vel_x[TRENCH_BODY_CAPACITY];
     TRENCH_ALIGN16 int32_t col_vel_y[TRENCH_BODY_CAPACITY];
     TRENCH_ALIGN16 int32_t col_vel_z[TRENCH_BODY_CAPACITY];
-    TRENCH_ALIGN16 float col_yaw[TRENCH_BODY_CAPACITY];
+    TRENCH_ALIGN16 TrenchQuat col_rot[TRENCH_BODY_CAPACITY];
+    TRENCH_ALIGN16 TrenchVec3 col_scale[TRENCH_BODY_CAPACITY];
     TRENCH_ALIGN16 uint32_t col_flags[TRENCH_BODY_CAPACITY];
     TRENCH_ALIGN16 uint32_t col_next_think_tick[TRENCH_BODY_CAPACITY];
 } TrenchBodyTable;
@@ -88,43 +89,6 @@ bool trench_renderable_read_delta(const TrenchRenderableTable *baseline, TrenchR
 void trench_renderable_copy_snapshot(TrenchRenderableTable *dst, const TrenchRenderableTable *src);
 bool trench_renderable_write_save(const TrenchRenderableTable *src, TrenchBitWriter *bw);
 bool trench_renderable_read_save(TrenchRenderableTable *dst, TrenchBitReader *br);
-
-/* --- Kind: iso_actor (kindId=3, capacity=512) --- */
-#define TRENCH_ISO_ACTOR_KIND_ID (3u)
-#define TRENCH_ISO_ACTOR_CAPACITY (512u)
-#define TRENCH_ISO_ACTOR_WORDS (8u)
-#define TRENCH_ISO_ACTOR_FIELD_COUNT (7u)
-
-typedef struct TrenchIsoActorTable {
-    TRENCH_ALIGN16 uint64_t live[TRENCH_ISO_ACTOR_WORDS];
-    uint64_t awake[TRENCH_ISO_ACTOR_WORDS];
-    uint64_t teleported[TRENCH_ISO_ACTOR_WORDS];
-    uint16_t gen[TRENCH_ISO_ACTOR_CAPACITY];
-    uint32_t free_slots[TRENCH_ISO_ACTOR_CAPACITY];
-    uint32_t free_count;
-    uint32_t high_water;
-    uint32_t count;
-    TRENCH_ALIGN16 uint32_t col_parent[TRENCH_ISO_ACTOR_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_hex_q[TRENCH_ISO_ACTOR_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_hex_r[TRENCH_ISO_ACTOR_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_elevation[TRENCH_ISO_ACTOR_CAPACITY];
-    TRENCH_ALIGN16 int32_t col_facing[TRENCH_ISO_ACTOR_CAPACITY];
-    TRENCH_ALIGN16 uint32_t col_anim_clip[TRENCH_ISO_ACTOR_CAPACITY];
-    TRENCH_ALIGN16 uint32_t col_anim_frame[TRENCH_ISO_ACTOR_CAPACITY];
-} TrenchIsoActorTable;
-
-extern const TrenchFieldMeta trench_iso_actor_fields[TRENCH_ISO_ACTOR_FIELD_COUNT];
-extern const TrenchTableVTable trench_iso_actor_vtable;
-void trench_iso_actor_init(TrenchIsoActorTable *t);
-bool trench_iso_actor_alive(const TrenchIsoActorTable *t, uint32_t h);
-uint32_t trench_iso_actor_spawn(TrenchIsoActorTable *t);
-bool trench_iso_actor_destroy(TrenchIsoActorTable *t, uint32_t h);
-void trench_iso_actor_snap_networked(TrenchIsoActorTable *t);
-bool trench_iso_actor_write_delta(const TrenchIsoActorTable *baseline, const TrenchIsoActorTable *current, TrenchBitWriter *bw);
-bool trench_iso_actor_read_delta(const TrenchIsoActorTable *baseline, TrenchIsoActorTable *target, TrenchBitReader *br);
-void trench_iso_actor_copy_snapshot(TrenchIsoActorTable *dst, const TrenchIsoActorTable *src);
-bool trench_iso_actor_write_save(const TrenchIsoActorTable *src, TrenchBitWriter *bw);
-bool trench_iso_actor_read_save(TrenchIsoActorTable *dst, TrenchBitReader *br);
 
 #ifdef __cplusplus
 }

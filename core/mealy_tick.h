@@ -17,14 +17,14 @@ extern "C" {
 #define TRENCH_FX_QUEUE_CAP 1024u
 #define TRENCH_MAX_EXT_TABLES 8u
 
+#define TRENCH_INPUT_AXES 4u
+
 typedef struct TrenchInputCmd {
     uint32_t tick;
     uint16_t player_id;
-    uint16_t buttons;
-    int32_t move_x_q10;
-    int32_t move_y_q10;
-    float yaw;
-    float pitch;
+    uint16_t kind;
+    uint32_t buttons;
+    int32_t axes[TRENCH_INPUT_AXES];
 } TrenchInputCmd;
 
 typedef enum TrenchCmdType {
@@ -32,8 +32,7 @@ typedef enum TrenchCmdType {
     TRENCH_CMD_SPAWN_BODY = 1,
     TRENCH_CMD_DESTROY_BODY = 2,
     TRENCH_CMD_REPARENT_BODY = 3,
-    TRENCH_CMD_SPAWN_RENDERABLE = 4,
-    TRENCH_CMD_SPAWN_ISO_ACTOR = 5
+    TRENCH_CMD_SPAWN_RENDERABLE = 4
 } TrenchCmdType;
 
 typedef struct TrenchCmd {
@@ -91,7 +90,8 @@ struct TrenchRowCtx {
     int32_t *vel_x;
     int32_t *vel_y;
     int32_t *vel_z;
-    float *yaw;
+    TrenchQuat *rot;
+    TrenchVec3 *scale;
     uint32_t *flags;
     uint32_t *next_think_tick;
 
@@ -111,7 +111,6 @@ struct TrenchWorld {
     uint32_t tick;
     TrenchBodyTable bodies;
     TrenchRenderableTable renderables;
-    TrenchIsoActorTable iso_actors;
     uint64_t inbox_mask[TRENCH_BODY_WORDS];
     uint64_t fired_mask[TRENCH_BODY_WORDS];
     uint32_t inbox_tag[TRENCH_BODY_CAPACITY];
@@ -140,7 +139,6 @@ typedef struct TrenchWorldSnapshot {
     bool valid;
     TrenchBodyTable bodies;
     TrenchRenderableTable renderables;
-    TrenchIsoActorTable iso_actors;
 } TrenchWorldSnapshot;
 
 typedef struct TrenchWorldRing {
@@ -181,7 +179,7 @@ bool trench_ctx_emit_fx(TrenchRowCtx *ctx, TrenchFxEvent fx);
 bool trench_world_push_cmd(TrenchWorld *w, TrenchCmd cmd);
 
 size_t trench_ext_ring_bytes(const TrenchTableVTable *vt);
-/* Registers a game extension table (kind_id in 4..255). Both table_storage and
+/* Registers a game extension table (kind_id in 3..255). Both table_storage and
  * ring_and_scratch_buf (when non-NULL) must be 16-byte aligned (TRENCH_ALIGN16 or calloc),
  * and vt->byte_size must be a multiple of 16. */
 bool trench_world_register_table(TrenchWorld *w, const TrenchTableVTable *vt,

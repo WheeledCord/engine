@@ -53,8 +53,7 @@ static void SendFull(MealyNet *net, CoreNetPeer peer) { /* zero-base FULL: every
     TrenchBitWriter bw;
     trench_bw_init(&bw, s_scratch, sizeof s_scratch); trench_bw_put_bits(&bw, net->world->tick, 32u);
     bool ok = trench_body_write_delta(&s_empty.bodies, &net->world->bodies, &bw) &&
-              trench_renderable_write_delta(&s_empty.renderables, &net->world->renderables, &bw) &&
-              trench_iso_actor_write_delta(&s_empty.iso_actors, &net->world->iso_actors, &bw);
+              trench_renderable_write_delta(&s_empty.renderables, &net->world->renderables, &bw);
     for (uint32_t i = 0u; ok && i < net->world->ext_count; ++i) {
         const TrenchTableVTable *vt = net->world->ext_tables[i].vt;
         const void *tbl = net->world->ext_tables[i].table;
@@ -105,15 +104,17 @@ static void ServerHello(MealyNet *net, CoreNetPeer peer, CoreNetReader *r, doubl
     SendWelcome(net, peer, MEALY_REFUSE_NONE, a->player_id); SendFull(net, peer);
 }
 static void ServerInput(MealyNet *net, MealyActor *a, CoreNetReader *r) {
-    TrenchInputCmd in; uint32_t mx, my;
-    if (!CoreNetReadU32(r, &in.tick) || !CoreNetReadU16(r, &in.player_id) || !CoreNetReadU16(r, &in.buttons) || !CoreNetReadU32(r, &mx) || !CoreNetReadU32(r, &my) || !CoreNetReadF32(r, &in.yaw) || !CoreNetReadF32(r, &in.pitch)) return;
+    TrenchInputCmd in = {0};
+    if (!CoreNetReadU32(r, &in.tick) || !CoreNetReadU16(r, &in.player_id) ||
+        !CoreNetReadU16(r, &in.kind) || !CoreNetReadU32(r, &in.buttons)) return;
+    for (uint32_t i = 0u; i < TRENCH_INPUT_AXES; ++i) {
+        uint32_t ax;
+        if (!CoreNetReadU32(r, &ax)) return;
+        memcpy(&in.axes[i], &ax, sizeof in.axes[i]);
+    }
     if (in.player_id != a->player_id) return;
     int32_t skew = (int32_t)(in.tick - net->world->tick);
     if (skew < -32 || skew > 8) return;
-    memcpy(&in.move_x_q10, &mx, sizeof in.move_x_q10); memcpy(&in.move_y_q10, &my, sizeof in.move_y_q10);
-    in.move_x_q10 = trench_q10_clamp24(in.move_x_q10); in.move_y_q10 = trench_q10_clamp24(in.move_y_q10);
-    if (!isfinite(in.yaw)) in.yaw = 0.0f;
-    if (!isfinite(in.pitch)) in.pitch = 0.0f;
     if (net->pending_count < sizeof net->pending / sizeof net->pending[0]) net->pending[net->pending_count++] = in;
 }
 static void ServerCmd(MealyNet *net, MealyActor *a, CoreNetReader *r) {
@@ -200,8 +201,7 @@ static void ClientApply(MealyNet *net) {
         trench_br_init(&br, a->data, (size_t)a->total * 8u);
         uint32_t t = (uint32_t)trench_br_get_bits(&br, 32u);
         ok = !br.overflow && trench_body_read_delta(&s_empty.bodies, &scratch->bodies, &br) &&
-             trench_renderable_read_delta(&s_empty.renderables, &scratch->renderables, &br) &&
-             trench_iso_actor_read_delta(&s_empty.iso_actors, &scratch->iso_actors, &br);
+             trench_renderable_read_delta(&s_empty.renderables, &scratch->renderables, &br);
         for (uint32_t i = 0u; ok && i < scratch->ext_count; ++i) {
             const TrenchTableVTable *vt = scratch->ext_tables[i].vt;
             void *dst_scratch = scratch->ext_tables[i].table;
@@ -293,19 +293,24 @@ static void Dispatch(MealyNet *net, CoreNetEvent *ev, double now) {
 }
 static bool NetInit(MealyNet *net, TrenchWorld *world, const MealyConfig *cfg, bool server) {
     if (!net || !world || !cfg || (server && !cfg->step)) return false;
+    uint32_t tick_rate = cfg->tick_rate ? cfg->tick_rate : (uint32_t)MEALY_TICK_RATE;
+    uint32_t send_rate = cfg->send_rate ? cfg->send_rate : (uint32_t)MEALY_SEND_RATE;
+    if (tick_rate > 1000u || send_rate > tick_rate) return false;
     memset(net, 0, sizeof *net);
-    net->is_server = server; net->world = world; net->cfg = *cfg; net->schema_hash = SchemaHash(world); net->peer = CORE_NET_PEER_NONE;
+    net->is_server = server; net->world = world; net->cfg = *cfg;
+    net->cfg.tick_rate = tick_rate; net->cfg.send_rate = send_rate;
+    net->schema_hash = SchemaHash(world); net->peer = CORE_NET_PEER_NONE;
     trench_world_init(&s_empty); trench_world_ring_init(&net->ring); return true;
 }
 bool MealyNetHost(MealyNet *net, TrenchWorld *world, const MealyConfig *cfg, uint16_t port) {
     if (!NetInit(net, world, cfg, true)) return false;
-    if (!CoreNetClockInit(&net->clock, MEALY_TICK_RATE, MEALY_SEND_RATE) || !CoreNetOpenServer(&net->ep, port, (int)MEALY_ACTORS, 1)) return false;
+    if (!CoreNetClockInit(&net->clock, (int)net->cfg.tick_rate, (int)net->cfg.send_rate) || !CoreNetOpenServer(&net->ep, port, (int)MEALY_ACTORS, 1)) return false;
     trench_world_ring_push(&net->ring, world); return true;
 }
 bool MealyNetJoin(MealyNet *net, TrenchWorld *world, const MealyConfig *cfg, const char *host, uint16_t port) {
     if (!NetInit(net, world, cfg, false) || !host) return false;
     world->body_handler = NULL; /* render-only: clients never step, spawn, or destroy */
-    if (!CoreNetInterpolatorInit(&net->interp, MEALY_TICK_RATE, MEALY_SEND_RATE) || !CoreNetOpenClient(&net->ep, 1)) return false;
+    if (!CoreNetInterpolatorInit(&net->interp, (int)net->cfg.tick_rate, (int)net->cfg.send_rate) || !CoreNetOpenClient(&net->ep, 1)) return false;
     net->peer = CoreNetConnect(&net->ep, host, port);
     if (net->peer == CORE_NET_PEER_NONE) { CoreNetClose(&net->ep); return false; }
     net->state = MEALY_CLIENT_CONNECTING; net->connect_time = net->last_seen = CoreNetClockNow();
@@ -375,10 +380,14 @@ void MealyNetLeave(MealyNet *net) {
 double MealyNetRenderTick(const MealyNet *net) { return net ? CoreNetInterpolatorRenderTick(&net->interp) : 0.0; }
 bool MealyNetSendInput(MealyNet *net, const TrenchInputCmd *in) {
     if (!net || net->is_server || !in || net->state == MEALY_CLIENT_FAILED) return false;
-    unsigned char p[24];
+    unsigned char p[12u + 4u * TRENCH_INPUT_AXES];
     CoreNetWriter w = CoreNetWriterBegin(p, sizeof p);
-    CoreNetWriteU32(&w, in->tick); CoreNetWriteU16(&w, in->player_id); CoreNetWriteU16(&w, in->buttons); CoreNetWriteU32(&w, (uint32_t)in->move_x_q10);
-    CoreNetWriteU32(&w, (uint32_t)in->move_y_q10); CoreNetWriteF32(&w, in->yaw); CoreNetWriteF32(&w, in->pitch);
+    CoreNetWriteU32(&w, in->tick); CoreNetWriteU16(&w, in->player_id); CoreNetWriteU16(&w, in->kind); CoreNetWriteU32(&w, in->buttons);
+    for (uint32_t i = 0u; i < TRENCH_INPUT_AXES; ++i) {
+        uint32_t ax;
+        memcpy(&ax, &in->axes[i], sizeof ax);
+        CoreNetWriteU32(&w, ax);
+    }
     SendMsg(net, net->peer, MEALY_MSG_CLIENT_INPUT, p, sizeof p, false); return true;
 }
 bool MealyNetSendCmd(MealyNet *net, const TrenchCmd *cmd) {

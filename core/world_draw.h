@@ -39,10 +39,10 @@ typedef struct TrenchAssetSet
 
 /* Renders all live, visible rows in world->renderables whose attached body is alive,
    interpolating Q10 coordinates along the parent chain (<= TRENCH_MAX_HIERARCHY_DEPTH) between
-   col_prev_{x,y,z} and col_pos_{x,y,z} by clamped alpha in [0, 1], applying Y-axis yaw
-   in radians from col_yaw and composing model->transform, frustum-culling via cached local
-   bounding spheres when frustum != NULL, sorting via the 64-bit radix TrenchRenderQueue, and
-   flushing under GL 2.1. */
+   col_prev_{x,y,z} and col_pos_{x,y,z} by clamped alpha in [0, 1], applying 3D scale from
+   col_scale and quaternion rotation from col_rot and composing model->transform, frustum-culling
+   via cached local bounding spheres when frustum != NULL, sorting via the 64-bit radix
+   TrenchRenderQueue, and flushing under GL 2.1. */
 void DrawTrenchWorld(const struct TrenchWorld *world, const TrenchAssetSet *assets,
                      float alpha, const TrenchFrustum *frustum, const Shader *override);
 #endif

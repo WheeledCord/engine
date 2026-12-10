@@ -3,7 +3,6 @@
 
 (define TRENCH_BODY_KIND_ID 1)
 (define TRENCH_RENDERABLE_KIND_ID 2)
-(define TRENCH_ISO_ACTOR_KIND_ID 3)
 
 ;; Each entry: (kind-name (kind-id . N) (capacity . N) (fields (field-name . networked?) ...))
 (define *trench-schema*
@@ -20,7 +19,8 @@
              ("vel_x" . #t)
              ("vel_y" . #t)
              ("vel_z" . #t)
-             ("yaw" . #t)
+             ("rot" . #t)
+             ("scale" . #t)
              ("flags" . #t)
              ("next_think_tick" . #f)))
     ("renderable"
@@ -32,14 +32,4 @@
              ("shader_id" . #t)
              ("tint" . #t)
              ("visible" . #t)))
-    ("iso_actor"
-     (kind-id . 3)
-     (capacity . 512)
-     (fields ("parent" . #t)
-             ("hex_q" . #t)
-             ("hex_r" . #t)
-             ("elevation" . #t)
-             ("facing" . #t)
-             ("anim_clip" . #t)
-             ("anim_frame" . #t)))
   ))

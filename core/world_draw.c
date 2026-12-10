@@ -367,10 +367,29 @@ void DrawTrenchWorld(const struct TrenchWorld *world, const TrenchAssetSet *asse
         float wy = qy * (1.0f / 1024.0f);
         float wz = qz * (1.0f / 1024.0f);
 
-        /* raylib matrices act on row vectors: compose m->transform * rotY * translate, matching
-           DrawModelEx and DrawWorldSurfaces. */
-        Matrix bodyTransform = MatrixMultiply(MatrixRotateY(bodies->col_yaw[bslot]),
-                                              MatrixTranslate(wx, wy, wz));
+        TrenchQuat rq = bodies->col_rot[bslot];
+        TrenchVec3 rs = bodies->col_scale[bslot];
+        float len2 = rq.x * rq.x + rq.y * rq.y + rq.z * rq.z + rq.w * rq.w;
+        Quaternion rot;
+        if (isfinite(len2) && len2 > 1e-12f)
+        {
+            float inv_len = 1.0f / sqrtf(len2);
+            rot = (Quaternion){rq.x * inv_len, rq.y * inv_len, rq.z * inv_len, rq.w * inv_len};
+        }
+        else
+        {
+            rot = QuaternionIdentity();
+        }
+        float sx = isfinite(rs.x) ? rs.x : 1.0f;
+        float sy = isfinite(rs.y) ? rs.y : 1.0f;
+        float sz = isfinite(rs.z) ? rs.z : 1.0f;
+
+        /* raylib matrices act on row vectors: compose m->transform * scale * rotate * translate,
+           matching DrawModelEx and DrawWorldSurfaces. */
+        Matrix scaleMat = MatrixScale(sx, sy, sz);
+        Matrix rotMat = QuaternionToMatrix(rot);
+        Matrix sr = MatrixMultiply(scaleMat, rotMat);
+        Matrix bodyTransform = MatrixMultiply(sr, MatrixTranslate(wx, wy, wz));
         Matrix transform = MatrixMultiply(m->transform, bodyTransform);
 
         TrenchColor tc = rend->col_tint[slot];

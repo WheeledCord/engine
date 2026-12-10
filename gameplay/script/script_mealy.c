@@ -62,14 +62,12 @@ struct TrenchScriptMealy {
     s7_pointer parentSym;     /* parent */
     s7_pointer bodySym;
     s7_pointer renderableSym;
-    s7_pointer isoActorSym;
     s7_pointer invokeProc; /* trench-invoke */
     s7_pointer loadProc;   /* trench-load */
     s7_pointer readProc;   /* trench-read */
     s7_pointer evalProc;   /* trench-eval */
     MealyKindSchema bodySchema;
     MealyKindSchema renderableSchema;
-    MealyKindSchema isoActorSchema;
     MealyExtEntry ext[TRENCH_MAX_EXT_TABLES];
     uint32_t extCount;
 };
@@ -146,7 +144,7 @@ static s7_pointer MakeHandle(s7_scheme *sc, TrenchScriptMealy *sm, uint32_t kind
 
 static const MealyExtEntry *ExtEntryOf(const TrenchScriptMealy *sm, uint32_t kind)
 {
-    if (!sm || kind < 4u)
+    if (!sm || kind < 3u)
         return NULL;
     for (uint32_t i = 0u; i < sm->extCount; ++i)
         if (sm->ext[i].kind_id == kind)
@@ -160,7 +158,6 @@ static const char *KindName(const TrenchScriptMealy *sm, uint32_t kind)
     {
         case TRENCH_BODY_KIND_ID: return "body";
         case TRENCH_RENDERABLE_KIND_ID: return "renderable";
-        case TRENCH_ISO_ACTOR_KIND_ID: return "iso_actor";
         default:
         {
             const MealyExtEntry *ext = ExtEntryOf(sm, kind);
@@ -176,7 +173,6 @@ static bool HandleAlive(const TrenchScriptMealy *sm, uint32_t kind, uint32_t han
     {
         case TRENCH_BODY_KIND_ID: return trench_body_alive(&w->bodies, handle);
         case TRENCH_RENDERABLE_KIND_ID: return trench_renderable_alive(&w->renderables, handle);
-        case TRENCH_ISO_ACTOR_KIND_ID: return trench_iso_actor_alive(&w->iso_actors, handle);
         default:
         {
             const MealyExtEntry *ext = ExtEntryOf(sm, kind);
@@ -192,7 +188,6 @@ static void *TableOf(TrenchScriptMealy *sm, uint32_t kind)
     {
         case TRENCH_BODY_KIND_ID: return &w->bodies;
         case TRENCH_RENDERABLE_KIND_ID: return &w->renderables;
-        case TRENCH_ISO_ACTOR_KIND_ID: return &w->iso_actors;
         default:
         {
             const MealyExtEntry *ext = ExtEntryOf(sm, kind);
@@ -207,7 +202,6 @@ static const MealyKindSchema *SchemaOf(TrenchScriptMealy *sm, uint32_t kind)
     {
         case TRENCH_BODY_KIND_ID: return &sm->bodySchema;
         case TRENCH_RENDERABLE_KIND_ID: return &sm->renderableSchema;
-        case TRENCH_ISO_ACTOR_KIND_ID: return &sm->isoActorSchema;
         default:
         {
             const MealyExtEntry *ext = ExtEntryOf(sm, kind);
@@ -225,8 +219,6 @@ static uint32_t KindFromNameIn(const MealyExtEntry *ext, uint32_t ext_count, con
         return TRENCH_BODY_KIND_ID;
     if (strcmp(name, "renderable") == 0)
         return TRENCH_RENDERABLE_KIND_ID;
-    if (strcmp(name, "iso_actor") == 0)
-        return TRENCH_ISO_ACTOR_KIND_ID;
     if (ext)
     {
         for (uint32_t i = 0u; i < ext_count; ++i)
@@ -283,8 +275,8 @@ static s7_pointer FieldSym(TrenchScriptMealy *sm, s7_pointer p)
     if (s7_is_string(p))
     {
         const char *name = s7_string(p);
-        const MealyKindSchema *schemas[3] = {&sm->bodySchema, &sm->renderableSchema, &sm->isoActorSchema};
-        for (int k = 0; k < 3; k++)
+        const MealyKindSchema *schemas[2] = {&sm->bodySchema, &sm->renderableSchema};
+        for (int k = 0; k < 2; k++)
             for (uint32_t i = 0u; i < schemas[k]->count; ++i)
                 if (strcmp(schemas[k]->fields[i].name, name) == 0)
                     return schemas[k]->syms[i];
@@ -818,54 +810,6 @@ static s7_pointer BRenderableSpawn(s7_scheme *sc, s7_pointer args)
     return MakeHandle(sc, sm, TRENCH_RENDERABLE_KIND_ID, h);
 }
 
-/* (iso-actor-spawn! parent-handle hex-q hex-r elevation): direct outside Stratum 2,
-   a validated SPAWN_ISO_ACTOR command inside it. */
-static s7_pointer BIsoActorSpawn(s7_scheme *sc, s7_pointer args)
-{
-    TrenchScriptMealy *sm = MealyOf(sc);
-    if (!sm)
-        return NoInstance(sc);
-    uint32_t parent_h = TRENCH_HANDLE_NIL;
-    s7_pointer parent_arg = s7_list_ref(sc, args, 0);
-    if (parent_arg != s7_f(sc))
-    {
-        uint32_t kind, handle;
-        if (!UnpackHandle(parent_arg, sm->handleTag, &kind, &handle) || kind != TRENCH_BODY_KIND_ID ||
-            !trench_body_alive(&sm->world->bodies, handle))
-            return s7_wrong_type_arg_error(sc, "iso-actor-spawn!", 1, parent_arg, "a live body handle or #f");
-        parent_h = handle;
-    }
-    int32_t hex_q, hex_r, elevation;
-    if (!ToI32(sc, s7_list_ref(sc, args, 1), &hex_q))
-        return s7_wrong_type_arg_error(sc, "iso-actor-spawn!", 2, s7_list_ref(sc, args, 1), "an integer");
-    if (!ToI32(sc, s7_list_ref(sc, args, 2), &hex_r))
-        return s7_wrong_type_arg_error(sc, "iso-actor-spawn!", 3, s7_list_ref(sc, args, 2), "an integer");
-    if (!ToI32(sc, s7_list_ref(sc, args, 3), &elevation))
-        return s7_wrong_type_arg_error(sc, "iso-actor-spawn!", 4, s7_list_ref(sc, args, 3), "an integer");
-    if (sm->active_ctx != NULL)
-    {
-        TrenchCmd cmd = {0};
-        cmd.type = TRENCH_CMD_SPAWN_ISO_ACTOR;
-        cmd.seq = *sm->active_ctx->cmd_count;
-        cmd.sender = sm->active_ctx->self_handle;
-        cmd.arg0 = parent_h;
-        cmd.arg1 = hex_q;
-        cmd.arg2 = hex_r;
-        cmd.arg3 = elevation;
-        return s7_make_boolean(sc, trench_ctx_push_cmd(sm->active_ctx, cmd));
-    }
-    uint32_t h = trench_iso_actor_spawn(&sm->world->iso_actors);
-    if (h == TRENCH_HANDLE_NIL)
-        return MealyError(sc, sm, "iso-actor-spawn!: the iso actor table is full");
-    uint32_t slot = trench_handle_slot(h);
-    TrenchIsoActorTable *a = &sm->world->iso_actors;
-    a->col_parent[slot] = parent_h;
-    a->col_hex_q[slot] = hex_q;
-    a->col_hex_r[slot] = hex_r;
-    a->col_elevation[slot] = elevation;
-    return MakeHandle(sc, sm, TRENCH_ISO_ACTOR_KIND_ID, h);
-}
-
 static s7_pointer BHandleAlive(s7_scheme *sc, s7_pointer args)
 {
     TrenchScriptMealy *sm = MealyOf(sc);
@@ -889,7 +833,6 @@ static s7_pointer BHandleKind(s7_scheme *sc, s7_pointer args)
     {
         case TRENCH_BODY_KIND_ID: return sm->bodySym;
         case TRENCH_RENDERABLE_KIND_ID: return sm->renderableSym;
-        case TRENCH_ISO_ACTOR_KIND_ID: return sm->isoActorSym;
         default:
         {
             const MealyExtEntry *ext = ExtEntryOf(sm, kind);
@@ -927,7 +870,7 @@ static s7_pointer BExtDestroy(s7_scheme *sc, s7_pointer args)
     if (sm->active_ctx != NULL)
         return MealyError(sc, sm, "stratum-2 row isolation: ext-destroy! is forbidden inside stratum 2");
     uint32_t kind, handle;
-    if (!UnpackHandle(s7_car(args), sm->handleTag, &kind, &handle) || kind < 4u)
+    if (!UnpackHandle(s7_car(args), sm->handleTag, &kind, &handle) || kind < 3u)
         return s7_wrong_type_arg_error(sc, "ext-destroy!", 1, s7_car(args), "an extension handle");
     const MealyExtEntry *ext = ExtEntryOf(sm, kind);
     if (!ext || !ext->vt || !ext->vt->destroy || !ext->table)
@@ -943,7 +886,7 @@ static s7_pointer BExtAlive(s7_scheme *sc, s7_pointer args)
         return NoInstance(sc);
     uint32_t kind, handle;
     bool alive = UnpackHandle(s7_car(args), sm->handleTag, &kind, &handle) &&
-                 kind >= 4u && HandleAlive(sm, kind, handle);
+                 kind >= 3u && HandleAlive(sm, kind, handle);
     return s7_make_boolean(sc, alive);
 }
 
@@ -1145,7 +1088,7 @@ static s7_pointer BCtxInputCount(s7_scheme *sc, s7_pointer args)
     return s7_make_integer(sc, (s7_int)sm->active_ctx->input_count);
 }
 
-/* (ctx-input i): (list tick player-id buttons move-x move-y yaw pitch) of this tick's i'th input. */
+/* (ctx-input i): (list tick player-id kind buttons ax0 ax1 ax2 ax3) of this tick's i'th input. */
 static s7_pointer BCtxInput(s7_scheme *sc, s7_pointer args)
 {
     TrenchScriptMealy *sm = MealyOf(sc);
@@ -1160,18 +1103,20 @@ static s7_pointer BCtxInput(s7_scheme *sc, s7_pointer args)
     if (ctx->inputs == NULL || idx >= ctx->input_count)
         return MealyError(sc, sm, "ctx-input: index out of range");
     const TrenchInputCmd *in = &ctx->inputs[idx];
-    double reals[2] = {in->yaw, in->pitch};
-    s7_pointer list = RealList(sc, reals, 2);
-    s7_int listLoc = s7_gc_protect(sc, list);
-    s7_int itemLoc = s7_gc_protect(sc, s7_nil(sc));
-    s7_int ints[5] = {
+    s7_int ints[4u + TRENCH_INPUT_AXES] = {
         (s7_int)in->tick,
         (s7_int)in->player_id,
+        (s7_int)in->kind,
         (s7_int)in->buttons,
-        (s7_int)in->move_x_q10,
-        (s7_int)in->move_y_q10
+        (s7_int)in->axes[0],
+        (s7_int)in->axes[1],
+        (s7_int)in->axes[2],
+        (s7_int)in->axes[3]
     };
-    for (int i = 4; i >= 0; i--)
+    s7_pointer list = s7_nil(sc);
+    s7_int listLoc = s7_gc_protect(sc, list);
+    s7_int itemLoc = s7_gc_protect(sc, s7_nil(sc));
+    for (int i = (int)(4u + TRENCH_INPUT_AXES) - 1; i >= 0; i--)
     {
         s7_pointer item = s7_make_integer(sc, ints[i]);
         s7_gc_protect_via_location(sc, item, itemLoc);
@@ -1681,26 +1626,21 @@ TrenchScriptMealy *TrenchScriptMealyOpen(TrenchWorld *world)
     sm->parentSym = s7_make_symbol(sc, "parent");
     sm->bodySym = s7_make_symbol(sc, "body");
     sm->renderableSym = s7_make_symbol(sc, "renderable");
-    sm->isoActorSym = s7_make_symbol(sc, "iso_actor");
     InitSchema(sc, NULL, 0u, &sm->bodySchema, trench_body_fields, TRENCH_BODY_FIELD_COUNT);
     InitSchema(sc, NULL, 0u, &sm->renderableSchema, trench_renderable_fields, TRENCH_RENDERABLE_FIELD_COUNT);
-    InitSchema(sc, NULL, 0u, &sm->isoActorSchema, trench_iso_actor_fields, TRENCH_ISO_ACTOR_FIELD_COUNT);
 
-    /* 7 frontend symbols + every field name of the three kinds + 4 prelude procedures. The
+    /* 6 frontend symbols + every field name of the two kinds + 4 prelude procedures. The
        counts come from generated schema tables, so check the total against the capacity before
        caching anything: a grown schema must fail the open, not write past the stack array. */
     s7_pointer cache[128];
     int n = 0;
-    int need = 7 + (int)sm->bodySchema.count + (int)sm->renderableSchema.count +
-               (int)sm->isoActorSchema.count + 4;
+    int need = 6 + (int)sm->bodySchema.count + (int)sm->renderableSchema.count + 4;
     if (need > (int)(sizeof cache / sizeof cache[0]) ||
         (sm->bodySchema.count > 0u && !sm->bodySchema.syms) ||
-        (sm->renderableSchema.count > 0u && !sm->renderableSchema.syms) ||
-        (sm->isoActorSchema.count > 0u && !sm->isoActorSchema.syms))
+        (sm->renderableSchema.count > 0u && !sm->renderableSchema.syms))
     {
         FreeSchema(&sm->bodySchema);
         FreeSchema(&sm->renderableSchema);
-        FreeSchema(&sm->isoActorSchema);
         s7_free(sc);
         free(sm);
         return NULL;
@@ -1711,13 +1651,10 @@ TrenchScriptMealy *TrenchScriptMealyOpen(TrenchWorld *world)
     cache[n++] = sm->parentSym;
     cache[n++] = sm->bodySym;
     cache[n++] = sm->renderableSym;
-    cache[n++] = sm->isoActorSym;
     for (uint32_t i = 0u; i < sm->bodySchema.count; ++i)
         cache[n++] = sm->bodySchema.syms[i];
     for (uint32_t i = 0u; i < sm->renderableSchema.count; ++i)
         cache[n++] = sm->renderableSchema.syms[i];
-    for (uint32_t i = 0u; i < sm->isoActorSchema.count; ++i)
-        cache[n++] = sm->isoActorSchema.syms[i];
     sm->cacheLoc = s7_gc_protect(sc, ListOf(sc, cache, n));
     sm->extCacheLoc = s7_gc_protect(sc, s7_nil(sc));
 
@@ -1731,8 +1668,6 @@ TrenchScriptMealy *TrenchScriptMealyOpen(TrenchWorld *world)
                        "(body-spawn! x y z flags) a new body handle, or #t inside stratum 2 (a command)");
     s7_define_function(sc, "renderable-spawn!", BRenderableSpawn, 4, 0, false,
                        "(renderable-spawn! body-handle mesh-id tex-id shader-id) a new renderable handle, or #t inside stratum 2 (a command)");
-    s7_define_function(sc, "iso-actor-spawn!", BIsoActorSpawn, 4, 0, false,
-                       "(iso-actor-spawn! parent-handle hex-q hex-r elevation) a new iso actor handle, or #t inside stratum 2 (a command)");
     s7_define_function(sc, "ext-spawn!", BExtSpawn, 1, 0, false,
                        "(ext-spawn! kind-id) spawn a row in a registered extension table (forbidden inside stratum 2)");
     s7_define_function(sc, "ext-destroy!", BExtDestroy, 1, 0, false,
@@ -1744,7 +1679,7 @@ TrenchScriptMealy *TrenchScriptMealyOpen(TrenchWorld *world)
     s7_define_function(sc, "handle-alive?", BHandleAlive, 1, 0, false,
                        "(handle-alive? h) whether the handle still names a live row");
     s7_define_function(sc, "handle-kind", BHandleKind, 1, 0, false,
-                       "(handle-kind h) kind symbol (e.g. 'body, 'renderable, 'iso_actor, or extension name), or #f");
+                       "(handle-kind h) kind symbol (e.g. 'body, 'renderable, or extension name), or #f");
     s7_define_function(sc, "body-world-pos", BBodyWorldPos, 1, 0, false,
                        "(body-world-pos h) (list world_x world_y world_z) of a live body");
     s7_define_function(sc, "send!", BSend, 2, 0, false,
@@ -1766,7 +1701,7 @@ TrenchScriptMealy *TrenchScriptMealyOpen(TrenchWorld *world)
     s7_define_function(sc, "ctx-input-count", BCtxInputCount, 0, 0, false,
                        "(ctx-input-count) number of inputs this tick, or #f outside stratum 2");
     s7_define_function(sc, "ctx-input", BCtxInput, 1, 0, false,
-                       "(ctx-input i) (list tick player-id buttons move-x move-y yaw pitch), or #f outside stratum 2");
+                       "(ctx-input i) (list tick player-id kind buttons ax0 ax1 ax2 ax3), or #f outside stratum 2");
     s7_define_function(sc, "world-bodies", BWorldBodies, 0, 0, false,
                        "(world-bodies) list of every live body handle, ascending slot order");
     s7_define_function(sc, "world-save!", BWorldSave, 1, 0, false,
@@ -1845,8 +1780,7 @@ TrenchScriptMealy *TrenchScriptMealyOpen(TrenchWorld *world)
     {
         static const struct { const char *name; uint32_t value; } kinds[] = {
             {"TRENCH_BODY_KIND_ID", TRENCH_BODY_KIND_ID},
-            {"TRENCH_RENDERABLE_KIND_ID", TRENCH_RENDERABLE_KIND_ID},
-            {"TRENCH_ISO_ACTOR_KIND_ID", TRENCH_ISO_ACTOR_KIND_ID}
+            {"TRENCH_RENDERABLE_KIND_ID", TRENCH_RENDERABLE_KIND_ID}
         };
         for (size_t i = 0u; i < sizeof kinds / sizeof kinds[0]; ++i)
             s7_define_variable(sc, kinds[i].name, s7_make_integer(sc, (s7_int)kinds[i].value));
@@ -1922,7 +1856,7 @@ bool TrenchScriptMealySyncTables(TrenchScriptMealy *sm)
     {
         const TrenchTableVTable *vt = sm->world->ext_tables[i].vt;
         void *tbl = sm->world->ext_tables[i].table;
-        if (!vt || !vt->name || !vt->name[0] || !tbl || vt->kind_id < 4u || vt->kind_id > 255u)
+        if (!vt || !vt->name || !vt->name[0] || !tbl || vt->kind_id < 3u || vt->kind_id > 255u)
             return false;
     }
 
@@ -2095,7 +2029,6 @@ void TrenchScriptMealyClose(TrenchScriptMealy *sm)
     }
     FreeSchema(&sm->bodySchema);
     FreeSchema(&sm->renderableSchema);
-    FreeSchema(&sm->isoActorSchema);
     for (uint32_t i = 0u; i < sm->extCount; ++i)
         FreeSchema(&sm->ext[i].schema);
     if (sm->sc)

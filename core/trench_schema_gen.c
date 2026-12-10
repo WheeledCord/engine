@@ -16,9 +16,10 @@ const TrenchFieldMeta trench_body_fields[TRENCH_BODY_FIELD_COUNT] = {
     { "vel_x", TRENCH_FIELD_I32, 7u, offsetof(TrenchBodyTable, col_vel_x), sizeof(int32_t), true, NULL },
     { "vel_y", TRENCH_FIELD_I32, 8u, offsetof(TrenchBodyTable, col_vel_y), sizeof(int32_t), true, NULL },
     { "vel_z", TRENCH_FIELD_I32, 9u, offsetof(TrenchBodyTable, col_vel_z), sizeof(int32_t), true, NULL },
-    { "yaw", TRENCH_FIELD_F32, 10u, offsetof(TrenchBodyTable, col_yaw), sizeof(float), true, NULL },
-    { "flags", TRENCH_FIELD_U32, 11u, offsetof(TrenchBodyTable, col_flags), sizeof(uint32_t), true, NULL },
-    { "next_think_tick", TRENCH_FIELD_U32, 12u, offsetof(TrenchBodyTable, col_next_think_tick), sizeof(uint32_t), false, NULL }
+    { "rot", TRENCH_FIELD_QUAT, 10u, offsetof(TrenchBodyTable, col_rot), sizeof(TrenchQuat), true, NULL },
+    { "scale", TRENCH_FIELD_VEC3, 11u, offsetof(TrenchBodyTable, col_scale), sizeof(TrenchVec3), true, NULL },
+    { "flags", TRENCH_FIELD_U32, 12u, offsetof(TrenchBodyTable, col_flags), sizeof(uint32_t), true, NULL },
+    { "next_think_tick", TRENCH_FIELD_U32, 13u, offsetof(TrenchBodyTable, col_next_think_tick), sizeof(uint32_t), false, NULL }
 };
 
 void trench_body_init(TrenchBodyTable *t) {
@@ -73,7 +74,8 @@ uint32_t trench_body_spawn(TrenchBodyTable *t) {
     t->col_vel_x[slot] = 0;
     t->col_vel_y[slot] = 0;
     t->col_vel_z[slot] = 0;
-    t->col_yaw[slot] = 0.0f;
+    t->col_rot[slot] = (TrenchQuat){0.0f, 0.0f, 0.0f, 1.0f};
+    t->col_scale[slot] = (TrenchVec3){1.0f, 1.0f, 1.0f};
     t->col_flags[slot] = 0u;
     t->col_next_think_tick[slot] = 0u;
     return trench_handle_pack(t->gen[slot], slot);
@@ -147,10 +149,8 @@ bool trench_body_write_delta(const TrenchBodyTable *baseline, const TrenchBodyTa
                     if (baseline->col_vel_x[slot] != current->col_vel_x[slot]) { diff = true; }
                     if (baseline->col_vel_y[slot] != current->col_vel_y[slot]) { diff = true; }
                     if (baseline->col_vel_z[slot] != current->col_vel_z[slot]) { diff = true; }
-                    uint32_t fa_col_yaw, fb_col_yaw;
-                    memcpy(&fa_col_yaw, &baseline->col_yaw[slot], sizeof(uint32_t));
-                    memcpy(&fb_col_yaw, &current->col_yaw[slot], sizeof(uint32_t));
-                    if (fa_col_yaw != fb_col_yaw) { diff = true; }
+                    if (memcmp(&baseline->col_rot[slot], &current->col_rot[slot], sizeof(baseline->col_rot[slot])) != 0) { diff = true; }
+                    if (memcmp(&baseline->col_scale[slot], &current->col_scale[slot], sizeof(baseline->col_scale[slot])) != 0) { diff = true; }
                     if (baseline->col_flags[slot] != current->col_flags[slot]) { diff = true; }
                     if (diff) {
                         col_diff |= bit;
@@ -196,9 +196,27 @@ bool trench_body_write_delta(const TrenchBodyTable *baseline, const TrenchBodyTa
                     uint32_t raw_sp_vel_z = 0u;
                     memcpy(&raw_sp_vel_z, &(current->col_vel_z[slot]), sizeof(uint32_t));
                     trench_bw_put_bits(bw, (uint64_t)raw_sp_vel_z, 32u);
-                    uint32_t raw_sp_yaw = 0u;
-                    memcpy(&raw_sp_yaw, &(current->col_yaw[slot]), sizeof(uint32_t));
-                    trench_bw_put_bits(bw, (uint64_t)raw_sp_yaw, 32u);
+                    uint32_t raw_sp_rot_x = 0u;
+                    memcpy(&raw_sp_rot_x, &((current->col_rot[slot]).x), sizeof(uint32_t));
+                    trench_bw_put_bits(bw, (uint64_t)raw_sp_rot_x, 32u);
+                    uint32_t raw_sp_rot_y = 0u;
+                    memcpy(&raw_sp_rot_y, &((current->col_rot[slot]).y), sizeof(uint32_t));
+                    trench_bw_put_bits(bw, (uint64_t)raw_sp_rot_y, 32u);
+                    uint32_t raw_sp_rot_z = 0u;
+                    memcpy(&raw_sp_rot_z, &((current->col_rot[slot]).z), sizeof(uint32_t));
+                    trench_bw_put_bits(bw, (uint64_t)raw_sp_rot_z, 32u);
+                    uint32_t raw_sp_rot_w = 0u;
+                    memcpy(&raw_sp_rot_w, &((current->col_rot[slot]).w), sizeof(uint32_t));
+                    trench_bw_put_bits(bw, (uint64_t)raw_sp_rot_w, 32u);
+                    uint32_t raw_sp_scale_x = 0u;
+                    memcpy(&raw_sp_scale_x, &((current->col_scale[slot]).x), sizeof(uint32_t));
+                    trench_bw_put_bits(bw, (uint64_t)raw_sp_scale_x, 32u);
+                    uint32_t raw_sp_scale_y = 0u;
+                    memcpy(&raw_sp_scale_y, &((current->col_scale[slot]).y), sizeof(uint32_t));
+                    trench_bw_put_bits(bw, (uint64_t)raw_sp_scale_y, 32u);
+                    uint32_t raw_sp_scale_z = 0u;
+                    memcpy(&raw_sp_scale_z, &((current->col_scale[slot]).z), sizeof(uint32_t));
+                    trench_bw_put_bits(bw, (uint64_t)raw_sp_scale_z, 32u);
                     trench_bw_put_bits(bw, (uint64_t)(current->col_flags[slot]), 32u);
                 }
             }
@@ -271,15 +289,37 @@ bool trench_body_write_delta(const TrenchBodyTable *baseline, const TrenchBodyTa
                     }
                     {
                         bool field_changed = false;
-                        uint32_t fa_col_yaw = 0u, fb_col_yaw = 0u;
-                        memcpy(&fa_col_yaw, &baseline->col_yaw[slot], sizeof(uint32_t));
-                        memcpy(&fb_col_yaw, &current->col_yaw[slot], sizeof(uint32_t));
-                        field_changed = (fa_col_yaw != fb_col_yaw);
+                        field_changed = (memcmp(&baseline->col_rot[slot], &current->col_rot[slot], sizeof(baseline->col_rot[slot])) != 0);
                         trench_bw_put_bits(bw, field_changed ? UINT64_C(1) : UINT64_C(0), 1u);
                         if (field_changed) {
-                            uint32_t raw_up_yaw = 0u;
-                            memcpy(&raw_up_yaw, &(current->col_yaw[slot]), sizeof(uint32_t));
-                            trench_bw_put_bits(bw, (uint64_t)raw_up_yaw, 32u);
+                            uint32_t raw_up_rot_x = 0u;
+                            memcpy(&raw_up_rot_x, &((current->col_rot[slot]).x), sizeof(uint32_t));
+                            trench_bw_put_bits(bw, (uint64_t)raw_up_rot_x, 32u);
+                            uint32_t raw_up_rot_y = 0u;
+                            memcpy(&raw_up_rot_y, &((current->col_rot[slot]).y), sizeof(uint32_t));
+                            trench_bw_put_bits(bw, (uint64_t)raw_up_rot_y, 32u);
+                            uint32_t raw_up_rot_z = 0u;
+                            memcpy(&raw_up_rot_z, &((current->col_rot[slot]).z), sizeof(uint32_t));
+                            trench_bw_put_bits(bw, (uint64_t)raw_up_rot_z, 32u);
+                            uint32_t raw_up_rot_w = 0u;
+                            memcpy(&raw_up_rot_w, &((current->col_rot[slot]).w), sizeof(uint32_t));
+                            trench_bw_put_bits(bw, (uint64_t)raw_up_rot_w, 32u);
+                        }
+                    }
+                    {
+                        bool field_changed = false;
+                        field_changed = (memcmp(&baseline->col_scale[slot], &current->col_scale[slot], sizeof(baseline->col_scale[slot])) != 0);
+                        trench_bw_put_bits(bw, field_changed ? UINT64_C(1) : UINT64_C(0), 1u);
+                        if (field_changed) {
+                            uint32_t raw_up_scale_x = 0u;
+                            memcpy(&raw_up_scale_x, &((current->col_scale[slot]).x), sizeof(uint32_t));
+                            trench_bw_put_bits(bw, (uint64_t)raw_up_scale_x, 32u);
+                            uint32_t raw_up_scale_y = 0u;
+                            memcpy(&raw_up_scale_y, &((current->col_scale[slot]).y), sizeof(uint32_t));
+                            trench_bw_put_bits(bw, (uint64_t)raw_up_scale_y, 32u);
+                            uint32_t raw_up_scale_z = 0u;
+                            memcpy(&raw_up_scale_z, &((current->col_scale[slot]).z), sizeof(uint32_t));
+                            trench_bw_put_bits(bw, (uint64_t)raw_up_scale_z, 32u);
                         }
                     }
                     {
@@ -365,8 +405,20 @@ bool trench_body_read_delta(const TrenchBodyTable *baseline, TrenchBodyTable *ta
                     memcpy(&(target->col_vel_y[slot]), &raw_sp_vel_y, sizeof(int32_t));
                     uint32_t raw_sp_vel_z = (uint32_t)trench_br_get_bits(br, 32u);
                     memcpy(&(target->col_vel_z[slot]), &raw_sp_vel_z, sizeof(int32_t));
-                    uint32_t raw_sp_yaw = (uint32_t)trench_br_get_bits(br, 32u);
-                    memcpy(&(target->col_yaw[slot]), &raw_sp_yaw, sizeof(uint32_t));
+                    uint32_t raw_sp_rot_x = (uint32_t)trench_br_get_bits(br, 32u);
+                    memcpy(&((target->col_rot[slot]).x), &raw_sp_rot_x, sizeof(uint32_t));
+                    uint32_t raw_sp_rot_y = (uint32_t)trench_br_get_bits(br, 32u);
+                    memcpy(&((target->col_rot[slot]).y), &raw_sp_rot_y, sizeof(uint32_t));
+                    uint32_t raw_sp_rot_z = (uint32_t)trench_br_get_bits(br, 32u);
+                    memcpy(&((target->col_rot[slot]).z), &raw_sp_rot_z, sizeof(uint32_t));
+                    uint32_t raw_sp_rot_w = (uint32_t)trench_br_get_bits(br, 32u);
+                    memcpy(&((target->col_rot[slot]).w), &raw_sp_rot_w, sizeof(uint32_t));
+                    uint32_t raw_sp_scale_x = (uint32_t)trench_br_get_bits(br, 32u);
+                    memcpy(&((target->col_scale[slot]).x), &raw_sp_scale_x, sizeof(uint32_t));
+                    uint32_t raw_sp_scale_y = (uint32_t)trench_br_get_bits(br, 32u);
+                    memcpy(&((target->col_scale[slot]).y), &raw_sp_scale_y, sizeof(uint32_t));
+                    uint32_t raw_sp_scale_z = (uint32_t)trench_br_get_bits(br, 32u);
+                    memcpy(&((target->col_scale[slot]).z), &raw_sp_scale_z, sizeof(uint32_t));
                     target->col_flags[slot] = (uint32_t)trench_br_get_bits(br, 32u);
                     target->col_prev_x[slot] = target->col_pos_x[slot];
                     target->col_prev_y[slot] = target->col_pos_y[slot];
@@ -405,8 +457,22 @@ bool trench_body_read_delta(const TrenchBodyTable *baseline, TrenchBodyTable *ta
                         memcpy(&(target->col_vel_z[slot]), &raw_up_vel_z, sizeof(int32_t));
                     }
                     if (trench_br_get_bits(br, 1u) != UINT64_C(0)) {
-                        uint32_t raw_up_yaw = (uint32_t)trench_br_get_bits(br, 32u);
-                        memcpy(&(target->col_yaw[slot]), &raw_up_yaw, sizeof(uint32_t));
+                        uint32_t raw_up_rot_x = (uint32_t)trench_br_get_bits(br, 32u);
+                        memcpy(&((target->col_rot[slot]).x), &raw_up_rot_x, sizeof(uint32_t));
+                        uint32_t raw_up_rot_y = (uint32_t)trench_br_get_bits(br, 32u);
+                        memcpy(&((target->col_rot[slot]).y), &raw_up_rot_y, sizeof(uint32_t));
+                        uint32_t raw_up_rot_z = (uint32_t)trench_br_get_bits(br, 32u);
+                        memcpy(&((target->col_rot[slot]).z), &raw_up_rot_z, sizeof(uint32_t));
+                        uint32_t raw_up_rot_w = (uint32_t)trench_br_get_bits(br, 32u);
+                        memcpy(&((target->col_rot[slot]).w), &raw_up_rot_w, sizeof(uint32_t));
+                    }
+                    if (trench_br_get_bits(br, 1u) != UINT64_C(0)) {
+                        uint32_t raw_up_scale_x = (uint32_t)trench_br_get_bits(br, 32u);
+                        memcpy(&((target->col_scale[slot]).x), &raw_up_scale_x, sizeof(uint32_t));
+                        uint32_t raw_up_scale_y = (uint32_t)trench_br_get_bits(br, 32u);
+                        memcpy(&((target->col_scale[slot]).y), &raw_up_scale_y, sizeof(uint32_t));
+                        uint32_t raw_up_scale_z = (uint32_t)trench_br_get_bits(br, 32u);
+                        memcpy(&((target->col_scale[slot]).z), &raw_up_scale_z, sizeof(uint32_t));
                     }
                     if (trench_br_get_bits(br, 1u) != UINT64_C(0)) {
                         target->col_flags[slot] = (uint32_t)trench_br_get_bits(br, 32u);
@@ -477,7 +543,8 @@ void trench_body_copy_snapshot(TrenchBodyTable *dst, const TrenchBodyTable *src)
         memcpy(dst->col_vel_x, src->col_vel_x, (size_t)hw * sizeof(dst->col_vel_x[0]));
         memcpy(dst->col_vel_y, src->col_vel_y, (size_t)hw * sizeof(dst->col_vel_y[0]));
         memcpy(dst->col_vel_z, src->col_vel_z, (size_t)hw * sizeof(dst->col_vel_z[0]));
-        memcpy(dst->col_yaw, src->col_yaw, (size_t)hw * sizeof(dst->col_yaw[0]));
+        memcpy(dst->col_rot, src->col_rot, (size_t)hw * sizeof(dst->col_rot[0]));
+        memcpy(dst->col_scale, src->col_scale, (size_t)hw * sizeof(dst->col_scale[0]));
         memcpy(dst->col_flags, src->col_flags, (size_t)hw * sizeof(dst->col_flags[0]));
         memcpy(dst->col_next_think_tick, src->col_next_think_tick, (size_t)hw * sizeof(dst->col_next_think_tick[0]));
     }
@@ -529,9 +596,27 @@ bool trench_body_write_save(const TrenchBodyTable *src, TrenchBitWriter *bw) {
             uint32_t raw_sv_vel_z = 0u;
             memcpy(&raw_sv_vel_z, &(src->col_vel_z[slot]), sizeof(uint32_t));
             trench_bw_put_bits(bw, (uint64_t)raw_sv_vel_z, 32u);
-            uint32_t raw_sv_yaw = 0u;
-            memcpy(&raw_sv_yaw, &(src->col_yaw[slot]), sizeof(uint32_t));
-            trench_bw_put_bits(bw, (uint64_t)raw_sv_yaw, 32u);
+            uint32_t raw_sv_rot_x = 0u;
+            memcpy(&raw_sv_rot_x, &((src->col_rot[slot]).x), sizeof(uint32_t));
+            trench_bw_put_bits(bw, (uint64_t)raw_sv_rot_x, 32u);
+            uint32_t raw_sv_rot_y = 0u;
+            memcpy(&raw_sv_rot_y, &((src->col_rot[slot]).y), sizeof(uint32_t));
+            trench_bw_put_bits(bw, (uint64_t)raw_sv_rot_y, 32u);
+            uint32_t raw_sv_rot_z = 0u;
+            memcpy(&raw_sv_rot_z, &((src->col_rot[slot]).z), sizeof(uint32_t));
+            trench_bw_put_bits(bw, (uint64_t)raw_sv_rot_z, 32u);
+            uint32_t raw_sv_rot_w = 0u;
+            memcpy(&raw_sv_rot_w, &((src->col_rot[slot]).w), sizeof(uint32_t));
+            trench_bw_put_bits(bw, (uint64_t)raw_sv_rot_w, 32u);
+            uint32_t raw_sv_scale_x = 0u;
+            memcpy(&raw_sv_scale_x, &((src->col_scale[slot]).x), sizeof(uint32_t));
+            trench_bw_put_bits(bw, (uint64_t)raw_sv_scale_x, 32u);
+            uint32_t raw_sv_scale_y = 0u;
+            memcpy(&raw_sv_scale_y, &((src->col_scale[slot]).y), sizeof(uint32_t));
+            trench_bw_put_bits(bw, (uint64_t)raw_sv_scale_y, 32u);
+            uint32_t raw_sv_scale_z = 0u;
+            memcpy(&raw_sv_scale_z, &((src->col_scale[slot]).z), sizeof(uint32_t));
+            trench_bw_put_bits(bw, (uint64_t)raw_sv_scale_z, 32u);
             trench_bw_put_bits(bw, (uint64_t)(src->col_flags[slot]), 32u);
             trench_bw_put_bits(bw, (uint64_t)(src->col_next_think_tick[slot]), 32u);
         }
@@ -602,8 +687,20 @@ bool trench_body_read_save(TrenchBodyTable *dst, TrenchBitReader *br) {
             memcpy(&(dst->col_vel_y[slot]), &raw_sv_vel_y, sizeof(int32_t));
             uint32_t raw_sv_vel_z = (uint32_t)trench_br_get_bits(br, 32u);
             memcpy(&(dst->col_vel_z[slot]), &raw_sv_vel_z, sizeof(int32_t));
-            uint32_t raw_sv_yaw = (uint32_t)trench_br_get_bits(br, 32u);
-            memcpy(&(dst->col_yaw[slot]), &raw_sv_yaw, sizeof(uint32_t));
+            uint32_t raw_sv_rot_x = (uint32_t)trench_br_get_bits(br, 32u);
+            memcpy(&((dst->col_rot[slot]).x), &raw_sv_rot_x, sizeof(uint32_t));
+            uint32_t raw_sv_rot_y = (uint32_t)trench_br_get_bits(br, 32u);
+            memcpy(&((dst->col_rot[slot]).y), &raw_sv_rot_y, sizeof(uint32_t));
+            uint32_t raw_sv_rot_z = (uint32_t)trench_br_get_bits(br, 32u);
+            memcpy(&((dst->col_rot[slot]).z), &raw_sv_rot_z, sizeof(uint32_t));
+            uint32_t raw_sv_rot_w = (uint32_t)trench_br_get_bits(br, 32u);
+            memcpy(&((dst->col_rot[slot]).w), &raw_sv_rot_w, sizeof(uint32_t));
+            uint32_t raw_sv_scale_x = (uint32_t)trench_br_get_bits(br, 32u);
+            memcpy(&((dst->col_scale[slot]).x), &raw_sv_scale_x, sizeof(uint32_t));
+            uint32_t raw_sv_scale_y = (uint32_t)trench_br_get_bits(br, 32u);
+            memcpy(&((dst->col_scale[slot]).y), &raw_sv_scale_y, sizeof(uint32_t));
+            uint32_t raw_sv_scale_z = (uint32_t)trench_br_get_bits(br, 32u);
+            memcpy(&((dst->col_scale[slot]).z), &raw_sv_scale_z, sizeof(uint32_t));
             dst->col_flags[slot] = (uint32_t)trench_br_get_bits(br, 32u);
             dst->col_next_think_tick[slot] = (uint32_t)trench_br_get_bits(br, 32u);
             if (br->overflow) {
@@ -1248,603 +1345,4 @@ const TrenchTableVTable trench_renderable_vtable = {
     trench_renderable_vt_copy_snapshot,
     trench_renderable_vt_write_save,
     trench_renderable_vt_read_save
-};
-
-/* ==========================================================================
- * Kind Implementation: iso_actor
- * ========================================================================== */
-
-const TrenchFieldMeta trench_iso_actor_fields[TRENCH_ISO_ACTOR_FIELD_COUNT] = {
-    { "parent", TRENCH_FIELD_HANDLE, 0u, offsetof(TrenchIsoActorTable, col_parent), sizeof(uint32_t), true, "body" },
-    { "hex_q", TRENCH_FIELD_I32, 1u, offsetof(TrenchIsoActorTable, col_hex_q), sizeof(int32_t), true, NULL },
-    { "hex_r", TRENCH_FIELD_I32, 2u, offsetof(TrenchIsoActorTable, col_hex_r), sizeof(int32_t), true, NULL },
-    { "elevation", TRENCH_FIELD_Q10_COORD, 3u, offsetof(TrenchIsoActorTable, col_elevation), sizeof(int32_t), true, NULL },
-    { "facing", TRENCH_FIELD_I32, 4u, offsetof(TrenchIsoActorTable, col_facing), sizeof(int32_t), true, NULL },
-    { "anim_clip", TRENCH_FIELD_U32, 5u, offsetof(TrenchIsoActorTable, col_anim_clip), sizeof(uint32_t), true, NULL },
-    { "anim_frame", TRENCH_FIELD_U32, 6u, offsetof(TrenchIsoActorTable, col_anim_frame), sizeof(uint32_t), true, NULL }
-};
-
-void trench_iso_actor_init(TrenchIsoActorTable *t) {
-    if (t == NULL) {
-        return;
-    }
-    memset(t, 0, sizeof(*t));
-    for (uint32_t i = 0u; i < TRENCH_ISO_ACTOR_CAPACITY; ++i) {
-        t->gen[i] = 1u;
-    }
-}
-
-bool trench_iso_actor_alive(const TrenchIsoActorTable *t, uint32_t h) {
-    if (t == NULL || h == TRENCH_HANDLE_NIL) {
-        return false;
-    }
-    uint32_t slot = trench_handle_slot(h);
-    uint16_t gen = trench_handle_gen(h);
-    if (slot >= TRENCH_ISO_ACTOR_CAPACITY || gen == 0u || t->gen[slot] != gen) {
-        return false;
-    }
-    return ((t->live[slot >> 6] >> (slot & 63u)) & UINT64_C(1)) != UINT64_C(0);
-}
-
-uint32_t trench_iso_actor_spawn(TrenchIsoActorTable *t) {
-    if (t == NULL) {
-        return TRENCH_HANDLE_NIL;
-    }
-    uint32_t slot = 0u;
-    if (t->free_count > 0u) {
-        t->free_count--;
-        slot = t->free_slots[t->free_count];
-    } else if (t->high_water < TRENCH_ISO_ACTOR_CAPACITY) {
-        slot = t->high_water;
-        t->high_water++;
-    } else {
-        return TRENCH_HANDLE_NIL;
-    }
-    uint32_t w = slot >> 6;
-    uint64_t bit = UINT64_C(1) << (slot & 63u);
-    t->live[w] |= bit;
-    t->awake[w] |= bit;
-    t->teleported[w] |= bit;
-    t->count++;
-    t->col_parent[slot] = 0u;
-    t->col_hex_q[slot] = 0;
-    t->col_hex_r[slot] = 0;
-    t->col_elevation[slot] = 0;
-    t->col_facing[slot] = 0;
-    t->col_anim_clip[slot] = 0u;
-    t->col_anim_frame[slot] = 0u;
-    return trench_handle_pack(t->gen[slot], slot);
-}
-
-bool trench_iso_actor_destroy(TrenchIsoActorTable *t, uint32_t h) {
-    if (!trench_iso_actor_alive(t, h)) {
-        return false;
-    }
-    uint32_t slot = trench_handle_slot(h);
-    uint32_t w = slot >> 6;
-    uint64_t mask = ~(UINT64_C(1) << (slot & 63u));
-    t->live[w] &= mask;
-    t->awake[w] &= mask;
-    t->teleported[w] &= mask;
-    t->gen[slot] = trench_handle_bump_gen(t->gen[slot]);
-    t->free_slots[t->free_count++] = slot;
-    t->count--;
-    return true;
-}
-
-void trench_iso_actor_snap_networked(TrenchIsoActorTable *t) {
-    if (t == NULL) {
-        return;
-    }
-    for (uint32_t w = 0u; w < TRENCH_ISO_ACTOR_WORDS; ++w) {
-        uint64_t live_word = t->live[w];
-        if (live_word == UINT64_C(0)) {
-            continue;
-        }
-        uint32_t base = w * 64u;
-        for (uint32_t b = 0u; b < 64u; ++b) {
-            if (((live_word >> b) & UINT64_C(1)) != UINT64_C(0)) {
-                uint32_t slot = base + b;
-                t->col_elevation[slot] = trench_q10_clamp24(t->col_elevation[slot]);
-            }
-        }
-    }
-}
-
-bool trench_iso_actor_write_delta(const TrenchIsoActorTable *baseline, const TrenchIsoActorTable *current, TrenchBitWriter *bw) {
-    if (baseline == NULL || current == NULL || bw == NULL || bw->overflow) {
-        return false;
-    }
-    for (uint32_t w = 0u; w < TRENCH_ISO_ACTOR_WORDS; ++w) {
-        uint64_t live1 = baseline->live[w];
-        uint64_t live2 = current->live[w];
-        uint64_t same_gen = UINT64_C(0);
-        uint64_t col_diff = UINT64_C(0);
-        uint32_t base = w * 64u;
-        uint64_t either_live = live1 | live2;
-        if (either_live != UINT64_C(0)) {
-            for (uint32_t b = 0u; b < 64u; ++b) {
-                uint64_t bit = UINT64_C(1) << b;
-                if ((either_live & bit) == UINT64_C(0)) {
-                    continue;
-                }
-                uint32_t slot = base + b;
-                bool sg = (baseline->gen[slot] == current->gen[slot]);
-                if (sg) {
-                    same_gen |= bit;
-                }
-                if (((live1 & live2) & bit) != UINT64_C(0) && sg) {
-                    bool diff = false;
-                    if (baseline->col_parent[slot] != current->col_parent[slot]) { diff = true; }
-                    if (baseline->col_hex_q[slot] != current->col_hex_q[slot]) { diff = true; }
-                    if (baseline->col_hex_r[slot] != current->col_hex_r[slot]) { diff = true; }
-                    if (trench_q10_encode24(baseline->col_elevation[slot]) != trench_q10_encode24(current->col_elevation[slot])) { diff = true; }
-                    if (baseline->col_facing[slot] != current->col_facing[slot]) { diff = true; }
-                    if (baseline->col_anim_clip[slot] != current->col_anim_clip[slot]) { diff = true; }
-                    if (baseline->col_anim_frame[slot] != current->col_anim_frame[slot]) { diff = true; }
-                    if (diff) {
-                        col_diff |= bit;
-                    }
-                }
-            }
-        }
-        uint64_t destroyed = trench_delta_destroyed(live1, live2, same_gen);
-        uint64_t spawned = trench_delta_spawned(live1, live2, same_gen);
-        uint64_t updated = trench_delta_updated(live1, live2, same_gen, col_diff);
-        bool block_changed = (destroyed | spawned | updated) != UINT64_C(0);
-        trench_bw_put_bits(bw, block_changed ? UINT64_C(1) : UINT64_C(0), 1u);
-        if (!block_changed) {
-            continue;
-        }
-        trench_bw_put_bits(bw, destroyed, 64u);
-        trench_bw_put_bits(bw, spawned, 64u);
-        trench_bw_put_bits(bw, updated, 64u);
-        uint64_t dead_only = destroyed & ~spawned;
-        if (dead_only != UINT64_C(0)) {
-            for (uint32_t b = 0u; b < 64u; ++b) {
-                if (((dead_only >> b) & UINT64_C(1)) != UINT64_C(0)) {
-                    uint32_t slot = base + b;
-                    trench_bw_put_bits(bw, (uint64_t)(current->gen[slot] & 0x0FFFu), 12u);
-                }
-            }
-        }
-        if (spawned != UINT64_C(0)) {
-            for (uint32_t b = 0u; b < 64u; ++b) {
-                if (((spawned >> b) & UINT64_C(1)) != UINT64_C(0)) {
-                    uint32_t slot = base + b;
-                    trench_bw_put_bits(bw, (uint64_t)(current->gen[slot] & 0x0FFFu), 12u);
-                    trench_bw_put_bits(bw, (uint64_t)(current->col_parent[slot]), 32u);
-                    uint32_t raw_sp_hex_q = 0u;
-                    memcpy(&raw_sp_hex_q, &(current->col_hex_q[slot]), sizeof(uint32_t));
-                    trench_bw_put_bits(bw, (uint64_t)raw_sp_hex_q, 32u);
-                    uint32_t raw_sp_hex_r = 0u;
-                    memcpy(&raw_sp_hex_r, &(current->col_hex_r[slot]), sizeof(uint32_t));
-                    trench_bw_put_bits(bw, (uint64_t)raw_sp_hex_r, 32u);
-                    trench_bw_put_bits(bw, (uint64_t)trench_q10_encode24(current->col_elevation[slot]), 24u);
-                    uint32_t raw_sp_facing = 0u;
-                    memcpy(&raw_sp_facing, &(current->col_facing[slot]), sizeof(uint32_t));
-                    trench_bw_put_bits(bw, (uint64_t)raw_sp_facing, 32u);
-                    trench_bw_put_bits(bw, (uint64_t)(current->col_anim_clip[slot]), 32u);
-                    trench_bw_put_bits(bw, (uint64_t)(current->col_anim_frame[slot]), 32u);
-                }
-            }
-        }
-        if (updated != UINT64_C(0)) {
-            for (uint32_t b = 0u; b < 64u; ++b) {
-                if (((updated >> b) & UINT64_C(1)) != UINT64_C(0)) {
-                    uint32_t slot = base + b;
-                    {
-                        bool field_changed = false;
-                        field_changed = (baseline->col_parent[slot] != current->col_parent[slot]);
-                        trench_bw_put_bits(bw, field_changed ? UINT64_C(1) : UINT64_C(0), 1u);
-                        if (field_changed) {
-                            trench_bw_put_bits(bw, (uint64_t)(current->col_parent[slot]), 32u);
-                        }
-                    }
-                    {
-                        bool field_changed = false;
-                        field_changed = (baseline->col_hex_q[slot] != current->col_hex_q[slot]);
-                        trench_bw_put_bits(bw, field_changed ? UINT64_C(1) : UINT64_C(0), 1u);
-                        if (field_changed) {
-                            uint32_t raw_up_hex_q = 0u;
-                            memcpy(&raw_up_hex_q, &(current->col_hex_q[slot]), sizeof(uint32_t));
-                            trench_bw_put_bits(bw, (uint64_t)raw_up_hex_q, 32u);
-                        }
-                    }
-                    {
-                        bool field_changed = false;
-                        field_changed = (baseline->col_hex_r[slot] != current->col_hex_r[slot]);
-                        trench_bw_put_bits(bw, field_changed ? UINT64_C(1) : UINT64_C(0), 1u);
-                        if (field_changed) {
-                            uint32_t raw_up_hex_r = 0u;
-                            memcpy(&raw_up_hex_r, &(current->col_hex_r[slot]), sizeof(uint32_t));
-                            trench_bw_put_bits(bw, (uint64_t)raw_up_hex_r, 32u);
-                        }
-                    }
-                    {
-                        bool field_changed = false;
-                        field_changed = (trench_q10_encode24(baseline->col_elevation[slot]) != trench_q10_encode24(current->col_elevation[slot]));
-                        trench_bw_put_bits(bw, field_changed ? UINT64_C(1) : UINT64_C(0), 1u);
-                        if (field_changed) {
-                            trench_bw_put_bits(bw, (uint64_t)trench_q10_encode24(current->col_elevation[slot]), 24u);
-                        }
-                    }
-                    {
-                        bool field_changed = false;
-                        field_changed = (baseline->col_facing[slot] != current->col_facing[slot]);
-                        trench_bw_put_bits(bw, field_changed ? UINT64_C(1) : UINT64_C(0), 1u);
-                        if (field_changed) {
-                            uint32_t raw_up_facing = 0u;
-                            memcpy(&raw_up_facing, &(current->col_facing[slot]), sizeof(uint32_t));
-                            trench_bw_put_bits(bw, (uint64_t)raw_up_facing, 32u);
-                        }
-                    }
-                    {
-                        bool field_changed = false;
-                        field_changed = (baseline->col_anim_clip[slot] != current->col_anim_clip[slot]);
-                        trench_bw_put_bits(bw, field_changed ? UINT64_C(1) : UINT64_C(0), 1u);
-                        if (field_changed) {
-                            trench_bw_put_bits(bw, (uint64_t)(current->col_anim_clip[slot]), 32u);
-                        }
-                    }
-                    {
-                        bool field_changed = false;
-                        field_changed = (baseline->col_anim_frame[slot] != current->col_anim_frame[slot]);
-                        trench_bw_put_bits(bw, field_changed ? UINT64_C(1) : UINT64_C(0), 1u);
-                        if (field_changed) {
-                            trench_bw_put_bits(bw, (uint64_t)(current->col_anim_frame[slot]), 32u);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    return !bw->overflow;
-}
-
-bool trench_iso_actor_read_delta(const TrenchIsoActorTable *baseline, TrenchIsoActorTable *target, TrenchBitReader *br) {
-    if (baseline == NULL || target == NULL || br == NULL || br->overflow) {
-        return false;
-    }
-    if (target != baseline) {
-        memcpy(target, baseline, sizeof(*target));
-    }
-    for (uint32_t w = 0u; w < TRENCH_ISO_ACTOR_WORDS; ++w) {
-        uint64_t live1 = target->live[w];
-        bool block_changed = (trench_br_get_bits(br, 1u) != UINT64_C(0));
-        if (br->overflow) {
-            return false;
-        }
-        if (!block_changed) {
-            continue;
-        }
-        uint64_t destroyed = trench_br_get_bits(br, 64u);
-        uint64_t spawned = trench_br_get_bits(br, 64u);
-        uint64_t updated = trench_br_get_bits(br, 64u);
-        if (br->overflow) {
-            return false;
-        }
-        if ((destroyed | spawned | updated) == UINT64_C(0) ||
-            (destroyed & ~live1) != UINT64_C(0) ||
-            (updated & (~live1 | destroyed | spawned)) != UINT64_C(0)) {
-            return false;
-        }
-        uint32_t base = w * 64u;
-        uint64_t dead_only = destroyed & ~spawned;
-        if (dead_only != UINT64_C(0)) {
-            for (uint32_t b = 0u; b < 64u; ++b) {
-                if (((dead_only >> b) & UINT64_C(1)) != UINT64_C(0)) {
-                    uint32_t slot = base + b;
-                    uint64_t bit = UINT64_C(1) << b;
-                    uint16_t decoded_gen = (uint16_t)(trench_br_get_bits(br, 12u) & 0x0FFFu);
-                    if (br->overflow || decoded_gen == 0u) {
-                        return false;
-                    }
-                    target->gen[slot] = decoded_gen;
-                    target->awake[w] &= ~bit;
-                    target->teleported[w] &= ~bit;
-                }
-            }
-        }
-        if (spawned != UINT64_C(0)) {
-            for (uint32_t b = 0u; b < 64u; ++b) {
-                if (((spawned >> b) & UINT64_C(1)) != UINT64_C(0)) {
-                    uint32_t slot = base + b;
-                    uint64_t bit = UINT64_C(1) << b;
-                    uint16_t decoded_gen = (uint16_t)(trench_br_get_bits(br, 12u) & 0x0FFFu);
-                    if (br->overflow || decoded_gen == 0u) {
-                        return false;
-                    }
-                    target->gen[slot] = decoded_gen;
-                    target->col_parent[slot] = (uint32_t)trench_br_get_bits(br, 32u);
-                    uint32_t raw_sp_hex_q = (uint32_t)trench_br_get_bits(br, 32u);
-                    memcpy(&(target->col_hex_q[slot]), &raw_sp_hex_q, sizeof(int32_t));
-                    uint32_t raw_sp_hex_r = (uint32_t)trench_br_get_bits(br, 32u);
-                    memcpy(&(target->col_hex_r[slot]), &raw_sp_hex_r, sizeof(int32_t));
-                    target->col_elevation[slot] = trench_q10_decode24((uint32_t)trench_br_get_bits(br, 24u));
-                    uint32_t raw_sp_facing = (uint32_t)trench_br_get_bits(br, 32u);
-                    memcpy(&(target->col_facing[slot]), &raw_sp_facing, sizeof(int32_t));
-                    target->col_anim_clip[slot] = (uint32_t)trench_br_get_bits(br, 32u);
-                    target->col_anim_frame[slot] = (uint32_t)trench_br_get_bits(br, 32u);
-                    target->awake[w] |= bit;
-                    target->teleported[w] |= bit;
-                }
-            }
-        }
-        if (updated != UINT64_C(0)) {
-            for (uint32_t b = 0u; b < 64u; ++b) {
-                if (((updated >> b) & UINT64_C(1)) != UINT64_C(0)) {
-                    uint32_t slot = base + b;
-                    if (trench_br_get_bits(br, 1u) != UINT64_C(0)) {
-                        target->col_parent[slot] = (uint32_t)trench_br_get_bits(br, 32u);
-                    }
-                    if (trench_br_get_bits(br, 1u) != UINT64_C(0)) {
-                        uint32_t raw_up_hex_q = (uint32_t)trench_br_get_bits(br, 32u);
-                        memcpy(&(target->col_hex_q[slot]), &raw_up_hex_q, sizeof(int32_t));
-                    }
-                    if (trench_br_get_bits(br, 1u) != UINT64_C(0)) {
-                        uint32_t raw_up_hex_r = (uint32_t)trench_br_get_bits(br, 32u);
-                        memcpy(&(target->col_hex_r[slot]), &raw_up_hex_r, sizeof(int32_t));
-                    }
-                    if (trench_br_get_bits(br, 1u) != UINT64_C(0)) {
-                        target->col_elevation[slot] = trench_q10_decode24((uint32_t)trench_br_get_bits(br, 24u));
-                    }
-                    if (trench_br_get_bits(br, 1u) != UINT64_C(0)) {
-                        uint32_t raw_up_facing = (uint32_t)trench_br_get_bits(br, 32u);
-                        memcpy(&(target->col_facing[slot]), &raw_up_facing, sizeof(int32_t));
-                    }
-                    if (trench_br_get_bits(br, 1u) != UINT64_C(0)) {
-                        target->col_anim_clip[slot] = (uint32_t)trench_br_get_bits(br, 32u);
-                    }
-                    if (trench_br_get_bits(br, 1u) != UINT64_C(0)) {
-                        target->col_anim_frame[slot] = (uint32_t)trench_br_get_bits(br, 32u);
-                    }
-                }
-            }
-        }
-        target->live[w] = trench_delta_reconstruct_live(live1, destroyed, spawned);
-        if (br->overflow) {
-            return false;
-        }
-    }
-    uint32_t new_count = 0u;
-    uint32_t new_high_water = 0u;
-    for (uint32_t w = 0u; w < TRENCH_ISO_ACTOR_WORDS; ++w) {
-        uint64_t lw = target->live[w];
-        if (lw == UINT64_C(0)) {
-            continue;
-        }
-        uint32_t base = w * 64u;
-        for (uint32_t b = 0u; b < 64u; ++b) {
-            if (((lw >> b) & UINT64_C(1)) != UINT64_C(0)) {
-                new_count++;
-                new_high_water = base + b + 1u;
-            }
-        }
-    }
-    target->count = new_count;
-    if (new_high_water > target->high_water) {
-        target->high_water = new_high_water;
-    }
-    if (target->high_water > TRENCH_ISO_ACTOR_CAPACITY) {
-        return false;
-    }
-    target->free_count = 0u;
-    for (uint32_t s = target->high_water; s > 0u; --s) {
-        uint32_t slot = s - 1u;
-        if (((target->live[slot >> 6] >> (slot & 63u)) & UINT64_C(1)) == UINT64_C(0)) {
-            target->free_slots[target->free_count++] = slot;
-        }
-    }
-    return !br->overflow;
-}
-
-void trench_iso_actor_copy_snapshot(TrenchIsoActorTable *dst, const TrenchIsoActorTable *src) {
-    if (dst == NULL || src == NULL || dst == src) {
-        return;
-    }
-    uint32_t hw = src->high_water;
-    if (hw > TRENCH_ISO_ACTOR_CAPACITY) {
-        hw = TRENCH_ISO_ACTOR_CAPACITY;
-    }
-    memcpy(dst->live, src->live, sizeof(dst->live));
-    memcpy(dst->awake, src->awake, sizeof(dst->awake));
-    memcpy(dst->teleported, src->teleported, sizeof(dst->teleported));
-    memcpy(dst->gen, src->gen, sizeof(dst->gen));
-    dst->free_count = 0u;
-    dst->high_water = hw;
-    dst->count = src->count;
-    if (hw > 0u) {
-        memcpy(dst->col_parent, src->col_parent, (size_t)hw * sizeof(dst->col_parent[0]));
-        memcpy(dst->col_hex_q, src->col_hex_q, (size_t)hw * sizeof(dst->col_hex_q[0]));
-        memcpy(dst->col_hex_r, src->col_hex_r, (size_t)hw * sizeof(dst->col_hex_r[0]));
-        memcpy(dst->col_elevation, src->col_elevation, (size_t)hw * sizeof(dst->col_elevation[0]));
-        memcpy(dst->col_facing, src->col_facing, (size_t)hw * sizeof(dst->col_facing[0]));
-        memcpy(dst->col_anim_clip, src->col_anim_clip, (size_t)hw * sizeof(dst->col_anim_clip[0]));
-        memcpy(dst->col_anim_frame, src->col_anim_frame, (size_t)hw * sizeof(dst->col_anim_frame[0]));
-    }
-}
-
-bool trench_iso_actor_write_save(const TrenchIsoActorTable *src, TrenchBitWriter *bw) {
-    if (src == NULL || bw == NULL || bw->overflow || src->high_water > TRENCH_ISO_ACTOR_CAPACITY) {
-        return false;
-    }
-    trench_bw_put_bits(bw, (uint64_t)src->high_water, 32u);
-    for (uint32_t w = 0u; w < TRENCH_ISO_ACTOR_WORDS; ++w) {
-        trench_bw_put_bits(bw, src->live[w], 64u);
-        trench_bw_put_bits(bw, src->awake[w], 64u);
-        trench_bw_put_bits(bw, src->teleported[w], 64u);
-    }
-    for (uint32_t slot = 0u; slot < src->high_water; ++slot) {
-        if (src->gen[slot] == 0u) {
-            return false;
-        }
-        trench_bw_put_bits(bw, (uint64_t)(src->gen[slot] & 0x0FFFu), 12u);
-    }
-    for (uint32_t slot = 0u; slot < src->high_water; ++slot) {
-        if (((src->live[slot >> 6] >> (slot & 63u)) & UINT64_C(1)) != UINT64_C(0)) {
-            trench_bw_put_bits(bw, (uint64_t)(src->col_parent[slot]), 32u);
-            uint32_t raw_sv_hex_q = 0u;
-            memcpy(&raw_sv_hex_q, &(src->col_hex_q[slot]), sizeof(uint32_t));
-            trench_bw_put_bits(bw, (uint64_t)raw_sv_hex_q, 32u);
-            uint32_t raw_sv_hex_r = 0u;
-            memcpy(&raw_sv_hex_r, &(src->col_hex_r[slot]), sizeof(uint32_t));
-            trench_bw_put_bits(bw, (uint64_t)raw_sv_hex_r, 32u);
-            uint32_t raw_sv_elevation = 0u;
-            memcpy(&raw_sv_elevation, &(src->col_elevation[slot]), sizeof(uint32_t));
-            trench_bw_put_bits(bw, (uint64_t)raw_sv_elevation, 32u);
-            uint32_t raw_sv_facing = 0u;
-            memcpy(&raw_sv_facing, &(src->col_facing[slot]), sizeof(uint32_t));
-            trench_bw_put_bits(bw, (uint64_t)raw_sv_facing, 32u);
-            trench_bw_put_bits(bw, (uint64_t)(src->col_anim_clip[slot]), 32u);
-            trench_bw_put_bits(bw, (uint64_t)(src->col_anim_frame[slot]), 32u);
-        }
-    }
-    return !bw->overflow;
-}
-
-bool trench_iso_actor_read_save(TrenchIsoActorTable *dst, TrenchBitReader *br) {
-    if (dst == NULL || br == NULL || br->overflow) {
-        return false;
-    }
-    trench_iso_actor_init(dst);
-    uint32_t hw = (uint32_t)trench_br_get_bits(br, 32u);
-    if (br->overflow || hw > TRENCH_ISO_ACTOR_CAPACITY) {
-        return false;
-    }
-    for (uint32_t w = 0u; w < TRENCH_ISO_ACTOR_WORDS; ++w) {
-        uint64_t lw = trench_br_get_bits(br, 64u);
-        uint64_t aw = trench_br_get_bits(br, 64u);
-        uint64_t tw = trench_br_get_bits(br, 64u);
-        if (br->overflow) {
-            return false;
-        }
-        if ((aw & ~lw) != UINT64_C(0) || (tw & ~lw) != UINT64_C(0)) {
-            return false;
-        }
-        uint32_t base = w * 64u;
-        if (base >= hw) {
-            if (lw != UINT64_C(0)) {
-                return false;
-            }
-        } else if ((hw - base) < 64u) {
-            if ((lw >> (hw - base)) != UINT64_C(0)) {
-                return false;
-            }
-        }
-        dst->live[w] = lw;
-        dst->awake[w] = aw;
-        dst->teleported[w] = tw;
-    }
-    for (uint32_t slot = 0u; slot < hw; ++slot) {
-        uint16_t g = (uint16_t)(trench_br_get_bits(br, 12u) & 0x0FFFu);
-        if (br->overflow || g == 0u) {
-            return false;
-        }
-        dst->gen[slot] = g;
-    }
-    uint32_t new_count = 0u;
-    for (uint32_t slot = 0u; slot < hw; ++slot) {
-        if (((dst->live[slot >> 6] >> (slot & 63u)) & UINT64_C(1)) != UINT64_C(0)) {
-            new_count++;
-            dst->col_parent[slot] = (uint32_t)trench_br_get_bits(br, 32u);
-            uint32_t raw_sv_hex_q = (uint32_t)trench_br_get_bits(br, 32u);
-            memcpy(&(dst->col_hex_q[slot]), &raw_sv_hex_q, sizeof(int32_t));
-            uint32_t raw_sv_hex_r = (uint32_t)trench_br_get_bits(br, 32u);
-            memcpy(&(dst->col_hex_r[slot]), &raw_sv_hex_r, sizeof(int32_t));
-            uint32_t raw_sv_elevation = (uint32_t)trench_br_get_bits(br, 32u);
-            memcpy(&(dst->col_elevation[slot]), &raw_sv_elevation, sizeof(int32_t));
-            uint32_t raw_sv_facing = (uint32_t)trench_br_get_bits(br, 32u);
-            memcpy(&(dst->col_facing[slot]), &raw_sv_facing, sizeof(int32_t));
-            dst->col_anim_clip[slot] = (uint32_t)trench_br_get_bits(br, 32u);
-            dst->col_anim_frame[slot] = (uint32_t)trench_br_get_bits(br, 32u);
-            if (br->overflow) {
-                return false;
-            }
-        }
-    }
-    dst->high_water = hw;
-    dst->count = new_count;
-    dst->free_count = 0u;
-    for (uint32_t s = hw; s > 0u; --s) {
-        uint32_t slot = s - 1u;
-        if (((dst->live[slot >> 6] >> (slot & 63u)) & UINT64_C(1)) == UINT64_C(0)) {
-            dst->free_slots[dst->free_count++] = slot;
-        }
-    }
-    return !br->overflow;
-}
-
-static const uint64_t *trench_iso_actor_vt_get_live(const void *table) {
-    return (table != NULL) ? ((const TrenchIsoActorTable *)table)->live : NULL;
-}
-
-static const uint16_t *trench_iso_actor_vt_get_gen(const void *table) {
-    return (table != NULL) ? ((const TrenchIsoActorTable *)table)->gen : NULL;
-}
-
-static uint32_t trench_iso_actor_vt_get_high_water(const void *table) {
-    return (table != NULL) ? ((const TrenchIsoActorTable *)table)->high_water : 0u;
-}
-
-static void trench_iso_actor_vt_init(void *table) {
-    trench_iso_actor_init((TrenchIsoActorTable *)table);
-}
-
-static bool trench_iso_actor_vt_alive(const void *table, uint32_t handle) {
-    return trench_iso_actor_alive((const TrenchIsoActorTable *)table, handle);
-}
-
-static uint32_t trench_iso_actor_vt_spawn(void *table) {
-    return trench_iso_actor_spawn((TrenchIsoActorTable *)table);
-}
-
-static bool trench_iso_actor_vt_destroy(void *table, uint32_t handle) {
-    return trench_iso_actor_destroy((TrenchIsoActorTable *)table, handle);
-}
-
-static void trench_iso_actor_vt_snap_networked(void *table) {
-    trench_iso_actor_snap_networked((TrenchIsoActorTable *)table);
-}
-
-static bool trench_iso_actor_vt_write_delta(const void *baseline, const void *current, TrenchBitWriter *bw) {
-    return trench_iso_actor_write_delta((const TrenchIsoActorTable *)baseline, (const TrenchIsoActorTable *)current, bw);
-}
-
-static bool trench_iso_actor_vt_read_delta(const void *baseline, void *target, TrenchBitReader *br) {
-    return trench_iso_actor_read_delta((const TrenchIsoActorTable *)baseline, (TrenchIsoActorTable *)target, br);
-}
-
-static void trench_iso_actor_vt_copy_snapshot(void *dst, const void *src) {
-    trench_iso_actor_copy_snapshot((TrenchIsoActorTable *)dst, (const TrenchIsoActorTable *)src);
-}
-
-static bool trench_iso_actor_vt_write_save(const void *src, TrenchBitWriter *bw) {
-    return trench_iso_actor_write_save((const TrenchIsoActorTable *)src, bw);
-}
-
-static bool trench_iso_actor_vt_read_save(void *dst, TrenchBitReader *br) {
-    return trench_iso_actor_read_save((TrenchIsoActorTable *)dst, br);
-}
-
-const TrenchTableVTable trench_iso_actor_vtable = {
-    "iso_actor",
-    TRENCH_ISO_ACTOR_KIND_ID,
-    TRENCH_ISO_ACTOR_CAPACITY,
-    sizeof(TrenchIsoActorTable),
-    trench_iso_actor_fields,
-    TRENCH_ISO_ACTOR_FIELD_COUNT,
-    trench_iso_actor_vt_get_live,
-    trench_iso_actor_vt_get_gen,
-    trench_iso_actor_vt_get_high_water,
-    trench_iso_actor_vt_init,
-    trench_iso_actor_vt_alive,
-    trench_iso_actor_vt_spawn,
-    trench_iso_actor_vt_destroy,
-    trench_iso_actor_vt_snap_networked,
-    trench_iso_actor_vt_write_delta,
-    trench_iso_actor_vt_read_delta,
-    trench_iso_actor_vt_copy_snapshot,
-    trench_iso_actor_vt_write_save,
-    trench_iso_actor_vt_read_save
 };

@@ -326,7 +326,7 @@ bool trench_world_register_table(TrenchWorld *w, const TrenchTableVTable *vt,
     if (w == NULL || vt == NULL || table_storage == NULL) {
         return false;
     }
-    if (vt->name == NULL || vt->name[0] == '\0' || vt->kind_id < 4u || vt->kind_id > 255u ||
+    if (vt->name == NULL || vt->name[0] == '\0' || vt->kind_id < 3u || vt->kind_id > 255u ||
         vt->capacity == 0u || (vt->capacity & 63u) != 0u || vt->capacity > 1048576u ||
         vt->byte_size == 0u || (vt->byte_size & (size_t)15u) != 0u ||
         (vt->field_count > 0u && vt->fields == NULL)) {
@@ -377,7 +377,6 @@ void trench_world_init(TrenchWorld *w) {
     memset(w, 0, sizeof(*w));
     trench_body_init(&w->bodies);
     trench_renderable_init(&w->renderables);
-    trench_iso_actor_init(&w->iso_actors);
 }
 
 void trench_world_rebuild_hierarchy(TrenchWorld *w) {
@@ -447,7 +446,8 @@ void trench_world_step(TrenchWorld *w, const TrenchInputCmd *inputs, uint32_t in
             ctx.vel_x = &w->bodies.col_vel_x[slot];
             ctx.vel_y = &w->bodies.col_vel_y[slot];
             ctx.vel_z = &w->bodies.col_vel_z[slot];
-            ctx.yaw = &w->bodies.col_yaw[slot];
+            ctx.rot = &w->bodies.col_rot[slot];
+            ctx.scale = &w->bodies.col_scale[slot];
             ctx.flags = &w->bodies.col_flags[slot];
             ctx.next_think_tick = &w->bodies.col_next_think_tick[slot];
             ctx.awake_word = &w->bodies.awake[word];
@@ -545,20 +545,6 @@ void trench_world_step(TrenchWorld *w, const TrenchInputCmd *inputs, uint32_t in
                 }
                 break;
             }
-            case TRENCH_CMD_SPAWN_ISO_ACTOR: {
-                if (cmd->arg0 != 0u && !trench_body_alive(&w->bodies, cmd->arg0)) {
-                    break;
-                }
-                uint32_t h = trench_iso_actor_spawn(&w->iso_actors);
-                if (h != TRENCH_HANDLE_NIL) {
-                    uint32_t aslot = trench_handle_slot(h);
-                    w->iso_actors.col_parent[aslot] = cmd->arg0;
-                    w->iso_actors.col_hex_q[aslot] = cmd->arg1;
-                    w->iso_actors.col_hex_r[aslot] = cmd->arg2;
-                    w->iso_actors.col_elevation[aslot] = cmd->arg3;
-                }
-                break;
-            }
             default:
                 break;
         }
@@ -578,7 +564,6 @@ void trench_world_step(TrenchWorld *w, const TrenchInputCmd *inputs, uint32_t in
             w->bodies.col_prev_z[slot] = w->bodies.col_pos_z[slot];
         }
     }
-    trench_iso_actor_snap_networked(&w->iso_actors);
     for (uint32_t i = 0u; i < w->ext_count; ++i) {
         if (w->ext_tables[i].vt != NULL && w->ext_tables[i].table != NULL) {
             w->ext_tables[i].vt->snap_networked(w->ext_tables[i].table);
@@ -605,7 +590,6 @@ void trench_world_ring_push(TrenchWorldRing *ring, const TrenchWorld *w) {
     s->valid = true;
     trench_body_copy_snapshot(&s->bodies, &w->bodies);
     trench_renderable_copy_snapshot(&s->renderables, &w->renderables);
-    trench_iso_actor_copy_snapshot(&s->iso_actors, &w->iso_actors);
     uint32_t ext_idx = 0u;
     for (uint32_t i = 0u; i < w->ext_count; ++i) {
         const TrenchTableVTable *vt = w->ext_tables[i].vt;
@@ -650,9 +634,6 @@ bool trench_world_ring_write_delta(const TrenchWorldRing *ring, uint32_t base_ti
         return false;
     }
     if (!trench_renderable_write_delta(&base->renderables, &current->renderables, &bw)) {
-        return false;
-    }
-    if (!trench_iso_actor_write_delta(&base->iso_actors, &current->iso_actors, &bw)) {
         return false;
     }
     for (uint32_t i = 0u; i < current->ext_count; ++i) {
@@ -737,9 +718,8 @@ bool trench_world_ring_read_delta(const TrenchWorldRing *ring, uint32_t base_tic
 
     TrenchBodyTable *tb = (TrenchBodyTable *)calloc(1, sizeof(*tb));
     TrenchRenderableTable *tr = (TrenchRenderableTable *)calloc(1, sizeof(*tr));
-    TrenchIsoActorTable *ti = (TrenchIsoActorTable *)calloc(1, sizeof(*ti));
     void *ext_tmp[TRENCH_MAX_EXT_TABLES] = {0};
-    bool alloc_ok = (tb != NULL && tr != NULL && ti != NULL);
+    bool alloc_ok = (tb != NULL && tr != NULL);
     for (uint32_t i = 0u; alloc_ok && i < target->ext_count; ++i) {
         if (base_exts[i] == NULL) {
             continue;
@@ -754,7 +734,6 @@ bool trench_world_ring_read_delta(const TrenchWorldRing *ring, uint32_t base_tic
     if (alloc_ok) {
         trench_body_init(tb);
         trench_renderable_init(tr);
-        trench_iso_actor_init(ti);
         for (uint32_t i = 0u; i < target->ext_count; ++i) {
             if (ext_tmp[i] != NULL) {
                 target->ext_tables[i].vt->init(ext_tmp[i]);
@@ -762,8 +741,7 @@ bool trench_world_ring_read_delta(const TrenchWorldRing *ring, uint32_t base_tic
         }
 
         ok = trench_body_read_delta(&base->bodies, tb, &br) &&
-             trench_renderable_read_delta(&base->renderables, tr, &br) &&
-             trench_iso_actor_read_delta(&base->iso_actors, ti, &br);
+             trench_renderable_read_delta(&base->renderables, tr, &br);
         for (uint32_t i = 0u; ok && i < target->ext_count; ++i) {
             if (base_exts[i] != NULL) {
                 ok = target->ext_tables[i].vt->read_delta(base_exts[i], ext_tmp[i], &br);
@@ -773,7 +751,6 @@ bool trench_world_ring_read_delta(const TrenchWorldRing *ring, uint32_t base_tic
         if (ok) {
             target->bodies = *tb;
             target->renderables = *tr;
-            target->iso_actors = *ti;
             for (uint32_t i = 0u; i < target->ext_count; ++i) {
                 if (ext_tmp[i] != NULL) {
                     memcpy(target->ext_tables[i].table, ext_tmp[i], target->ext_tables[i].vt->byte_size);
@@ -785,7 +762,6 @@ bool trench_world_ring_read_delta(const TrenchWorldRing *ring, uint32_t base_tic
     }
 
     free_ext_ptrs(ext_tmp, target->ext_count);
-    free(ti);
     free(tr);
     free(tb);
     return ok;
@@ -838,33 +814,28 @@ static uint32_t hash_field_meta(uint32_t h, const TrenchFieldMeta *f) {
 }
 
 uint32_t trench_world_schema_hash(const TrenchWorld *w) {
-    const char *const builtin_names[3] = {
+    const char *const builtin_names[2] = {
         "body",
-        "renderable",
-        "iso_actor"
+        "renderable"
     };
-    const uint32_t builtin_kinds[3] = {
+    const uint32_t builtin_kinds[2] = {
         TRENCH_BODY_KIND_ID,
-        TRENCH_RENDERABLE_KIND_ID,
-        TRENCH_ISO_ACTOR_KIND_ID
+        TRENCH_RENDERABLE_KIND_ID
     };
-    const uint32_t builtin_caps[3] = {
+    const uint32_t builtin_caps[2] = {
         TRENCH_BODY_CAPACITY,
-        TRENCH_RENDERABLE_CAPACITY,
-        TRENCH_ISO_ACTOR_CAPACITY
+        TRENCH_RENDERABLE_CAPACITY
     };
-    const TrenchFieldMeta *t[3] = {
+    const TrenchFieldMeta *t[2] = {
         trench_body_fields,
-        trench_renderable_fields,
-        trench_iso_actor_fields
+        trench_renderable_fields
     };
-    const uint32_t n[3] = {
+    const uint32_t n[2] = {
         TRENCH_BODY_FIELD_COUNT,
-        TRENCH_RENDERABLE_FIELD_COUNT,
-        TRENCH_ISO_ACTOR_FIELD_COUNT
+        TRENCH_RENDERABLE_FIELD_COUNT
     };
     uint32_t h = 2166136261u;
-    for (int k = 0; k < 3; ++k) {
+    for (int k = 0; k < 2; ++k) {
         for (const char *s = builtin_names[k]; *s != '\0'; ++s) {
             h ^= (uint8_t)*s;
             h *= 16777619u;
@@ -956,8 +927,7 @@ bool trench_world_write_save(const TrenchWorld *w, uint8_t *buf, size_t cap, siz
     }
     bool ok = !bw.overflow &&
               trench_body_write_save(&w->bodies, &bw) &&
-              trench_renderable_write_save(&w->renderables, &bw) &&
-              trench_iso_actor_write_save(&w->iso_actors, &bw);
+              trench_renderable_write_save(&w->renderables, &bw);
     for (uint32_t i = 0u; ok && i < w->ext_count; ++i) {
         ok = w->ext_tables[i].vt->write_save(w->ext_tables[i].table, &bw);
     }
@@ -1037,8 +1007,7 @@ bool trench_world_read_save(TrenchWorld *w, const uint8_t *data, size_t len) {
         }
         ok = !br.overflow &&
              trench_body_read_save(&scratch->bodies, &br) &&
-             trench_renderable_read_save(&scratch->renderables, &br) &&
-             trench_iso_actor_read_save(&scratch->iso_actors, &br);
+             trench_renderable_read_save(&scratch->renderables, &br);
         for (uint32_t i = 0u; ok && i < w->ext_count; ++i) {
             ok = w->ext_tables[i].vt->read_save(ext_scratch[i], &br);
         }
@@ -1091,7 +1060,7 @@ bool trench_world_save_file(const TrenchWorld *w, const char *path) {
         return false;
     }
     size_t cap = TRENCH_SAVE_HEADER_BYTES + 4u + sizeof(w->inbox_mask) + sizeof(w->inbox_tag) +
-                 sizeof(w->bodies) + sizeof(w->renderables) + sizeof(w->iso_actors) + 4096u;
+                 sizeof(w->bodies) + sizeof(w->renderables) + 4096u;
     for (uint32_t i = 0u; i < w->ext_count; ++i) {
         const TrenchTableVTable *vt = w->ext_tables[i].vt;
         size_t extra = vt->byte_size + ((size_t)(vt->capacity / 64u) + 1u) * 32u + 64u;
