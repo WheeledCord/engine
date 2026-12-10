@@ -49,6 +49,9 @@ bool trench_body_destroy(TrenchBodyTable *t, uint32_t h);
 void trench_body_snap_networked(TrenchBodyTable *t);
 bool trench_body_write_delta(const TrenchBodyTable *baseline, const TrenchBodyTable *current, TrenchBitWriter *bw);
 bool trench_body_read_delta(const TrenchBodyTable *baseline, TrenchBodyTable *target, TrenchBitReader *br);
+void trench_body_copy_snapshot(TrenchBodyTable *dst, const TrenchBodyTable *src);
+bool trench_body_write_save(const TrenchBodyTable *src, TrenchBitWriter *bw);
+bool trench_body_read_save(TrenchBodyTable *dst, TrenchBitReader *br);
 
 /* --- Kind: renderable (kindId=2, capacity=1024) --- */
 #define TRENCH_RENDERABLE_KIND_ID (2u)
@@ -82,6 +85,9 @@ bool trench_renderable_destroy(TrenchRenderableTable *t, uint32_t h);
 void trench_renderable_snap_networked(TrenchRenderableTable *t);
 bool trench_renderable_write_delta(const TrenchRenderableTable *baseline, const TrenchRenderableTable *current, TrenchBitWriter *bw);
 bool trench_renderable_read_delta(const TrenchRenderableTable *baseline, TrenchRenderableTable *target, TrenchBitReader *br);
+void trench_renderable_copy_snapshot(TrenchRenderableTable *dst, const TrenchRenderableTable *src);
+bool trench_renderable_write_save(const TrenchRenderableTable *src, TrenchBitWriter *bw);
+bool trench_renderable_read_save(TrenchRenderableTable *dst, TrenchBitReader *br);
 
 /* --- Kind: iso_actor (kindId=3, capacity=512) --- */
 #define TRENCH_ISO_ACTOR_KIND_ID (3u)
@@ -116,6 +122,9 @@ bool trench_iso_actor_destroy(TrenchIsoActorTable *t, uint32_t h);
 void trench_iso_actor_snap_networked(TrenchIsoActorTable *t);
 bool trench_iso_actor_write_delta(const TrenchIsoActorTable *baseline, const TrenchIsoActorTable *current, TrenchBitWriter *bw);
 bool trench_iso_actor_read_delta(const TrenchIsoActorTable *baseline, TrenchIsoActorTable *target, TrenchBitReader *br);
+void trench_iso_actor_copy_snapshot(TrenchIsoActorTable *dst, const TrenchIsoActorTable *src);
+bool trench_iso_actor_write_save(const TrenchIsoActorTable *src, TrenchBitWriter *bw);
+bool trench_iso_actor_read_save(TrenchIsoActorTable *dst, TrenchBitReader *br);
 
 #ifdef __cplusplus
 }

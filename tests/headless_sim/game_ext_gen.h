@@ -41,6 +41,9 @@ bool trench_game_state_destroy(TrenchGameStateTable *t, uint32_t h);
 void trench_game_state_snap_networked(TrenchGameStateTable *t);
 bool trench_game_state_write_delta(const TrenchGameStateTable *baseline, const TrenchGameStateTable *current, TrenchBitWriter *bw);
 bool trench_game_state_read_delta(const TrenchGameStateTable *baseline, TrenchGameStateTable *target, TrenchBitReader *br);
+void trench_game_state_copy_snapshot(TrenchGameStateTable *dst, const TrenchGameStateTable *src);
+bool trench_game_state_write_save(const TrenchGameStateTable *src, TrenchBitWriter *bw);
+bool trench_game_state_read_save(TrenchGameStateTable *dst, TrenchBitReader *br);
 
 /* --- Kind: unit (kindId=5, capacity=64) --- */
 #define TRENCH_UNIT_KIND_ID (5u)
@@ -77,6 +80,9 @@ bool trench_unit_destroy(TrenchUnitTable *t, uint32_t h);
 void trench_unit_snap_networked(TrenchUnitTable *t);
 bool trench_unit_write_delta(const TrenchUnitTable *baseline, const TrenchUnitTable *current, TrenchBitWriter *bw);
 bool trench_unit_read_delta(const TrenchUnitTable *baseline, TrenchUnitTable *target, TrenchBitReader *br);
+void trench_unit_copy_snapshot(TrenchUnitTable *dst, const TrenchUnitTable *src);
+bool trench_unit_write_save(const TrenchUnitTable *src, TrenchBitWriter *bw);
+bool trench_unit_read_save(TrenchUnitTable *dst, TrenchBitReader *br);
 
 /* --- Kind: projectile (kindId=6, capacity=128) --- */
 #define TRENCH_PROJECTILE_KIND_ID (6u)
@@ -108,6 +114,9 @@ bool trench_projectile_destroy(TrenchProjectileTable *t, uint32_t h);
 void trench_projectile_snap_networked(TrenchProjectileTable *t);
 bool trench_projectile_write_delta(const TrenchProjectileTable *baseline, const TrenchProjectileTable *current, TrenchBitWriter *bw);
 bool trench_projectile_read_delta(const TrenchProjectileTable *baseline, TrenchProjectileTable *target, TrenchBitReader *br);
+void trench_projectile_copy_snapshot(TrenchProjectileTable *dst, const TrenchProjectileTable *src);
+bool trench_projectile_write_save(const TrenchProjectileTable *src, TrenchBitWriter *bw);
+bool trench_projectile_read_save(TrenchProjectileTable *dst, TrenchBitReader *br);
 
 #ifdef __cplusplus
 }

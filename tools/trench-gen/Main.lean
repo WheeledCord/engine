@@ -1,5 +1,6 @@
 import TrenchGen.Spec
 import TrenchGen.Proofs
+import TrenchGen.ExtendedProofs
 import TrenchGen.EmitC
 import TrenchGen.EngineSchema
 import TrenchGen.ParseSchema
@@ -56,6 +57,7 @@ private def guardFromPath (path : System.FilePath) : String :=
 
 def main (args : List String) : IO UInt32 := do
   let _ := TrenchGen.Proofs.allEngineInvariantsHold
+  let _ := TrenchGen.ExtendedProofs.allExtendedInvariantsHold
   match parseArgs args with
   | .error msg =>
     IO.eprintln msg

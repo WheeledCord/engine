@@ -251,6 +251,7 @@ typedef struct TrenchBitWriter {
     uint8_t *buf;
     size_t cap;
     size_t bit_pos;
+    size_t bytes_cleared;
     bool overflow;
 } TrenchBitWriter;
 
@@ -268,27 +269,19 @@ static inline void trench_bw_init(TrenchBitWriter *bw, uint8_t *buf, size_t cap)
     bw->buf = buf;
     bw->cap = cap;
     bw->bit_pos = 0u;
+    bw->bytes_cleared = 0u;
     bw->overflow = false;
-    if (buf != NULL && cap > 0u) {
-        memset(buf, 0, cap);
-    }
 }
 
 static inline size_t trench_bw_bytes_written(const TrenchBitWriter *bw) {
     if (bw == NULL) {
         return 0u;
     }
-    return (bw->bit_pos + 7u) >> 3;
+    return (bw->bit_pos >> 3) + (((bw->bit_pos & 7u) != 0u) ? 1u : 0u);
 }
 
 static inline void trench_bw_put_bits(TrenchBitWriter *bw, uint64_t val, uint32_t bits) {
-    if (bw == NULL) {
-        return;
-    }
-    if (bw->overflow) {
-        return;
-    }
-    if (bits == 0u) {
+    if (bw == NULL || bw->overflow || bits == 0u) {
         return;
     }
     if (bits > 64u || bw->buf == NULL) {
@@ -300,12 +293,23 @@ static inline void trench_bw_put_bits(TrenchBitWriter *bw, uint64_t val, uint32_
         bw->overflow = true;
         return;
     }
-    for (uint32_t i = 0u; i < bits; ++i) {
+    size_t end_bit = bw->bit_pos + (size_t)bits;
+    size_t end_byte = (end_bit >> 3) + (((end_bit & 7u) != 0u) ? 1u : 0u);
+    while (bw->bytes_cleared < end_byte) {
+        bw->buf[bw->bytes_cleared++] = 0u;
+    }
+    uint64_t masked = (bits == 64u) ? val : (val & ((UINT64_C(1) << bits) - UINT64_C(1)));
+    uint32_t remaining = bits;
+    while (remaining > 0u) {
         size_t byte_idx = bw->bit_pos >> 3;
         uint32_t bit_idx = (uint32_t)(bw->bit_pos & 7u);
-        uint8_t bit = (uint8_t)((val >> i) & UINT64_C(1));
-        bw->buf[byte_idx] = (uint8_t)((bw->buf[byte_idx] & (uint8_t)(~(1u << bit_idx))) | (uint8_t)(bit << bit_idx));
-        bw->bit_pos++;
+        uint32_t avail = 8u - bit_idx;
+        uint32_t take = (remaining < avail) ? remaining : avail;
+        uint8_t chunk = (uint8_t)(masked & ((1u << take) - 1u));
+        bw->buf[byte_idx] |= (uint8_t)(chunk << bit_idx);
+        masked >>= take;
+        bw->bit_pos += (size_t)take;
+        remaining -= take;
     }
 }
 
@@ -334,12 +338,18 @@ static inline uint64_t trench_br_get_bits(TrenchBitReader *br, uint32_t bits) {
         return 0u;
     }
     uint64_t out = 0u;
-    for (uint32_t i = 0u; i < bits; ++i) {
+    uint32_t shift = 0u;
+    uint32_t remaining = bits;
+    while (remaining > 0u) {
         size_t byte_idx = br->bit_pos >> 3;
         uint32_t bit_idx = (uint32_t)(br->bit_pos & 7u);
-        uint64_t bit = (uint64_t)((br->buf[byte_idx] >> bit_idx) & 1u);
-        out |= (bit << i);
-        br->bit_pos++;
+        uint32_t avail = 8u - bit_idx;
+        uint32_t take = (remaining < avail) ? remaining : avail;
+        uint64_t chunk = (uint64_t)((br->buf[byte_idx] >> bit_idx) & ((1u << take) - 1u));
+        out |= (chunk << shift);
+        shift += take;
+        br->bit_pos += (size_t)take;
+        remaining -= take;
     }
     return out;
 }
@@ -365,6 +375,9 @@ typedef struct TrenchTableVTable {
     void (*snap_networked)(void *table);
     bool (*write_delta)(const void *baseline, const void *current, TrenchBitWriter *bw);
     bool (*read_delta)(const void *baseline, void *target, TrenchBitReader *br);
+    void (*copy_snapshot)(void *dst, const void *src);
+    bool (*write_save)(const void *src, TrenchBitWriter *bw);
+    bool (*read_save)(void *dst, TrenchBitReader *br);
 } TrenchTableVTable;
 
 #ifdef __cplusplus
