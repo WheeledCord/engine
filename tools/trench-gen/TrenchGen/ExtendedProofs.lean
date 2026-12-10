@@ -90,29 +90,6 @@ theorem e11_chunk_write_bounds :
   simp only [chunkWriteEnd]
   bv_decide
 
-theorem e12_iso_sightline_screen_invariant :
-    ∀ (u v h : BitVec 32),
-      isoScreenX (u + 2#32) (v + 3#32) = isoScreenX u v ∧
-      isoScreenY (u + 2#32) (v + 3#32) (h + 96#32) = isoScreenY u v h := by
-  intro u v h
-  simp only [isoScreenX, isoScreenY]
-  constructor <;> grind
-
-theorem e13_iso_sightline_depth_monotone :
-    ∀ (u v h : BitVec 32),
-      isoDepthScalar (u + 2#32) (v + 3#32) (h + 96#32) = isoDepthScalar u v h + 192#32 := by
-  intro u v h
-  simp only [isoDepthScalar]
-  bv_decide
-
-theorem e14_iso_uv_inverse_exact :
-    ∀ (u v : BitVec 32),
-      isoUnprojNumerU (isoScreenX u v) (isoScreenY u v 0#32) = (BitVec.ofInt 32 1536) * u ∧
-      isoUnprojNumerV (isoScreenX u v) (isoScreenY u v 0#32) = (BitVec.ofInt 32 1536) * v := by
-  intro u v
-  simp only [isoUnprojNumerU, isoUnprojNumerV, isoScreenX, isoScreenY]
-  constructor <;> grind
-
 theorem e15_bsearch_mid_bounds :
     ∀ (lo hi : BitVec 32),
       lo < hi → lo <= bsearchMid32 lo hi ∧ bsearchMid32 lo hi < hi := by
@@ -165,9 +142,6 @@ theorem allExtendedInvariantsHold : TrenchGen.ExtendedSpec.ExtendedEngineInvaria
     e10_chunk_mask_complete := e10_chunk_mask_complete
     e10b_chunk_mask_missing_rejects := e10b_chunk_mask_missing_rejects
     e11_chunk_write_bounds := e11_chunk_write_bounds
-    e12_iso_sightline_screen_invariant := e12_iso_sightline_screen_invariant
-    e13_iso_sightline_depth_monotone := e13_iso_sightline_depth_monotone
-    e14_iso_uv_inverse_exact := e14_iso_uv_inverse_exact
     e15_bsearch_mid_bounds := e15_bsearch_mid_bounds
     e16_clip_intersect_exact := e16_clip_intersect_exact
     e17_box_beats_strict_order := e17_box_beats_strict_order

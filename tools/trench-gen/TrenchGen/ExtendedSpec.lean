@@ -77,24 +77,7 @@ def chunkBitSet (mask : BitVec 64) (idx : BitVec 8) : Bool :=
 def chunkWriteEnd (index len : BitVec 16) : BitVec 32 :=
   index.zeroExtend 32 * 1300#32 + len.zeroExtend 32
 
-/-! ## 4. 2.5D Isometric Trimetric Sightline Nullspace & Exact UV Inverse (`core/iso_map.c`) -/
-
-def isoScreenX (u v : BitVec 32) : BitVec 32 :=
-  (BitVec.ofInt 32 (-48)) * u + (BitVec.ofInt 32 32) * v
-
-def isoScreenY (u v h : BitVec 32) : BitVec 32 :=
-  (BitVec.ofInt 32 12) * u + (BitVec.ofInt 32 24) * v - h
-
-def isoDepthScalar (u v h : BitVec 32) : BitVec 32 :=
-  (BitVec.ofInt 32 12) * u + (BitVec.ofInt 32 24) * v + h
-
-def isoUnprojNumerU (sx sy : BitVec 32) : BitVec 32 :=
-  (BitVec.ofInt 32 (-24)) * sx + (BitVec.ofInt 32 32) * sy
-
-def isoUnprojNumerV (sx sy : BitVec 32) : BitVec 32 :=
-  (BitVec.ofInt 32 12) * sx + (BitVec.ofInt 32 48) * sy
-
-/-! ## 5. Overflow-Free Binary Search, Scissor Clip Intersection, & Reverse-Z Total Order -/
+/-! ## 4. Overflow-Free Binary Search, Scissor Clip Intersection, & Reverse-Z Total Order -/
 
 def bsearchMid32 (lo hi : BitVec 32) : BitVec 32 :=
   lo + ((hi - lo) >>> 1)
@@ -170,17 +153,6 @@ structure ExtendedEngineInvariants : Prop where
     ∀ (index count len : BitVec 16),
       count <= 64#16 → index < count → len <= 1300#16 →
       chunkWriteEnd index len <= 83200#32
-  e12_iso_sightline_screen_invariant :
-    ∀ (u v h : BitVec 32),
-      isoScreenX (u + 2#32) (v + 3#32) = isoScreenX u v ∧
-      isoScreenY (u + 2#32) (v + 3#32) (h + 96#32) = isoScreenY u v h
-  e13_iso_sightline_depth_monotone :
-    ∀ (u v h : BitVec 32),
-      isoDepthScalar (u + 2#32) (v + 3#32) (h + 96#32) = isoDepthScalar u v h + 192#32
-  e14_iso_uv_inverse_exact :
-    ∀ (u v : BitVec 32),
-      isoUnprojNumerU (isoScreenX u v) (isoScreenY u v 0#32) = (BitVec.ofInt 32 1536) * u ∧
-      isoUnprojNumerV (isoScreenX u v) (isoScreenY u v 0#32) = (BitVec.ofInt 32 1536) * v
   e15_bsearch_mid_bounds :
     ∀ (lo hi : BitVec 32),
       lo < hi → lo <= bsearchMid32 lo hi ∧ bsearchMid32 lo hi < hi

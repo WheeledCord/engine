@@ -7,38 +7,31 @@ AR ?= ar
 BUILD := build/core
 RLSRC := $(BUILD)/raylib/src
 RLLIB := $(RLSRC)/libraylib.a
-# entry.c is the standard main. It sits in libtrench_render_gl21 like everything else: the linker
+# entry.c is the standard main. It sits in libtrench_render like everything else: the linker
 # takes it only when a program has no main of its own.
 CORE_SRC := $(wildcard core/*.c)
 CORE_OBJ := $(patsubst core/%.c,$(BUILD)/%.o,$(CORE_SRC))
 ENET_SRC := vendor/enet/callbacks.c vendor/enet/compress.c vendor/enet/host.c vendor/enet/list.c \
 	vendor/enet/packet.c vendor/enet/peer.c vendor/enet/protocol.c vendor/enet/unix.c
 ENET_OBJ := $(patsubst vendor/enet/%.c,$(BUILD)/vendor/enet_%.o,$(ENET_SRC))
-GAMEPLAY_SRC := $(wildcard gameplay/*.c)
-GAMEPLAY_OBJ_ALL := $(patsubst gameplay/%.c,$(BUILD)/gameplay_%.o,$(GAMEPLAY_SRC))
 SCRIPT_SRC := $(wildcard gameplay/script/*.c)
 SCRIPT_SRC_OBJ := $(patsubst gameplay/%.c,$(BUILD)/gameplay_%.o,$(SCRIPT_SRC))
 
-# ---- the seven module archives ------------------------------------------------------------------
-# The runtime is split from the authoring tools and from the graphics backend, so a program takes
-# only the parts it calls. libtrench_sim is 100% headless C99: no raylib, GL, X11, ufbx,
-# tinyfiledialogs or s7 at link time. The order below is the static-linker order: a module comes
-# before everything it depends on.
+# ---- the four module archives -------------------------------------------------------------------
+# libtrench_sim and libtrench_script are 100% headless C99: no raylib, GL or X11 at link time.
 SIM_CORE_OBJ := $(addprefix $(BUILD)/,file.o transform.o timer.o playback.o canvas.o \
-	camera2d.o collision2d.o fps_camera.o iso_grid.o waypoints.o rig_file.o network.o net_clock.o \
+	camera2d.o collision2d.o waypoints.o rig_file.o network.o net_clock.o \
 	trench_schema_gen.o bin_assets.o mealy_tick.o mealy_net.o)
 SIM_OBJ := $(SIM_CORE_OBJ) $(ENET_OBJ)
 AUDIO_OBJ := $(BUILD)/audio.o
 RENDER_OBJ := $(addprefix $(BUILD)/,capabilities.o shader.o frame_uniforms.o render_target.o \
-	texture.o font.o sprite_sheet.o pixel_draw.o mesh_builder.o skeleton.o animation.o collision3d.o \
+	texture.o font.o sprite_sheet.o mesh_builder.o skeleton.o animation.o collision3d.o \
 	particles.o render_queue.o world_draw.o diagnostics.o engine.o entry.o input.o)
-FPS_OBJ := $(BUILD)/viewmodel.o
-ISO_OBJ := $(addprefix $(BUILD)/,iso_map.o iso_wall.o gameplay_iso_move.o)
 SCRIPT_OBJ := $(SCRIPT_SRC_OBJ) $(BUILD)/vendor/s7.o
 # Every engine source lands in exactly one module archive: a new file nobody assigned stops the
 # build here instead of going missing at link time.
-MODULE_OBJ := $(SIM_OBJ) $(AUDIO_OBJ) $(RENDER_OBJ) $(FPS_OBJ) $(ISO_OBJ) $(SCRIPT_OBJ)
-ENGINE_OBJ := $(CORE_OBJ) $(GAMEPLAY_OBJ_ALL) $(SCRIPT_SRC_OBJ)
+MODULE_OBJ := $(SIM_OBJ) $(AUDIO_OBJ) $(RENDER_OBJ) $(SCRIPT_OBJ)
+ENGINE_OBJ := $(CORE_OBJ) $(SCRIPT_SRC_OBJ)
 UNASSIGNED_OBJ := $(filter-out $(MODULE_OBJ),$(ENGINE_OBJ))
 ifneq ($(UNASSIGNED_OBJ),)
 $(error engine sources assigned to no module archive (partition them in Makefile.core): $(UNASSIGNED_OBJ))
@@ -47,8 +40,7 @@ ASSIGNED_ENGINE_OBJ := $(filter $(ENGINE_OBJ),$(MODULE_OBJ))
 ifneq ($(words $(ASSIGNED_ENGINE_OBJ)),$(words $(sort $(ASSIGNED_ENGINE_OBJ))))
 $(error engine sources assigned to more than one module archive)
 endif
-MODULE_LIBS := $(BUILD)/libtrench_script.a \
-	$(BUILD)/libtrench_iso.a $(BUILD)/libtrench_fps.a $(BUILD)/libtrench_render_gl21.a \
+MODULE_LIBS := $(BUILD)/libtrench_script.a $(BUILD)/libtrench_render.a \
 	$(BUILD)/libtrench_audio.a $(BUILD)/libtrench_sim.a
 
 CFLAGS := -std=c99 -O2 -g -ffp-contract=off -Wall -Wextra -Wpedantic -Werror -DGRAPHICS_API_OPENGL_21 \
@@ -114,9 +106,7 @@ $(BUILD)/libtrench_$(1).a: $($(2)) Makefile.core
 endef
 $(eval $(call module_archive,sim,SIM_OBJ))
 $(eval $(call module_archive,audio,AUDIO_OBJ))
-$(eval $(call module_archive,render_gl21,RENDER_OBJ))
-$(eval $(call module_archive,fps,FPS_OBJ))
-$(eval $(call module_archive,iso,ISO_OBJ))
+$(eval $(call module_archive,render,RENDER_OBJ))
 $(eval $(call module_archive,script,SCRIPT_OBJ))
 # One declaration per executable test: target name, source root. Every program links the whole
 # engine, as a game does; the linker keeps only what it calls. Test sources deliberately live
@@ -148,15 +138,12 @@ $(BUILD)/headless_sim_test: $(BUILD)/headless_sim/main.o $(BUILD)/libtrench_sim.
 # tools' headers apart in include-authoring/, so a runtime project cannot reach them by accident.
 SDK ?= $(BUILD)/sdk
 PREFIX ?= $(HOME)/.local
-SDK_HEADERS := $(filter-out core/iso_wall_internal.h,$(wildcard core/*.h)) $(wildcard gameplay/*.h) \
-	$(wildcard gameplay/script/*.h)
-RUNTIME_HEADERS := $(filter core/%,$(SDK_HEADERS))
+RUNTIME_HEADERS := $(wildcard core/*.h)
 sdk: $(MODULE_LIBS) $(RLLIB) gameplay/script/trench_schema_gen.scm
 	rm -rf $(SDK)
 	mkdir -p $(SDK)/include/core $(SDK)/include/gameplay/script $(SDK)/lib/pkgconfig $(SDK)/bin \
 		$(SDK)/share/engine
 	cp $(RUNTIME_HEADERS) $(SDK)/include/core/
-	cp $(filter-out gameplay/script/%,$(filter gameplay/%.h,$(SDK_HEADERS))) $(SDK)/include/gameplay/ 2>/dev/null || true
 	cp gameplay/script/*.h $(SDK)/include/gameplay/script/
 	cp $(RLSRC)/raylib.h $(RLSRC)/raymath.h $(RLSRC)/rlgl.h $(SDK)/include/
 	cp $(MODULE_LIBS) $(RLLIB) $(SDK)/lib/

@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Compiled binary assets (.rig_c, .spr_c, .map_c, .font_c): one 16-byte-aligned chunk container
+/* Compiled binary assets (.rig_c, .spr_c, .font_c): one 16-byte-aligned chunk container
  * with verified headers, 100% headless C99 for libtrench_sim.a. Every section payload offset is
  * 16-byte aligned and every slice is bounds-checked with the overflow-safe validators from
  * core/trench_verified.h before a single byte of payload is handed to a caller.
@@ -29,7 +29,6 @@
 
 #define TRENCH_MAGIC_RIGC 0x43474952u /* "RIGC" */
 #define TRENCH_MAGIC_SPRC 0x43525053u /* "SPRC" */
-#define TRENCH_MAGIC_MAPC 0x4350414Du /* "MAPC" */
 #define TRENCH_MAGIC_FNTC 0x43544E46u /* "FNTC" */
 #define TRENCH_BIN_VERSION 1u
 
@@ -46,11 +45,8 @@
 #define TRENCH_TAG_POSE TRENCH_FOURCC('P', 'O', 'S', 'E') /* rig pose frames, 12 floats per bone */
 #define TRENCH_TAG_FRAM TRENCH_FOURCC('F', 'R', 'A', 'M') /* spr frame rects */
 #define TRENCH_TAG_PIXL TRENCH_FOURCC('P', 'I', 'X', 'L') /* spr/font RGBA8 pixels, stride 4 */
-#define TRENCH_TAG_HEAD TRENCH_FOURCC('H', 'E', 'A', 'D') /* map/font header record */
+#define TRENCH_TAG_HEAD TRENCH_FOURCC('H', 'E', 'A', 'D') /* font header record */
 #define TRENCH_TAG_GLYP TRENCH_FOURCC('G', 'L', 'Y', 'P') /* font glyph table */
-#define TRENCH_TAG_TERR TRENCH_FOURCC('T', 'E', 'R', 'R') /* map terrain layer, stride 1 */
-#define TRENCH_TAG_WALL TRENCH_FOURCC('W', 'A', 'L', 'L') /* map wall layer, stride 1 */
-#define TRENCH_TAG_PROP TRENCH_FOURCC('P', 'R', 'O', 'P') /* map prop layer, stride 4 */
 
 typedef struct TrenchBinHeader
 {
@@ -255,43 +251,6 @@ bool TrenchSprCWrite(const TrenchSprCData *spr, unsigned char **outBytes, uint32
  * @param out Receives the meta by value and pointers into the view's bytes; zeroed on failure.
  * @return True when TrenchSprCValidate passes; false otherwise. */
 bool TrenchSprCRead(const TrenchBinView *view, TrenchSprCData *out);
-
-/* ---- .map_c: layered map ---------------------------------------------------------------------- */
-
-typedef struct TrenchMapCHeader
-{
-    uint32_t width, height, levels, flags;
-} TrenchMapCHeader;
-
-typedef struct TrenchMapCData
-{
-    TrenchMapCHeader header;
-    const uint8_t *terrain;  /* width * height * levels cells, one byte each */
-    const uint8_t *walls;    /* width * height * levels cells, one byte each */
-    const uint32_t *props;   /* width * height * levels cells, one id each */
-} TrenchMapCData;
-
-typedef char TrenchMapCHeaderSizeCheck[(sizeof(TrenchMapCHeader) == 16) ? 1 : -1];
-
-/** @brief Validates a MAPC container's layer semantics on top of the verified slices.
- * @param view A view opened with TRENCH_MAGIC_MAPC.
- * @return True when width, height and levels are positive, width*height (64-bit) and the prop
- * byte count fit uint32_t, each layer holds exactly width*height*levels cells, and every layer
- * slice passes trench_check_aligned_slice. */
-bool TrenchMapCValidate(const TrenchBinView *view);
-
-/** @brief Writes a verified .map_c file.
- * @param map Data to write; layer arrays borrowed.
- * @param outBytes Receives malloc'd file bytes owned by the caller.
- * @param outSize Receives the byte count.
- * @return True on success; false on invalid data or allocation failure, outputs NULL/zero. */
-bool TrenchMapCWrite(const TrenchMapCData *map, unsigned char **outBytes, uint32_t *outSize);
-
-/** @brief Reads a validated .map_c into borrowed pointers.
- * @param view A view opened with TRENCH_MAGIC_MAPC.
- * @param out Receives the header by value and pointers into the view's bytes; zeroed on failure.
- * @return True when TrenchMapCValidate passes; false otherwise. */
-bool TrenchMapCRead(const TrenchBinView *view, TrenchMapCData *out);
 
 /* ---- .font_c: bitmap font --------------------------------------------------------------------- */
 

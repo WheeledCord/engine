@@ -60,25 +60,13 @@ write_pc "engine-render" \
     "Engine OpenGL 2.1+ renderer: shaders, textures, fonts, meshes, animation, application loop" \
     "engine-sim" \
     "-I\${includedir} -DGRAPHICS_API_OPENGL_21" \
-    "-L\${libdir} -ltrench_render_gl21 -lraylib -lm -lpthread -ldl -lGL -lX11"
+    "-L\${libdir} -ltrench_render -lraylib -lm -lpthread -ldl -lGL -lX11"
 
 write_pc "engine-core" \
     "Engine runtime (sim, render, audio)" \
     "engine-render engine-audio" \
     "-I\${includedir} -DGRAPHICS_API_OPENGL_21" \
     ""
-
-write_pc "engine-fps" \
-    "Engine first-person viewmodel" \
-    "engine-render" \
-    "-I\${includedir}" \
-    "-L\${libdir} -ltrench_fps"
-
-write_pc "engine-iso" \
-    "Engine isometric maps, walls and movement" \
-    "engine-render" \
-    "-I\${includedir}" \
-    "-L\${libdir} -ltrench_iso"
 
 write_pc "engine-script" \
     "Headless Scheme scripting over the simulation world, through s7" \
@@ -87,9 +75,9 @@ write_pc "engine-script" \
     "-L\${libdir} -ltrench_script -lm -ldl"
 
 write_pc "engine" \
-    "TrenchEngine C99 runtime with Scheme scripting" \
-    "engine-core engine-script engine-fps engine-iso" \
+    "TrenchEngine C99 4-archive genre-agnostic runtime (sim, render, audio, script)" \
+    "engine-core engine-script" \
     "-I\${includedir} -DGRAPHICS_API_OPENGL_21" \
     ""
 
-echo "engine pkg-config: wrote .pc packages into ${OUT_DIR}"
+echo "engine pkg-config: wrote 6 .pc packages into ${OUT_DIR}"

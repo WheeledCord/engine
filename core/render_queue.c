@@ -31,7 +31,7 @@ TrenchRenderPassTable TrenchRenderPassTableDefault(void)
     }
     t.passes[TRENCH_PASS_SHADOW].clear_depth = true;
     t.passes[TRENCH_PASS_WORLD_TRANS].depth_write = false;
-    t.passes[TRENCH_PASS_VIEWMODEL].clear_depth = true;
+    t.passes[TRENCH_PASS_OVERLAY].clear_depth = true;
     t.passes[TRENCH_PASS_UI].depth_test = false;
     t.passes[TRENCH_PASS_UI].depth_write = false;
     t.passes[TRENCH_PASS_POST].depth_test = false;
