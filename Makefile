@@ -1,9 +1,5 @@
-# The ordinary entry point. Keep Makefile.core as the implementation while projects and scripts
-# migrate; every target and variable (for example SDK= or PREFIX=) passes through unchanged.
-.DEFAULT_GOAL := all
-.PHONY: all
-all:
-	$(MAKE) -f Makefile.core all
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-%:
-	$(MAKE) -f Makefile.core $@
+include Makefile.core
