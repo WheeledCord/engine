@@ -4,15 +4,88 @@
 
 #include "animation.h"
 #include "capabilities.h"
+#include "core/trench_verified.h"
+#include "external/glad.h"
 #include "playback.h"
 #include "raymath.h"
 #include "rlgl.h"
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
+
+enum
+{
+    CPU_DIRTIED_VBO_CAP = 64
+};
+
+static unsigned int s_cpuDirtiedVbos[CPU_DIRTIED_VBO_CAP];
+static size_t s_cpuDirtiedVboNext;
+
+static void MarkVboCpuDirtied(unsigned int vbo0)
+{
+    if (!vbo0)
+        return;
+    for (size_t i = 0; i < CPU_DIRTIED_VBO_CAP; i++)
+    {
+        if (s_cpuDirtiedVbos[i] == vbo0)
+            return;
+    }
+    for (size_t i = 0; i < CPU_DIRTIED_VBO_CAP; i++)
+    {
+        if (s_cpuDirtiedVbos[i] == 0u)
+        {
+            s_cpuDirtiedVbos[i] = vbo0;
+            return;
+        }
+    }
+    s_cpuDirtiedVbos[s_cpuDirtiedVboNext] = vbo0;
+    s_cpuDirtiedVboNext = (s_cpuDirtiedVboNext + 1u) % CPU_DIRTIED_VBO_CAP;
+}
+
+static bool IsVboCpuDirtied(unsigned int vbo0)
+{
+    if (!vbo0)
+        return false;
+    for (size_t i = 0; i < CPU_DIRTIED_VBO_CAP; i++)
+    {
+        if (s_cpuDirtiedVbos[i] == vbo0)
+            return true;
+    }
+    return false;
+}
+
+static void ClearVboCpuDirtied(unsigned int vbo0)
+{
+    if (!vbo0)
+        return;
+    for (size_t i = 0; i < CPU_DIRTIED_VBO_CAP; i++)
+    {
+        if (s_cpuDirtiedVbos[i] == vbo0)
+            s_cpuDirtiedVbos[i] = 0u;
+    }
+}
+
+static void StreamOrphanVbo(unsigned int vboId, const void *data, size_t bytes)
+{
+    if (!vboId || !data || bytes == 0u || bytes > (size_t)INT_MAX)
+        return;
+    if (glad_glBindBuffer && glad_glBufferData && glad_glBufferSubData)
+    {
+        glBindBuffer(GL_ARRAY_BUFFER, vboId);
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)bytes, NULL, GL_STREAM_DRAW);
+        glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)bytes, data);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+    }
+    else
+    {
+        rlUpdateVertexBuffer(vboId, data, (int)bytes, 0);
+    }
+}
 static bool ClipValid(const Actor *a, int i)
 {
     return i >= 0 && i < a->clipCount;
@@ -58,10 +131,15 @@ static void Sample(Actor *a, Transform *out)
 }
 bool ActorInit(Actor *a, Model *model, const ActorClip *clips, int count)
 {
+    if (!a)
+        return false;
     *a = (Actor){0};
     if (!model || !clips || count < 1 ||
         !RigInit(&a->skeleton, model->bones, model->bindPose, model->boneCount))
+    {
+        *a = (Actor){0};
         return false;
+    }
     a->model = model;
     a->clips = clips;
     a->clipCount = count;
@@ -72,6 +150,7 @@ bool ActorInit(Actor *a, Model *model, const ActorClip *clips, int count)
             !anim->framePoses || !IsModelAnimationValid(*model, *anim))
         {
             TraceLog(LOG_ERROR, "Animation %d requires a matching skeleton and explicit positive FPS", i);
+            *a = (Actor){0};
             return false;
         }
         Transform local[CORE_BONE_CAPACITY];
@@ -79,6 +158,7 @@ bool ActorInit(Actor *a, Model *model, const ActorClip *clips, int count)
             if (!anim->framePoses[f] || !RigToLocal(&a->skeleton, anim->framePoses[f], local))
             {
                 TraceLog(LOG_ERROR, "Animation %d frame %d has a singular parent scale", i, f);
+                *a = (Actor){0};
                 return false;
             }
     }
@@ -92,6 +172,7 @@ bool ActorInit(Actor *a, Model *model, const ActorClip *clips, int count)
         if (m.boneCount != model->boneCount || !has_cpu_skin)
         {
             TraceLog(LOG_ERROR, "Mesh %d lacks required skinning buffers", i);
+            *a = (Actor){0};
             return false;
         }
         if (!has_gpu_skin)
@@ -101,13 +182,19 @@ bool ActorInit(Actor *a, Model *model, const ActorClip *clips, int count)
                 if (m.boneIds[v * 4 + k] >= model->boneCount)
                 {
                     TraceLog(LOG_ERROR, "Mesh %d has an out-of-range bone ID", i);
+                    *a = (Actor){0};
                     return false;
                 }
     }
     if (CorePreferCpuSkinning())
         a->cpuSkinning = true;
     a->aim = (ActorAim){NULL, 0, {0, 1, 0}, {1, 0, 0}, 75 * DEG2RAD, 45 * DEG2RAD, 7};
-    return ActorPlay(a, 0, true);
+    if (!ActorPlay(a, 0, true))
+    {
+        *a = (Actor){0};
+        return false;
+    }
+    return true;
 }
 int ActorBone(const Actor *a, const char *name)
 {
@@ -255,20 +342,26 @@ void ActorUploadPose(Actor *a, float alpha)
         }
         else
         {
-            /* Only restore bind-pose VBOs/animVertices if this Actor previously ran CPU skinning;
-               never MemFree animVertices here because raylib's loaders pre-allocate it and
-               UnloadMesh owns its lifetime. */
-            if (a->cpuStreamed && mesh->vertices)
+            /* Restore bind-pose VBOs/animVertices if this Actor or any sibling CPU-skinned Actor
+               previously streamed posed vertices into this shared mesh VBO. Never MemFree
+               animVertices here because raylib's loaders pre-allocate it and UnloadMesh owns it. */
+            unsigned int vbo0 = (mesh->vboId != NULL) ? mesh->vboId[0] : 0u;
+            if ((a->cpuStreamed || IsVboCpuDirtied(vbo0)) && mesh->vertices &&
+                mesh->vertexCount > 0 &&
+                (size_t)mesh->vertexCount <= (size_t)INT_MAX / (3u * sizeof(float)))
             {
                 size_t vbytes = (size_t)mesh->vertexCount * 3u * sizeof(float);
                 if (mesh->animVertices)
                     memcpy(mesh->animVertices, mesh->vertices, vbytes);
                 if (mesh->animNormals && mesh->normals)
                     memcpy(mesh->animNormals, mesh->normals, vbytes);
-                if (mesh->vboId && mesh->vboId[0])
-                    rlUpdateVertexBuffer(mesh->vboId[0], mesh->vertices, (int)vbytes, 0);
+                if (vbo0)
+                {
+                    StreamOrphanVbo(vbo0, mesh->vertices, vbytes);
+                    ClearVboCpuDirtied(vbo0);
+                }
                 if (mesh->vboId && mesh->vboId[2] && mesh->normals)
-                    rlUpdateVertexBuffer(mesh->vboId[2], mesh->normals, (int)vbytes, 0);
+                    StreamOrphanVbo(mesh->vboId[2], mesh->normals, vbytes);
             }
             if (mesh->boneMatrices)
                 memcpy(mesh->boneMatrices, a->matrices, sizeof(Matrix) * (size_t)a->skeleton.count);
@@ -284,24 +377,80 @@ void ActorSetCpuSkinning(Actor *a, bool enabled)
         a->cpuSkinning = enabled;
 }
 
+#if defined(__SSE2__)
+static inline void StoreVec3Sse2(float *dst, __m128 vec, bool is_last)
+{
+    if (!is_last)
+    {
+        _mm_storeu_ps(dst, vec);
+    }
+    else
+    {
+        _mm_store_ss(dst + 0, vec);
+        _mm_store_ss(dst + 1, _mm_shuffle_ps(vec, vec, _MM_SHUFFLE(1, 1, 1, 1)));
+        _mm_store_ss(dst + 2, _mm_movehl_ps(vec, vec));
+    }
+}
+#endif
+
 void ActorSkinMeshCpu(const Mesh *m, const Matrix *boneMatrices, int boneCount)
 {
     if (!m || !boneMatrices || boneCount <= 0 || m->vertexCount <= 0 || !m->vertices ||
         !m->boneIds || !m->boneWeights)
         return;
 
+    if ((size_t)m->vertexCount > (size_t)INT_MAX / (3u * sizeof(float)))
+        return;
+    size_t vbytes = (size_t)m->vertexCount * 3u * sizeof(float);
+
     Mesh *mut = (Mesh *)(uintptr_t)m;
     if (!mut->animVertices)
     {
-        mut->animVertices = (float *)MemAlloc((unsigned int)((size_t)mut->vertexCount * 3u * sizeof(float)));
+        mut->animVertices = (float *)MemAlloc((unsigned int)vbytes);
         if (!mut->animVertices)
             return;
     }
     if (mut->normals && !mut->animNormals)
     {
-        mut->animNormals = (float *)MemAlloc((unsigned int)((size_t)mut->vertexCount * 3u * sizeof(float)));
+        mut->animNormals = (float *)MemAlloc((unsigned int)vbytes);
         if (!mut->animNormals)
             return;
+    }
+
+    TRENCH_ALIGN16 float stackCols[CORE_BONE_CAPACITY][16];
+    void *rawHeapCols = NULL;
+    float (*boneCols)[16] = stackCols;
+    if (boneCount > CORE_BONE_CAPACITY)
+    {
+        if ((size_t)boneCount > (SIZE_MAX - 15u) / (16u * sizeof(float)))
+            return;
+        rawHeapCols = malloc((size_t)boneCount * 16u * sizeof(float) + 15u);
+        if (!rawHeapCols)
+            return;
+        uintptr_t alignedAddr = ((uintptr_t)rawHeapCols + 15u) & ~(uintptr_t)15u;
+        boneCols = (float (*)[16])alignedAddr;
+    }
+
+    for (int b = 0; b < boneCount; b++)
+    {
+        const Matrix *bm = &boneMatrices[b];
+        float *bc = boneCols[b];
+        bc[0] = bm->m0;
+        bc[1] = bm->m1;
+        bc[2] = bm->m2;
+        bc[3] = 0.0f;
+        bc[4] = bm->m4;
+        bc[5] = bm->m5;
+        bc[6] = bm->m6;
+        bc[7] = 0.0f;
+        bc[8] = bm->m8;
+        bc[9] = bm->m9;
+        bc[10] = bm->m10;
+        bc[11] = 0.0f;
+        bc[12] = bm->m12;
+        bc[13] = bm->m13;
+        bc[14] = bm->m14;
+        bc[15] = 0.0f;
     }
 
     const float *src_v = mut->vertices;
@@ -332,48 +481,70 @@ void ActorSkinMeshCpu(const Mesh *m, const Matrix *boneMatrices, int boneCount)
         float *vo = dst_v + (size_t)v * 3u;
 
 #if defined(__SSE2__)
-        const Matrix *m0 = &boneMatrices[i0];
-        __m128 w0v = _mm_set1_ps(w0);
-        __m128 r0 = _mm_mul_ps(_mm_loadu_ps(&m0->m0), w0v);
-        __m128 r1 = _mm_mul_ps(_mm_loadu_ps(&m0->m1), w0v);
-        __m128 r2 = _mm_mul_ps(_mm_loadu_ps(&m0->m2), w0v);
-        if (w1 != 0.0f)
+        bool is_last = (v + 1 == vcount);
+        __m128 c0, c1, c2, c3;
+        if (w1 == 0.0f && w2 == 0.0f && w3 == 0.0f)
         {
-            const Matrix *m1 = &boneMatrices[i1];
-            __m128 w1v = _mm_set1_ps(w1);
-            r0 = _mm_add_ps(r0, _mm_mul_ps(_mm_loadu_ps(&m1->m0), w1v));
-            r1 = _mm_add_ps(r1, _mm_mul_ps(_mm_loadu_ps(&m1->m1), w1v));
-            r2 = _mm_add_ps(r2, _mm_mul_ps(_mm_loadu_ps(&m1->m2), w1v));
+            const float *bc0 = boneCols[i0];
+            if (w0 == 1.0f)
+            {
+                c0 = _mm_load_ps(bc0 + 0);
+                c1 = _mm_load_ps(bc0 + 4);
+                c2 = _mm_load_ps(bc0 + 8);
+                c3 = _mm_load_ps(bc0 + 12);
+            }
+            else
+            {
+                __m128 w0v = _mm_set1_ps(w0);
+                c0 = _mm_mul_ps(_mm_load_ps(bc0 + 0), w0v);
+                c1 = _mm_mul_ps(_mm_load_ps(bc0 + 4), w0v);
+                c2 = _mm_mul_ps(_mm_load_ps(bc0 + 8), w0v);
+                c3 = _mm_mul_ps(_mm_load_ps(bc0 + 12), w0v);
+            }
         }
-        if (w2 != 0.0f)
+        else
         {
-            const Matrix *m2 = &boneMatrices[i2];
-            __m128 w2v = _mm_set1_ps(w2);
-            r0 = _mm_add_ps(r0, _mm_mul_ps(_mm_loadu_ps(&m2->m0), w2v));
-            r1 = _mm_add_ps(r1, _mm_mul_ps(_mm_loadu_ps(&m2->m1), w2v));
-            r2 = _mm_add_ps(r2, _mm_mul_ps(_mm_loadu_ps(&m2->m2), w2v));
+            const float *bc0 = boneCols[i0];
+            __m128 w0v = _mm_set1_ps(w0);
+            c0 = _mm_mul_ps(_mm_load_ps(bc0 + 0), w0v);
+            c1 = _mm_mul_ps(_mm_load_ps(bc0 + 4), w0v);
+            c2 = _mm_mul_ps(_mm_load_ps(bc0 + 8), w0v);
+            c3 = _mm_mul_ps(_mm_load_ps(bc0 + 12), w0v);
+            if (w1 != 0.0f)
+            {
+                const float *bc1 = boneCols[i1];
+                __m128 w1v = _mm_set1_ps(w1);
+                c0 = _mm_add_ps(c0, _mm_mul_ps(_mm_load_ps(bc1 + 0), w1v));
+                c1 = _mm_add_ps(c1, _mm_mul_ps(_mm_load_ps(bc1 + 4), w1v));
+                c2 = _mm_add_ps(c2, _mm_mul_ps(_mm_load_ps(bc1 + 8), w1v));
+                c3 = _mm_add_ps(c3, _mm_mul_ps(_mm_load_ps(bc1 + 12), w1v));
+            }
+            if (w2 != 0.0f)
+            {
+                const float *bc2 = boneCols[i2];
+                __m128 w2v = _mm_set1_ps(w2);
+                c0 = _mm_add_ps(c0, _mm_mul_ps(_mm_load_ps(bc2 + 0), w2v));
+                c1 = _mm_add_ps(c1, _mm_mul_ps(_mm_load_ps(bc2 + 4), w2v));
+                c2 = _mm_add_ps(c2, _mm_mul_ps(_mm_load_ps(bc2 + 8), w2v));
+                c3 = _mm_add_ps(c3, _mm_mul_ps(_mm_load_ps(bc2 + 12), w2v));
+            }
+            if (w3 != 0.0f)
+            {
+                const float *bc3 = boneCols[i3];
+                __m128 w3v = _mm_set1_ps(w3);
+                c0 = _mm_add_ps(c0, _mm_mul_ps(_mm_load_ps(bc3 + 0), w3v));
+                c1 = _mm_add_ps(c1, _mm_mul_ps(_mm_load_ps(bc3 + 4), w3v));
+                c2 = _mm_add_ps(c2, _mm_mul_ps(_mm_load_ps(bc3 + 8), w3v));
+                c3 = _mm_add_ps(c3, _mm_mul_ps(_mm_load_ps(bc3 + 12), w3v));
+            }
         }
-        if (w3 != 0.0f)
-        {
-            const Matrix *m3 = &boneMatrices[i3];
-            __m128 w3v = _mm_set1_ps(w3);
-            r0 = _mm_add_ps(r0, _mm_mul_ps(_mm_loadu_ps(&m3->m0), w3v));
-            r1 = _mm_add_ps(r1, _mm_mul_ps(_mm_loadu_ps(&m3->m1), w3v));
-            r2 = _mm_add_ps(r2, _mm_mul_ps(_mm_loadu_ps(&m3->m2), w3v));
-        }
-        __m128 r3 = _mm_setzero_ps();
-        _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
 
         __m128 px = _mm_set1_ps(vp[0]);
         __m128 py = _mm_set1_ps(vp[1]);
         __m128 pz = _mm_set1_ps(vp[2]);
-        __m128 pos = _mm_add_ps(_mm_add_ps(_mm_mul_ps(r0, px), _mm_mul_ps(r1, py)),
-                                _mm_add_ps(_mm_mul_ps(r2, pz), r3));
-        float ptmp[4];
-        _mm_storeu_ps(ptmp, pos);
-        vo[0] = ptmp[0];
-        vo[1] = ptmp[1];
-        vo[2] = ptmp[2];
+        __m128 pos = _mm_add_ps(_mm_add_ps(_mm_mul_ps(c0, px), _mm_mul_ps(c1, py)),
+                                _mm_add_ps(_mm_mul_ps(c2, pz), c3));
+        StoreVec3Sse2(vo, pos, is_last);
 
         if (src_n && dst_n)
         {
@@ -382,39 +553,60 @@ void ActorSkinMeshCpu(const Mesh *m, const Matrix *boneMatrices, int boneCount)
             __m128 nx = _mm_set1_ps(np[0]);
             __m128 ny = _mm_set1_ps(np[1]);
             __m128 nz = _mm_set1_ps(np[2]);
-            __m128 nrm = _mm_add_ps(_mm_mul_ps(r0, nx),
-                                    _mm_add_ps(_mm_mul_ps(r1, ny), _mm_mul_ps(r2, nz)));
-            float ntmp[4];
-            _mm_storeu_ps(ntmp, nrm);
-            no[0] = ntmp[0];
-            no[1] = ntmp[1];
-            no[2] = ntmp[2];
+            __m128 nrm = _mm_add_ps(_mm_mul_ps(c0, nx),
+                                    _mm_add_ps(_mm_mul_ps(c1, ny), _mm_mul_ps(c2, nz)));
+            StoreVec3Sse2(no, nrm, is_last);
         }
 #else
-        const Matrix *m0 = &boneMatrices[i0];
-        float b0 = m0->m0 * w0, b4 = m0->m4 * w0, b8 = m0->m8 * w0, b12 = m0->m12 * w0;
-        float b1 = m0->m1 * w0, b5 = m0->m5 * w0, b9 = m0->m9 * w0, b13 = m0->m13 * w0;
-        float b2 = m0->m2 * w0, b6 = m0->m6 * w0, b10 = m0->m10 * w0, b14 = m0->m14 * w0;
-        if (w1 != 0.0f)
+        const float *bc0 = boneCols[i0];
+        float b0, b1, b2, b4, b5, b6, b8, b9, b10, b12, b13, b14;
+        if (w1 == 0.0f && w2 == 0.0f && w3 == 0.0f)
         {
-            const Matrix *m1 = &boneMatrices[i1];
-            b0 += m1->m0 * w1; b4 += m1->m4 * w1; b8 += m1->m8 * w1; b12 += m1->m12 * w1;
-            b1 += m1->m1 * w1; b5 += m1->m5 * w1; b9 += m1->m9 * w1; b13 += m1->m13 * w1;
-            b2 += m1->m2 * w1; b6 += m1->m6 * w1; b10 += m1->m10 * w1; b14 += m1->m14 * w1;
+            if (w0 == 1.0f)
+            {
+                b0 = bc0[0];  b1 = bc0[1];  b2 = bc0[2];
+                b4 = bc0[4];  b5 = bc0[5];  b6 = bc0[6];
+                b8 = bc0[8];  b9 = bc0[9];  b10 = bc0[10];
+                b12 = bc0[12]; b13 = bc0[13]; b14 = bc0[14];
+            }
+            else
+            {
+                b0 = bc0[0] * w0;  b1 = bc0[1] * w0;  b2 = bc0[2] * w0;
+                b4 = bc0[4] * w0;  b5 = bc0[5] * w0;  b6 = bc0[6] * w0;
+                b8 = bc0[8] * w0;  b9 = bc0[9] * w0;  b10 = bc0[10] * w0;
+                b12 = bc0[12] * w0; b13 = bc0[13] * w0; b14 = bc0[14] * w0;
+            }
         }
-        if (w2 != 0.0f)
+        else
         {
-            const Matrix *m2 = &boneMatrices[i2];
-            b0 += m2->m0 * w2; b4 += m2->m4 * w2; b8 += m2->m8 * w2; b12 += m2->m12 * w2;
-            b1 += m2->m1 * w2; b5 += m2->m5 * w2; b9 += m2->m9 * w2; b13 += m2->m13 * w2;
-            b2 += m2->m2 * w2; b6 += m2->m6 * w2; b10 += m2->m10 * w2; b14 += m2->m14 * w2;
-        }
-        if (w3 != 0.0f)
-        {
-            const Matrix *m3 = &boneMatrices[i3];
-            b0 += m3->m0 * w3; b4 += m3->m4 * w3; b8 += m3->m8 * w3; b12 += m3->m12 * w3;
-            b1 += m3->m1 * w3; b5 += m3->m5 * w3; b9 += m3->m9 * w3; b13 += m3->m13 * w3;
-            b2 += m3->m2 * w3; b6 += m3->m6 * w3; b10 += m3->m10 * w3; b14 += m3->m14 * w3;
+            b0 = bc0[0] * w0;  b1 = bc0[1] * w0;  b2 = bc0[2] * w0;
+            b4 = bc0[4] * w0;  b5 = bc0[5] * w0;  b6 = bc0[6] * w0;
+            b8 = bc0[8] * w0;  b9 = bc0[9] * w0;  b10 = bc0[10] * w0;
+            b12 = bc0[12] * w0; b13 = bc0[13] * w0; b14 = bc0[14] * w0;
+            if (w1 != 0.0f)
+            {
+                const float *bc1 = boneCols[i1];
+                b0 += bc1[0] * w1;  b1 += bc1[1] * w1;  b2 += bc1[2] * w1;
+                b4 += bc1[4] * w1;  b5 += bc1[5] * w1;  b6 += bc1[6] * w1;
+                b8 += bc1[8] * w1;  b9 += bc1[9] * w1;  b10 += bc1[10] * w1;
+                b12 += bc1[12] * w1; b13 += bc1[13] * w1; b14 += bc1[14] * w1;
+            }
+            if (w2 != 0.0f)
+            {
+                const float *bc2 = boneCols[i2];
+                b0 += bc2[0] * w2;  b1 += bc2[1] * w2;  b2 += bc2[2] * w2;
+                b4 += bc2[4] * w2;  b5 += bc2[5] * w2;  b6 += bc2[6] * w2;
+                b8 += bc2[8] * w2;  b9 += bc2[9] * w2;  b10 += bc2[10] * w2;
+                b12 += bc2[12] * w2; b13 += bc2[13] * w2; b14 += bc2[14] * w2;
+            }
+            if (w3 != 0.0f)
+            {
+                const float *bc3 = boneCols[i3];
+                b0 += bc3[0] * w3;  b1 += bc3[1] * w3;  b2 += bc3[2] * w3;
+                b4 += bc3[4] * w3;  b5 += bc3[5] * w3;  b6 += bc3[6] * w3;
+                b8 += bc3[8] * w3;  b9 += bc3[9] * w3;  b10 += bc3[10] * w3;
+                b12 += bc3[12] * w3; b13 += bc3[13] * w3; b14 += bc3[14] * w3;
+            }
         }
         vo[0] = b0 * vp[0] + b4 * vp[1] + b8 * vp[2] + b12;
         vo[1] = b1 * vp[0] + b5 * vp[1] + b9 * vp[2] + b13;
@@ -431,10 +623,15 @@ void ActorSkinMeshCpu(const Mesh *m, const Matrix *boneMatrices, int boneCount)
 #endif
     }
 
+    free(rawHeapCols);
+
     if (mut->vboId && mut->vboId[0])
-        rlUpdateVertexBuffer(mut->vboId[0], mut->animVertices, mut->vertexCount * 3 * (int)sizeof(float), 0);
+    {
+        StreamOrphanVbo(mut->vboId[0], mut->animVertices, vbytes);
+        MarkVboCpuDirtied(mut->vboId[0]);
+    }
     if (mut->vboId && mut->vboId[2] && mut->animNormals)
-        rlUpdateVertexBuffer(mut->vboId[2], mut->animNormals, mut->vertexCount * 3 * (int)sizeof(float), 0);
+        StreamOrphanVbo(mut->vboId[2], mut->animNormals, vbytes);
 }
 Matrix ActorMatLerp(Matrix a, Matrix b, float u)
 {

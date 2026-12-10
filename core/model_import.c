@@ -241,7 +241,9 @@ static bool CullBones(Model *model, ModelAnimation *animations, int animationCou
     /* Anything a kept bone hangs from is kept too, or it would lose the motion it inherits. */
     for (int b = 0; b < count; b++)
         if (keep[b])
-            for (int p = model->bones[b].parent; p >= 0 && p < count && !keep[p]; p = model->bones[p].parent)
+            for (int p = model->bones[b].parent, steps = 0;
+                 p >= 0 && p < count && !keep[p] && steps < count;
+                 p = model->bones[p].parent, steps++)
                 keep[p] = true;
     int kept = 0;
     for (int b = 0; b < count; b++)
@@ -263,10 +265,12 @@ static bool CullBones(Model *model, ModelAnimation *animations, int animationCou
                 continue;
             BoneInfo bone = model->bones[b];
             /* Bound the walk like the ancestor closure above: a corrupt file can name a parent
-               past the end of the bone array. */
-            while (bone.parent >= 0 && bone.parent < count && !keep[bone.parent])
+               past the end of the bone array or form a cycle. */
+            for (int steps = 0;
+                 bone.parent >= 0 && bone.parent < count && !keep[bone.parent] && steps < count;
+                 steps++)
                 bone.parent = model->bones[bone.parent].parent;
-            bone.parent = (bone.parent >= 0 && bone.parent < count) ? map[bone.parent] : -1;
+            bone.parent = (bone.parent >= 0 && bone.parent < count && keep[bone.parent]) ? map[bone.parent] : -1;
             model->bones[to] = bone;
             model->bindPose[to] = model->bindPose[b];
             for (int a = 0; a < animationCount; a++)
@@ -861,14 +865,33 @@ static bool BuildNodeMesh(Builder *builder, const ufbx_node *node, const int *bo
     return ok;
 }
 
+#define FBX_MAX_SAMPLE_FRAMES 65536
+
+static bool SampleStackFrames(double begin, double end, float fps, int *out_intervals, int *out_frames)
+{
+    if (!isfinite(begin) || !isfinite(end) || !isfinite(fps) || fps <= 0.0f)
+        return false;
+    double span = (end - begin) * (double)fps;
+    if (!isfinite(span) || span > (double)(FBX_MAX_SAMPLE_FRAMES - 1))
+        return false;
+    int intervals = span > 0.0 ? (int)lround(span) : 0;
+    int frames = intervals > 0 ? intervals + 1 : 1;
+    if (frames < 1 || frames > FBX_MAX_SAMPLE_FRAMES)
+        return false;
+    *out_intervals = intervals;
+    *out_frames = frames;
+    return true;
+}
+
 /* A clip, as raylib wants it: the model-space pose of every bone at each sampled frame. */
 static bool SampleStack(const ufbx_scene *scene, const ufbx_anim_stack *stack, const ufbx_node **order,
                         const int *parent, int boneCount, const Model *model, float fps,
                         ModelAnimation *out)
 {
     double begin = stack->time_begin, end = stack->time_end;
-    int intervals = (int)lround((end - begin) * fps);
-    int frames = intervals > 0 ? intervals + 1 : 1;
+    int intervals = 0, frames = 0;
+    if (!SampleStackFrames(begin, end, fps, &intervals, &frames))
+        return false;
     if (!AllocateAnimation(out, stack->name.data, model, frames))
         return false;
     Matrix *global = malloc((size_t)boneCount * sizeof *global);
@@ -1100,8 +1123,49 @@ static bool SameBone(const char *a, const char *b)
     return !*a && !*b;
 }
 
+static void SanitizeSkeletonParents(Model *model)
+{
+    if (!model || model->boneCount <= 0 || !model->bones)
+        return;
+    int n = model->boneCount;
+    unsigned char *state = calloc((size_t)n, sizeof *state);
+    if (!state)
+        return;
+    for (int b = 0; b < n; b++)
+    {
+        int p = model->bones[b].parent;
+        if (p < 0 || p >= n || p == b)
+            model->bones[b].parent = -1;
+    }
+    for (int start = 0; start < n; start++)
+    {
+        if (state[start] == 2)
+            continue;
+        int cur = start;
+        int prev = -1;
+        while (cur >= 0 && cur < n && state[cur] == 0)
+        {
+            state[cur] = 1;
+            prev = cur;
+            cur = model->bones[cur].parent;
+        }
+        /* Detach the link that closes a cycle so every remaining chain terminates at -1. */
+        if (cur >= 0 && cur < n && state[cur] == 1 && prev >= 0)
+            model->bones[prev].parent = -1;
+        cur = start;
+        for (int steps = 0; cur >= 0 && cur < n && state[cur] == 1 && steps < n; steps++)
+        {
+            state[cur] = 2;
+            cur = model->bones[cur].parent;
+        }
+    }
+    free(state);
+}
+
 static Matrix *BindLocals(const Model *model)
 {
+    if (!model || model->boneCount <= 0 || !model->bones || !model->bindPose)
+        return NULL;
     Matrix *local = malloc((size_t)model->boneCount * sizeof *local);
     if (!local)
         return NULL;
@@ -1109,7 +1173,9 @@ static Matrix *BindLocals(const Model *model)
     {
         Matrix global = FromTransform(model->bindPose[b]);
         int p = model->bones[b].parent;
-        local[b] = p >= 0 ? MatrixMultiply(global, MatrixInvert(FromTransform(model->bindPose[p]))) : global;
+        local[b] = (p >= 0 && p < model->boneCount)
+                       ? MatrixMultiply(global, MatrixInvert(FromTransform(model->bindPose[p])))
+                       : global;
     }
     return local;
 }
@@ -1121,13 +1187,21 @@ static Matrix *BindLocals(const Model *model)
 static void Retarget(const Model *target, const Matrix *bindLocal, const int *source, const Matrix *sourceLocal,
                      const Matrix *sourceRest, Transform *pose)
 {
-    Matrix *global = malloc((size_t)target->boneCount * sizeof *global);
-    if (!global)
+    int n = target->boneCount;
+    if (n <= 0)
+        return;
+    Matrix *global = malloc((size_t)n * sizeof *global);
+    unsigned char *state = calloc((size_t)n, sizeof *state);
+    int *chain = malloc((size_t)n * sizeof *chain);
+    if (!global || !state || !chain)
     {
+        free(global);
+        free(state);
+        free(chain);
         TraceLog(LOG_WARNING, "MODEL: retarget ran out of memory; the frame keeps its bind pose");
         return;
     }
-    for (int b = 0; b < target->boneCount; b++)
+    for (int b = 0; b < n; b++)
     {
         int p = target->bones[b].parent;
         Matrix local = bindLocal[b];
@@ -1136,9 +1210,12 @@ static void Retarget(const Model *target, const Matrix *bindLocal, const int *so
             Transform animated = ToTransform(sourceLocal[source[b]]);
             Transform rest = ToTransform(bindLocal[b]);
             bool topmost = true;
-            for (int q = p; q >= 0; q = target->bones[q].parent)
+            for (int q = p, steps = 0; q >= 0 && q < n && steps < n; q = target->bones[q].parent, steps++)
                 if (source[q] >= 0)
+                {
                     topmost = false;
+                    break;
+                }
             if (!topmost)
                 animated.translation = rest.translation;
             else if (sourceRest)
@@ -1149,9 +1226,34 @@ static void Retarget(const Model *target, const Matrix *bindLocal, const int *so
             animated.scale = rest.scale;
             local = FromTransform(animated);
         }
-        global[b] = p >= 0 ? MatrixMultiply(local, global[p]) : local;
-        pose[b] = ToTransform(global[b]);
+        global[b] = local;
     }
+    /* Resolve parents before children regardless of bone index ordering, breaking cycles/invalid
+       parents safely so global[p] is never read uninitialized. */
+    for (int start = 0; start < n; start++)
+    {
+        if (state[start] == 2)
+            continue;
+        int top = 0;
+        int cur = start;
+        while (cur >= 0 && cur < n && state[cur] == 0 && top < n)
+        {
+            state[cur] = 1;
+            chain[top++] = cur;
+            cur = target->bones[cur].parent;
+        }
+        while (top > 0)
+        {
+            int b = chain[--top];
+            int p = target->bones[b].parent;
+            if (p >= 0 && p < n && state[p] == 2)
+                global[b] = MatrixMultiply(global[b], global[p]);
+            state[b] = 2;
+            pose[b] = ToTransform(global[b]);
+        }
+    }
+    free(chain);
+    free(state);
     free(global);
 }
 
@@ -1181,7 +1283,6 @@ int ModelImportAnimations(ImportedModel *m, const char *path, const ModelImportO
             free(source);
             return -1;
         }
-        const ufbx_node **nodes = malloc(scene->nodes.count * sizeof *nodes);
         Matrix *local = malloc(scene->nodes.count * sizeof *local);
         Matrix *rest = malloc(scene->nodes.count * sizeof *rest);
         for (size_t n = 0; rest && n < scene->nodes.count; n++)
@@ -1189,19 +1290,21 @@ int ModelImportAnimations(ImportedModel *m, const char *path, const ModelImportO
         for (int b = 0; b < m->model.boneCount; b++)
         {
             source[b] = -1;
-            for (size_t n = 0; nodes && n < scene->nodes.count && source[b] < 0; n++)
+            for (size_t n = 0; n < scene->nodes.count && source[b] < 0; n++)
                 if (!scene->nodes.data[n]->is_root && SameBone(m->model.bones[b].name, scene->nodes.data[n]->name.data))
                 {
                     source[b] = (int)n;
                     matched++;
                 }
         }
-        if (nodes && local && matched > 0 && GrowAnimations(m, (int)scene->anim_stacks.count))
+        if (local && matched > 0 && GrowAnimations(m, (int)scene->anim_stacks.count))
             for (size_t s = 0; s < scene->anim_stacks.count; s++)
             {
                 const ufbx_anim_stack *stack = scene->anim_stacks.data[s];
-                int intervals = (int)lround((stack->time_end - stack->time_begin) * options->sampleFps);
-                int frames = intervals > 0 ? intervals + 1 : 1;
+                int intervals = 0, frames = 0;
+                if (!SampleStackFrames(stack->time_begin, stack->time_end, options->sampleFps,
+                                       &intervals, &frames))
+                    continue;
                 ModelAnimation *animation = &m->animations[m->animationCount];
                 /* Mixamo names every clip "mixamo.com" and other exporters "Take 001"; a file holding
                    one clip is better known by the file's own name. */
@@ -1227,7 +1330,6 @@ int ModelImportAnimations(ImportedModel *m, const char *path, const ModelImportO
                 m->clipFps[m->animationCount] = options->sampleFps;
                 m->animationCount++;
             }
-        free(nodes);
         free(local);
         free(rest);
         ufbx_free_scene(scene);
@@ -1235,6 +1337,7 @@ int ModelImportAnimations(ImportedModel *m, const char *path, const ModelImportO
     else
     {
         Model other = LoadModel(path);
+        SanitizeSkeletonParents(&other);
         int count = 0;
         ModelAnimation *clips = LoadModelAnimations(path, &count);
         /* Zeroed, not merely allocated: the per-frame write loop is bounded by the clip's own
@@ -1267,7 +1370,9 @@ int ModelImportAnimations(ImportedModel *m, const char *path, const ModelImportO
                     {
                         Matrix g = FromTransform(clips[c].framePoses[f][o]);
                         int p = other.bones[o].parent;
-                        local[o] = p >= 0 ? MatrixMultiply(g, MatrixInvert(FromTransform(clips[c].framePoses[f][p]))) : g;
+                        local[o] = (p >= 0 && p < clips[c].boneCount)
+                                       ? MatrixMultiply(g, MatrixInvert(FromTransform(clips[c].framePoses[f][p])))
+                                       : g;
                     }
                     Retarget(&m->model, bindLocal, source, local, rest, animation->framePoses[f]);
                 }
@@ -1340,6 +1445,7 @@ bool ModelImport(ImportedModel *out, const char *path, const ModelImportOptions 
     else
     {
         out->model = LoadModel(path);
+        SanitizeSkeletonParents(&out->model);
         ok = out->model.meshCount > 0;
         if (ok && out->model.boneCount > 0)
         {

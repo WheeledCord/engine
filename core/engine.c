@@ -5,6 +5,8 @@
 #include "engine.h"
 #include "file.h"
 #include "diagnostics_internal.h"
+#include "core/world_draw.h"
+#include "core/collision3d.h"
 #include <math.h>
 #include <string.h>
 static EngineInput PollInput(void)
@@ -57,6 +59,11 @@ const EngineConfig *EngineRunningConfig(void) { return runningConfig; }
 int EngineRunApplication(const EngineApplication *application)
 {
     if (!application) { TraceLog(LOG_ERROR, "Engine: missing application descriptor"); return 1; }
+    if (runningConfig != NULL)
+    {
+        TraceLog(LOG_ERROR, "Engine: EngineRunApplication is not re-entrant");
+        return 1;
+    }
     const EngineConfig *c = &application->config;
     const EngineProject *p = &application->callbacks;
     void *context = application->context;
@@ -74,13 +81,13 @@ int EngineRunApplication(const EngineApplication *application)
     SetExitKey(KEY_NULL);
     SetTargetFPS(c->targetFps);
     if (!CoreCheckCapabilities(c->requirements)) { CloseWindow(); runningConfig = NULL; return 1; }
+    CoreDiagnostics diagnostics = {0};
+    CoreDiagnosticsSetCurrent(&diagnostics);
     bool initialised = !p->Init || p->Init(context);
     if (!initialised)
         TraceLog(LOG_ERROR, "Engine: the project's Init returned false; shutting down");
     int result = initialised ? 0 : 1;
     double last = GetTime(), accumulator = 0;
-    CoreDiagnostics diagnostics = {0};
-    CoreDiagnosticsSetCurrent(&diagnostics);
     EngineInput pending = {0};
     bool running = initialised;
     double lastActivity = last;
@@ -89,6 +96,8 @@ int EngineRunApplication(const EngineApplication *application)
     while (running && !WindowShouldClose())
     {
         double now = GetTime(), dt = now - last;
+        if (!isfinite(dt) || dt < 0.0)
+            dt = 0.0;
         diagnostics.frameDt = dt;
         diagnostics.updates = 0;
         diagnostics.frames++;
@@ -117,21 +126,26 @@ int EngineRunApplication(const EngineApplication *application)
         }
         EngineInputRoute(&pending, &frame, capture);
         float alpha = 1;
-        if (c->fixed_dt > 0)
+        if (c->fixed_dt >= 1e-6)
         {
             accumulator += dt;
-            while (accumulator >= c->fixed_dt && running)
+            int steps = 0;
+            while (accumulator >= c->fixed_dt && running && steps < 32)
             {
                 running = !p->Update || p->Update(context, c->fixed_dt, &pending);
                 diagnostics.updates++;
                 EngineInputDrain(&pending);
                 accumulator -= c->fixed_dt;
+                steps++;
             }
+            if (steps >= 32 && accumulator >= c->fixed_dt)
+                accumulator = 0.0;
             alpha = (float)(accumulator / c->fixed_dt);
         }
         else
         {
             running = !p->Update || p->Update(context, dt, &pending);
+            diagnostics.updates++;
             EngineInputDrain(&pending);
         }
         diagnostics.fixedBacklog = accumulator;
@@ -165,6 +179,10 @@ int EngineRunApplication(const EngineApplication *application)
         }
     }
     if (p->Shutdown) p->Shutdown(context);
+    if (eventWaiting)
+        DisableEventWaiting();
+    WorldDrawShutdown();
+    CoreCollision3DInvalidateCache();
     CloseWindow();
     runningConfig = NULL;
     CoreDiagnosticsSetCurrent(NULL);

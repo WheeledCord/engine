@@ -2,6 +2,22 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 #include "transform.h"
+#include <math.h>
+
+static bool Vec2Finite(Vector2 v)
+{
+    return isfinite(v.x) && isfinite(v.y);
+}
+
+static bool Vec3Finite(Vector3 v)
+{
+    return isfinite(v.x) && isfinite(v.y) && isfinite(v.z);
+}
+
+static bool QuatFinite(Quaternion q)
+{
+    return isfinite(q.x) && isfinite(q.y) && isfinite(q.z) && isfinite(q.w);
+}
 
 Transform TransformIdentity(void)
 {
@@ -20,17 +36,22 @@ Vector3 TransformInverseDirection(Transform t, Vector3 direction)
 
 void TransformMoveLocal(Transform *t, Vector3 displacement)
 {
+    if (!t || !Vec3Finite(displacement) || !Vec3Finite(t->translation) || !QuatFinite(t->rotation))
+        return;
     t->translation = Vector3Add(t->translation, TransformDirection(*t, displacement));
 }
 
 void TransformMoveWorld(Transform *t, Vector3 displacement)
 {
+    if (!t || !Vec3Finite(displacement) || !Vec3Finite(t->translation))
+        return;
     t->translation = Vector3Add(t->translation, displacement);
 }
 
 void TransformRotateLocal(Transform *t, Vector3 axis, float radians)
 {
-    if (Vector3LengthSqr(axis) == 0)
+    if (!t || !Vec3Finite(axis) || !isfinite(radians) || !QuatFinite(t->rotation) ||
+        Vector3LengthSqr(axis) == 0)
         return;
     Quaternion turn = QuaternionFromAxisAngle(axis, radians);
     t->rotation = QuaternionNormalize(QuaternionMultiply(t->rotation, turn));
@@ -38,7 +59,8 @@ void TransformRotateLocal(Transform *t, Vector3 axis, float radians)
 
 void TransformRotateWorld(Transform *t, Vector3 axis, float radians)
 {
-    if (Vector3LengthSqr(axis) == 0)
+    if (!t || !Vec3Finite(axis) || !isfinite(radians) || !QuatFinite(t->rotation) ||
+        Vector3LengthSqr(axis) == 0)
         return;
     Quaternion turn = QuaternionFromAxisAngle(axis, radians);
     t->rotation = QuaternionNormalize(QuaternionMultiply(turn, t->rotation));
@@ -57,7 +79,9 @@ Vector3 TransformPoint(Transform t, Vector3 point)
 
 bool TransformInversePoint(Transform t, Vector3 point, Vector3 *localPoint)
 {
-    if (!localPoint || t.scale.x == 0 || t.scale.y == 0 || t.scale.z == 0)
+    if (!localPoint || !Vec3Finite(point) || !Vec3Finite(t.translation) ||
+        !Vec3Finite(t.scale) || !QuatFinite(t.rotation) ||
+        t.scale.x == 0 || t.scale.y == 0 || t.scale.z == 0)
         return false;
     *localPoint =
         Vector3Divide(TransformInverseDirection(t, Vector3Subtract(point, t.translation)), t.scale);
@@ -66,13 +90,59 @@ bool TransformInversePoint(Transform t, Vector3 point, Vector3 *localPoint)
 
 Matrix TransformMatrix(Transform t)
 {
-    return MatrixMultiply(MatrixMultiply(MatrixScale(t.scale.x, t.scale.y, t.scale.z),
-                                         QuaternionToMatrix(t.rotation)),
-                          MatrixTranslate(t.translation.x, t.translation.y, t.translation.z));
+    if (!Vec3Finite(t.translation) || !Vec3Finite(t.scale) || !QuatFinite(t.rotation))
+        return MatrixIdentity();
+
+    float qx = t.rotation.x;
+    float qy = t.rotation.y;
+    float qz = t.rotation.z;
+    float qw = t.rotation.w;
+    float len2 = qx * qx + qy * qy + qz * qz + qw * qw;
+    if (len2 > 0.0f)
+    {
+        float inv = 1.0f / sqrtf(len2);
+        qx *= inv;
+        qy *= inv;
+        qz *= inv;
+        qw *= inv;
+    }
+    else
+    {
+        qx = 0.0f;
+        qy = 0.0f;
+        qz = 0.0f;
+        qw = 1.0f;
+    }
+
+    float x2 = qx + qx;
+    float y2 = qy + qy;
+    float z2 = qz + qz;
+    float xx = qx * x2;
+    float yy = qy * y2;
+    float zz = qz * z2;
+    float xy = qx * y2;
+    float xz = qx * z2;
+    float yz = qy * z2;
+    float wx = qw * x2;
+    float wy = qw * y2;
+    float wz = qw * z2;
+
+    float sx = t.scale.x;
+    float sy = t.scale.y;
+    float sz = t.scale.z;
+
+    return (Matrix){
+        (1.0f - (yy + zz)) * sx, (xy - wz) * sy,          (xz + wy) * sz,          t.translation.x,
+        (xy + wz) * sx,          (1.0f - (xx + zz)) * sy, (yz - wx) * sz,          t.translation.y,
+        (xz - wy) * sx,          (yz + wx) * sy,          (1.0f - (xx + yy)) * sz, t.translation.z,
+        0.0f,                    0.0f,                    0.0f,                    1.0f
+    };
 }
 
 bool TransformLookAt(Transform *t, Vector3 target, Vector3 up)
 {
+    if (!t || !Vec3Finite(target) || !Vec3Finite(up) || !Vec3Finite(t->translation))
+        return false;
     Vector3 direction = Vector3Subtract(target, t->translation);
     if (Vector3LengthSqr(direction) == 0 || Vector3LengthSqr(up) == 0)
         return false;
@@ -104,16 +174,22 @@ Vector2 Transform2DInverseDirection(Transform2D t, Vector2 direction)
 
 void Transform2DMoveLocal(Transform2D *t, Vector2 displacement)
 {
+    if (!t || !Vec2Finite(displacement) || !Vec2Finite(t->translation) || !isfinite(t->rotation))
+        return;
     t->translation = Vector2Add(t->translation, Transform2DDirection(*t, displacement));
 }
 
 void Transform2DMoveWorld(Transform2D *t, Vector2 displacement)
 {
+    if (!t || !Vec2Finite(displacement) || !Vec2Finite(t->translation))
+        return;
     t->translation = Vector2Add(t->translation, displacement);
 }
 
 void Transform2DRotate(Transform2D *t, float radians)
 {
+    if (!t || !isfinite(radians) || !isfinite(t->rotation))
+        return;
     t->rotation = Wrap(t->rotation + radians, -PI, PI);
 }
 
@@ -124,7 +200,9 @@ Vector2 Transform2DPoint(Transform2D t, Vector2 point)
 
 bool Transform2DInversePoint(Transform2D t, Vector2 point, Vector2 *localPoint)
 {
-    if (!localPoint || t.scale.x == 0 || t.scale.y == 0)
+    if (!localPoint || !Vec2Finite(point) || !Vec2Finite(t.translation) ||
+        !Vec2Finite(t.scale) || !isfinite(t.rotation) ||
+        t.scale.x == 0 || t.scale.y == 0)
         return false;
     *localPoint = Vector2Divide(
         Transform2DInverseDirection(t, Vector2Subtract(point, t.translation)), t.scale);
@@ -133,6 +211,8 @@ bool Transform2DInversePoint(Transform2D t, Vector2 point, Vector2 *localPoint)
 
 Matrix Transform2DMatrix(Transform2D t)
 {
+    if (!Vec2Finite(t.translation) || !Vec2Finite(t.scale) || !isfinite(t.rotation))
+        return MatrixIdentity();
     return MatrixMultiply(
         MatrixMultiply(MatrixScale(t.scale.x, t.scale.y, 1), MatrixRotateZ(t.rotation)),
         MatrixTranslate(t.translation.x, t.translation.y, 0));
@@ -140,6 +220,8 @@ Matrix Transform2DMatrix(Transform2D t)
 
 bool Transform2DLookAt(Transform2D *t, Vector2 target)
 {
+    if (!t || !Vec2Finite(target) || !Vec2Finite(t->translation))
+        return false;
     Vector2 direction = Vector2Subtract(target, t->translation);
     if (Vector2LengthSqr(direction) == 0)
         return false;
@@ -149,7 +231,7 @@ bool Transform2DLookAt(Transform2D *t, Vector2 target)
 
 float MoveTowards(float current, float target, float maxDistance)
 {
-    if (maxDistance <= 0)
+    if (!isfinite(current) || !isfinite(target) || !isfinite(maxDistance) || maxDistance <= 0)
         return current;
     float delta = target - current;
     if (fabsf(delta) <= maxDistance)
@@ -157,11 +239,16 @@ float MoveTowards(float current, float target, float maxDistance)
     return current + copysignf(maxDistance, delta);
 }
 
-float AngleDelta(float from, float to) { return Wrap(to - from, -PI, PI); }
+float AngleDelta(float from, float to)
+{
+    if (!isfinite(from) || !isfinite(to))
+        return 0.0f;
+    return Wrap(to - from, -PI, PI);
+}
 
 float AngleMoveTowards(float current, float target, float maxRadians)
 {
-    if (maxRadians <= 0)
+    if (!isfinite(current) || !isfinite(target) || !isfinite(maxRadians) || maxRadians <= 0)
         return current;
     float delta = AngleDelta(current, target);
     return current + MoveTowards(0, delta, maxRadians);
@@ -169,7 +256,7 @@ float AngleMoveTowards(float current, float target, float maxRadians)
 
 Quaternion QuaternionRotateTowards(Quaternion current, Quaternion target, float maxRadians)
 {
-    if (maxRadians <= 0)
+    if (!QuatFinite(current) || !QuatFinite(target) || !isfinite(maxRadians) || maxRadians <= 0)
         return current;
     current = QuaternionNormalize(current);
     target = QuaternionNormalize(target);

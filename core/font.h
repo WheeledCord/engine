@@ -24,6 +24,8 @@ typedef struct CoreFont
     Rectangle *srcRects;
     Vector2 *offsets;
     float *advances;
+    int32_t ascii_lut[128];
+    int32_t fallback_index;
 } CoreFont;
 
 bool CoreFontLoad(CoreFont *font, const char *path);

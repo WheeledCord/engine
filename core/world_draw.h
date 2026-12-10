@@ -18,6 +18,8 @@ void DrawWorldSurfacesCulled(const WorldSurf *surfaces, int count, const Shader 
                              const TrenchFrustum *frustum);
 /* Drop every cached local bounding sphere; call after unloading or rebuilding mesh vertex data. */
 void WorldDrawInvalidateMeshCache(void);
+/* Free internal render queue and map caches held across frames; safe to call at any time. */
+void WorldDrawShutdown(void);
 
 struct TrenchWorld;
 

@@ -43,7 +43,7 @@ void TrenchRenderPassSetScale(TrenchRenderPassTable *t, uint8_t pass, float scal
 
 typedef struct TrenchFrustum
 {
-    Vector4 planes[6];
+    TRENCH_ALIGN16 float px[8], py[8], pz[8], pw[8];
 } TrenchFrustum;
 
 void TrenchFrustumFromMatrix(TrenchFrustum *f, Matrix viewProj);
@@ -68,12 +68,22 @@ typedef struct TrenchRenderQueueStats
     uint32_t state_changes;
 } TrenchRenderQueueStats;
 
+typedef struct TrenchSortEntry
+{
+    uint64_t key;
+    uint32_t idx;
+    uint32_t pad;
+} TrenchSortEntry;
+
 typedef struct TrenchRenderQueue
 {
     TrenchDrawCmd *cmds;
     TrenchDrawCmd *scratch;
+    TrenchSortEntry *sort_a;
+    TrenchSortEntry *sort_b;
     size_t count;
     size_t capacity;
+    bool sorted;
     TrenchRenderQueueStats stats;
 } TrenchRenderQueue;
 

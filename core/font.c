@@ -42,22 +42,57 @@ static bool FindWhiteTexel(const TrenchFontCData *c, unsigned char **pixels, boo
 {
     uint32_t w = c->header.atlas_width, h = c->header.atlas_height;
     *copied = false;
-    if (TexelWhite(c->pixels, w, c->header.white_x, c->header.white_y))
+    if (w == 0u || h == 0u || (size_t)w > SIZE_MAX / (size_t)h)
+        return false;
+    size_t total = (size_t)w * (size_t)h;
+    if (total > SIZE_MAX / 4u)
+        return false;
+    if (c->header.white_x < w && c->header.white_y < h &&
+        TexelWhite(c->pixels, w, c->header.white_x, c->header.white_y))
     {
         *pixels = (unsigned char *)c->pixels;
         *outX = c->header.white_x;
         *outY = c->header.white_y;
         return true;
     }
+
+    uint8_t *cov = (uint8_t *)calloc((total + 7u) / 8u, 1u);
+    if (cov)
+    {
+        for (uint32_t i = 0; i < c->glyphCount; i++)
+        {
+            const TrenchFontCGlyph *g = &c->glyphs[i];
+            uint32_t x0 = g->x;
+            uint32_t y0 = g->y;
+            if (x0 >= w || y0 >= h)
+                continue;
+            uint32_t x1 = (g->w <= w - x0) ? (x0 + g->w) : w;
+            uint32_t y1 = (g->h <= h - y0) ? (y0 + g->h) : h;
+            for (uint32_t gy = y0; gy < y1; gy++)
+            {
+                size_t row = (size_t)gy * (size_t)w;
+                for (uint32_t gx = x0; gx < x1; gx++)
+                {
+                    size_t bit = row + gx;
+                    cov[bit >> 3] |= (uint8_t)(1u << (bit & 7u));
+                }
+            }
+        }
+    }
+
     uint32_t stampX = 0, stampY = 0;
     bool haveStamp = false;
-    for (uint32_t i = w * h; i > 0; i--)
+    for (size_t i = total; i > 0u; i--)
     {
-        uint32_t x = (i - 1) % w, y = (i - 1) / w;
-        if (TexelCovered(c, x, y))
+        size_t idx = i - 1u;
+        uint32_t x = (uint32_t)(idx % (size_t)w);
+        uint32_t y = (uint32_t)(idx / (size_t)w);
+        bool covered = cov ? (((cov[idx >> 3] >> (idx & 7u)) & 1u) != 0u) : TexelCovered(c, x, y);
+        if (covered)
             continue;
         if (TexelWhite(c->pixels, w, x, y))
         {
+            free(cov);
             *pixels = (unsigned char *)c->pixels;
             *outX = x;
             *outY = y;
@@ -70,9 +105,10 @@ static bool FindWhiteTexel(const TrenchFontCData *c, unsigned char **pixels, boo
             stampY = y;
         }
     }
+    free(cov);
     if (!haveStamp)
         return false; /* every texel belongs to a glyph and none is white: no room for a quad */
-    size_t bytes = (size_t)w * h * 4;
+    size_t bytes = total * 4u;
     unsigned char *copy = (unsigned char *)malloc(bytes);
     if (!copy)
         return false;
@@ -86,6 +122,24 @@ static bool FindWhiteTexel(const TrenchFontCData *c, unsigned char **pixels, boo
     return true;
 }
 
+static int FontBinarySearchGlyph(const CoreFont *font, uint32_t codepoint)
+{
+    if (!font || !font->codepoints || font->glyphCount == 0)
+        return -1;
+    uint32_t lo = 0, hi = font->glyphCount;
+    while (lo < hi)
+    {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (font->codepoints[mid] == codepoint)
+            return (int)mid;
+        if (font->codepoints[mid] < codepoint)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return -1;
+}
+
 static bool FontLoadBytes(CoreFont *font, const unsigned char *data, size_t size)
 {
     *font = (CoreFont){0};
@@ -97,7 +151,8 @@ static bool FontLoadBytes(CoreFont *font, const unsigned char *data, size_t size
         !TrenchFontCRead(&view, &c))
         return false;
     if (c.header.atlas_width > INT_MAX || c.header.atlas_height > INT_MAX ||
-        c.header.base_size == 0 || c.header.line_height == 0)
+        c.header.base_size == 0 || c.header.line_height == 0 ||
+        c.header.base_size > (uint32_t)INT_MAX || c.header.line_height > (uint32_t)INT_MAX)
         return false;
     uint32_t n = c.glyphCount;
     if (n)
@@ -146,6 +201,9 @@ static bool FontLoadBytes(CoreFont *font, const unsigned char *data, size_t size
     font->lineHeight = (int)c.header.line_height;
     font->baseSize = (int)c.header.base_size;
     font->glyphCount = n;
+    for (uint32_t cp = 0u; cp < 128u; cp++)
+        font->ascii_lut[cp] = (int32_t)FontBinarySearchGlyph(font, cp);
+    font->fallback_index = font->ascii_lut[(uint32_t)'?'];
     return true;
 }
 
@@ -208,18 +266,9 @@ int CoreFontGlyphIndex(const CoreFont *font, uint32_t codepoint)
 {
     if (!font || !font->codepoints || font->glyphCount == 0)
         return -1;
-    uint32_t lo = 0, hi = font->glyphCount;
-    while (lo < hi)
-    {
-        uint32_t mid = lo + (hi - lo) / 2;
-        if (font->codepoints[mid] == codepoint)
-            return (int)mid;
-        if (font->codepoints[mid] < codepoint)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    return -1;
+    if (codepoint < 128u)
+        return (int)font->ascii_lut[codepoint];
+    return FontBinarySearchGlyph(font, codepoint);
 }
 
 /* ---- UTF-8 ------------------------------------------------------------------------------------ */
@@ -289,7 +338,7 @@ Vector2 CoreFontMeasure(const CoreFont *font, const char *utf8, float fontSize, 
     float scale = FontScale(font, fontSize);
     float line = 0, width = 0;
     int lines = 1;
-    int fallback = CoreFontGlyphIndex(font, '?');
+    int fallback = (int)font->fallback_index;
     for (const char *s = utf8; *s;)
     {
         uint32_t cp;
@@ -319,7 +368,7 @@ void CoreFontDrawText(const CoreFont *font, const char *utf8, Vector2 pos, float
     float scale = FontScale(font, fontSize);
     float lineStep = (float)font->lineHeight * scale;
     Vector2 pen = pos;
-    int fallback = CoreFontGlyphIndex(font, '?');
+    int fallback = (int)font->fallback_index;
     for (const char *s = utf8; *s;)
     {
         uint32_t cp;
@@ -336,10 +385,13 @@ void CoreFontDrawText(const CoreFont *font, const char *utf8, Vector2 pos, float
         if (idx < 0)
             continue;
         Rectangle src = font->srcRects[idx];
-        Vector2 off = font->offsets[idx];
-        Rectangle dst = {pen.x + off.x * scale, pen.y + off.y * scale, src.width * scale,
-                         src.height * scale};
-        DrawTexturePro(font->atlas, src, dst, (Vector2){0, 0}, 0.0f, tint);
+        if (src.width > 0.0f && src.height > 0.0f)
+        {
+            Vector2 off = font->offsets[idx];
+            Rectangle dst = {pen.x + off.x * scale, pen.y + off.y * scale, src.width * scale,
+                             src.height * scale};
+            DrawTexturePro(font->atlas, src, dst, (Vector2){0, 0}, 0.0f, tint);
+        }
         pen.x += font->advances[idx] * scale + spacing;
     }
 }

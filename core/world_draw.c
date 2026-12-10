@@ -121,12 +121,13 @@ static bool MeshWorldSphere(const Mesh *mesh, Matrix transform, Vector3 *center_
     if (!MeshLocalSphere(mesh, &local_center, &local_radius))
         return false;
 
-    float sx = sqrtf(transform.m0 * transform.m0 + transform.m1 * transform.m1 + transform.m2 * transform.m2);
-    float sy = sqrtf(transform.m4 * transform.m4 + transform.m5 * transform.m5 + transform.m6 * transform.m6);
-    float sz = sqrtf(transform.m8 * transform.m8 + transform.m9 * transform.m9 + transform.m10 * transform.m10);
-    float max_scale = sx > sy ? sx : sy;
-    if (sz > max_scale)
-        max_scale = sz;
+    float sx2 = transform.m0 * transform.m0 + transform.m1 * transform.m1 + transform.m2 * transform.m2;
+    float sy2 = transform.m4 * transform.m4 + transform.m5 * transform.m5 + transform.m6 * transform.m6;
+    float sz2 = transform.m8 * transform.m8 + transform.m9 * transform.m9 + transform.m10 * transform.m10;
+    float max_s2 = sx2 > sy2 ? sx2 : sy2;
+    if (sz2 > max_s2)
+        max_s2 = sz2;
+    float max_scale = sqrtf(max_s2);
 
     *center_out = Vector3Transform(local_center, transform);
     *radius_out = local_radius * max_scale;
@@ -143,21 +144,20 @@ void DrawWorldSurfacesCulled(const WorldSurf *s, int count, const Shader *overri
     size_t total_meshes = 0;
     for (int i = 0; i < count; i++)
     {
-        if (s[i].model && s[i].model->meshCount > 0)
-            total_meshes += (size_t)s[i].model->meshCount;
+        const Model *m = s[i].model;
+        if (m && m->meshes && m->meshCount > 0 && m->materials && m->meshMaterial)
+            total_meshes += (size_t)m->meshCount;
     }
     if (total_meshes == 0)
         return;
 
     TrenchDrawCmd stack_cmds[WORLD_DRAW_STACK_CAP];
-    TrenchDrawCmd stack_scratch[WORLD_DRAW_STACK_CAP];
     TrenchRenderQueue q = {0};
     bool using_heap = false;
 
     if (total_meshes <= WORLD_DRAW_STACK_CAP)
     {
         q.cmds = stack_cmds;
-        q.scratch = stack_scratch;
         q.capacity = WORLD_DRAW_STACK_CAP;
     }
     else
@@ -175,7 +175,7 @@ void DrawWorldSurfacesCulled(const WorldSurf *s, int count, const Shader *overri
     for (int i = 0; i < count; i++)
     {
         const Model *m = s[i].model;
-        if (!m)
+        if (!m || !m->meshes || m->meshCount <= 0 || !m->materials || !m->meshMaterial)
             continue;
         for (int j = 0; j < m->meshCount; j++)
         {
@@ -209,9 +209,9 @@ void DrawWorldSurfacesCulled(const WorldSurf *s, int count, const Shader *overri
                                (material.maps && material.maps[MATERIAL_MAP_DIFFUSE].color.a < 255);
             uint8_t pass = translucent ? TRENCH_PASS_WORLD_TRANS : TRENCH_PASS_WORLD_OPAQUE;
 
-            Vector3 view_pos = Vector3Transform(ref_point, view);
-            float cam_depth = -view_pos.z;
-            if (cam_depth < 0.0f)
+            float cam_depth = -(view.m2 * ref_point.x + view.m6 * ref_point.y +
+                                view.m10 * ref_point.z + view.m14);
+            if (!(cam_depth > 0.0f))
                 cam_depth = 0.0f;
 
             TrenchRenderQueueSubmit(&q, pass, 0, mesh, material, s[i].transform, s[i].tint,
@@ -241,6 +241,15 @@ void WorldDrawInvalidateMeshCache(void)
 static TrenchRenderQueue s_worldQueue;
 static MaterialMap *s_worldMaps; /* MAX_MATERIAL_MAPS per command slot, indexed by submission order */
 static size_t s_worldMapCap;     /* capacity of s_worldMaps in command slots */
+
+void WorldDrawShutdown(void)
+{
+    TrenchRenderQueueFree(&s_worldQueue);
+    free(s_worldMaps);
+    s_worldMaps = NULL;
+    s_worldMapCap = 0u;
+    WorldDrawInvalidateMeshCache();
+}
 
 static bool WorldMapStoreReserve(size_t slots)
 {
@@ -337,9 +346,12 @@ void DrawTrenchWorld(const struct TrenchWorld *world, const TrenchAssetSet *asse
         uint32_t cur_slot = bslot;
         for (uint32_t depth = 0u; depth <= TRENCH_MAX_HIERARCHY_DEPTH; ++depth)
         {
-            float px = (float)bodies->col_prev_x[cur_slot], cx = (float)bodies->col_pos_x[cur_slot];
-            float py = (float)bodies->col_prev_y[cur_slot], cy = (float)bodies->col_pos_y[cur_slot];
-            float pz = (float)bodies->col_prev_z[cur_slot], cz = (float)bodies->col_pos_z[cur_slot];
+            float px = (float)bodies->col_prev_x[cur_slot];
+            float py = (float)bodies->col_prev_y[cur_slot];
+            float pz = (float)bodies->col_prev_z[cur_slot];
+            float cx = (float)bodies->col_pos_x[cur_slot];
+            float cy = (float)bodies->col_pos_y[cur_slot];
+            float cz = (float)bodies->col_pos_z[cur_slot];
             qx += px + (cx - px) * a;
             qy += py + (cy - py) * a;
             qz += pz + (cz - pz) * a;
@@ -419,9 +431,9 @@ void DrawTrenchWorld(const struct TrenchWorld *world, const TrenchAssetSet *asse
                                (material.maps && material.maps[MATERIAL_MAP_DIFFUSE].color.a < 255);
             uint8_t pass = translucent ? TRENCH_PASS_WORLD_TRANS : TRENCH_PASS_WORLD_OPAQUE;
 
-            Vector3 view_pos = Vector3Transform(ref_point, view);
-            float cam_depth = -view_pos.z;
-            if (cam_depth < 0.0f)
+            float cam_depth = -(view.m2 * ref_point.x + view.m6 * ref_point.y +
+                                view.m10 * ref_point.z + view.m14);
+            if (!(cam_depth > 0.0f))
                 cam_depth = 0.0f;
 
             TrenchRenderQueueSubmit(q, pass, 0, mesh, material, transform, tint,

@@ -3,12 +3,31 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 #include "skeleton.h"
+#include "core/trench_verified.h"
 #include "raymath.h"
 #include "transform.h" // TransformMatrix: one scale-rotation-translation order for the whole engine
+#include <math.h>
 #include <string.h>
 static bool InvertibleScale(Vector3 s)
 {
-    return fabsf(s.x) > 0.000001f && fabsf(s.y) > 0.000001f && fabsf(s.z) > 0.000001f;
+    return isfinite(s.x) && isfinite(s.y) && isfinite(s.z) &&
+           fabsf(s.x) > 0.000001f && fabsf(s.y) > 0.000001f && fabsf(s.z) > 0.000001f;
+}
+
+static int SkeletonCtz64(uint64_t x)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctzll(x);
+#else
+    int n = 0;
+    if ((x & UINT64_C(0xFFFFFFFF)) == 0u) { n += 32; x >>= 32; }
+    if ((x & UINT64_C(0xFFFF)) == 0u)     { n += 16; x >>= 16; }
+    if ((x & UINT64_C(0xFF)) == 0u)       { n += 8;  x >>= 8;  }
+    if ((x & UINT64_C(0xF)) == 0u)        { n += 4;  x >>= 4;  }
+    if ((x & UINT64_C(0x3)) == 0u)        { n += 2;  x >>= 2;  }
+    if ((x & UINT64_C(0x1)) == 0u)        { n += 1; }
+    return n;
+#endif
 }
 bool RigInit(CoreSkeleton *r, const BoneInfo *b, const Transform *bind, int n)
 {
@@ -95,7 +114,10 @@ void RigToGlobal(const CoreSkeleton *r, const Transform *l, Transform *g)
 }
 Transform RigTransformBlend(Transform a, Transform b, float u)
 {
-    u = Clamp(u, 0, 1);
+    if (!(u > 0.0f))
+        u = 0.0f;
+    else if (u > 1.0f)
+        u = 1.0f;
     return (Transform){Vector3Lerp(a.translation, b.translation, u),
                        QuaternionSlerp(a.rotation, b.rotation, u), Vector3Lerp(a.scale, b.scale, u)};
 }
@@ -106,17 +128,21 @@ void RigSkinMatrices(const CoreSkeleton *r, const Transform *g, Matrix *out)
 }
 void RigBoneFix(const CoreSkeleton *r, Transform *g, int bone, Quaternion correction)
 {
-    if (bone < 0 || bone >= r->count)
+    if (!r || !g || bone < 0 || bone >= r->count)
         return;
     Vector3 pivot = g[bone].translation;
     correction = QuaternionNormalize(correction);
-    for (int i = 0; i < r->count; i++)
-        if (RigIsDescendant(r, i, bone))
-        {
-            g[i].translation = Vector3Add(
-                pivot, Vector3RotateByQuaternion(Vector3Subtract(g[i].translation, pivot), correction));
-            g[i].rotation = QuaternionNormalize(QuaternionMultiply(correction, g[i].rotation));
-        }
+    uint64_t mask = r->descendants[bone];
+    while (mask != UINT64_C(0))
+    {
+        int i = SkeletonCtz64(mask);
+        mask &= mask - UINT64_C(1);
+        if (i >= r->count)
+            break;
+        g[i].translation = Vector3Add(
+            pivot, Vector3RotateByQuaternion(Vector3Subtract(g[i].translation, pivot), correction));
+        g[i].rotation = QuaternionNormalize(QuaternionMultiply(correction, g[i].rotation));
+    }
 }
 void RigBoneLook(const CoreSkeleton *r, Transform *g, int bone, float yaw, float pitch, Vector3 up,
                  Vector3 side)
@@ -126,13 +152,17 @@ void RigBoneLook(const CoreSkeleton *r, Transform *g, int bone, float yaw, float
 }
 void RigBoneHide(const CoreSkeleton *r, Transform *g, int bone)
 {
-    if (bone < 0 || bone >= r->count)
+    if (!r || !g || bone < 0 || bone >= r->count)
         return;
     Vector3 pivot = g[bone].translation;
-    for (int i = 0; i < r->count; i++)
-        if (RigIsDescendant(r, i, bone))
-        {
-            g[i].translation = pivot;
-            g[i].scale = (Vector3){0};
-        }
+    uint64_t mask = r->descendants[bone];
+    while (mask != UINT64_C(0))
+    {
+        int i = SkeletonCtz64(mask);
+        mask &= mask - UINT64_C(1);
+        if (i >= r->count)
+            break;
+        g[i].translation = pivot;
+        g[i].scale = (Vector3){0};
+    }
 }

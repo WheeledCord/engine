@@ -6,6 +6,7 @@
 #include "config.h"
 #include <GL/gl.h>
 #include "rlgl.h"
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 bool FrameUniformsInit(FrameUniforms *r, const FrameUniformDecl *d, int n)
@@ -52,12 +53,18 @@ bool FrameUniformsInit(FrameUniforms *r, const FrameUniformDecl *d, int n)
 }
 bool FrameUniformsAdd(FrameUniforms *r, Shader shader)
 {
-    if (!r->count || !shader.id)
+    if (!r || !r->count || !shader.id)
         return false;
     for (int i = 0; i < r->shaderCount; i++)
         if (r->shaders[i].id == shader.id)
             return true;
+    if (r->shaderCount >= INT_MAX)
+        return false;
     int n = r->shaderCount + 1;
+    if ((size_t)n > SIZE_MAX / sizeof(Shader) ||
+        (size_t)n > (size_t)INT_MAX / (size_t)r->count ||
+        (size_t)n * (size_t)r->count > SIZE_MAX / sizeof(int))
+        return false;
     Shader *s = malloc(sizeof(*s) * (size_t)n);
     int *l = malloc(sizeof(*l) * (size_t)n * (size_t)r->count);
     if (!s || !l)
@@ -89,16 +96,41 @@ void FrameUniformsBind(const FrameUniforms *r, const void *const *v)
     if (!r || !v)
         return;
     rlDrawRenderBatchActive();
+
+    // Bind every frame texture once before the shader loop to its deterministic declaration-ordered
+    // texture unit so skipped/missing sampler locations in one shader never shift or clobber units.
+    int texIdx = 0;
+    bool boundAnyTexture = false;
+    for (int j = 0; j < r->count; j++)
+    {
+        if (r->decls[j].type == FRAME_TEXTURE)
+        {
+            int unit = CORE_FRAME_TEXTURE_FIRST_UNIT + texIdx;
+            if (v[j])
+            {
+                rlActiveTextureSlot(unit);
+                rlEnableTexture(((const Texture *)v[j])->id);
+                boundAnyTexture = true;
+            }
+            texIdx++;
+        }
+    }
+    if (boundAnyTexture)
+        rlActiveTextureSlot(0);
+
     for (int i = 0; i < r->shaderCount; i++)
     {
         int textureSlot = 0;
         rlEnableShader(r->shaders[i].id);
         for (int j = 0; j < r->count; j++)
         {
+            FrameUniformDecl d = r->decls[j];
+            int unit = 0;
+            if (d.type == FRAME_TEXTURE)
+                unit = CORE_FRAME_TEXTURE_FIRST_UNIT + textureSlot++;
             int loc = r->locations[i * r->count + j];
             if (loc < 0 || !v[j])
                 continue;
-            FrameUniformDecl d = r->decls[j];
             if (d.type == FRAME_MATRIX)
             {
                 rlSetUniformMatrices(loc, v[j], d.count);
@@ -109,10 +141,6 @@ void FrameUniformsBind(const FrameUniforms *r, const void *const *v)
                 // which binds it when the batch flushes and forgets it again, while DrawMesh binds
                 // material maps over the same units. A frame texture keeps a unit of its own for
                 // the whole frame, so every world draw samples the texture that was bound.
-                int unit = CORE_FRAME_TEXTURE_FIRST_UNIT + textureSlot++;
-                rlActiveTextureSlot(unit);
-                rlEnableTexture(((const Texture *)v[j])->id);
-                rlActiveTextureSlot(0);
                 rlSetUniform(loc, &unit, RL_SHADER_UNIFORM_INT, 1);
             }
             else
