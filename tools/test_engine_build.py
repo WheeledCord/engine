@@ -228,11 +228,14 @@ def schema_compilation_builds_extension_tables(root):
           'generated schema header and source live in build/gen')
 
     # Hazard in schema/*.schema.scm fails engine-build cleanly.
-    (project / 'schema' / 'custom.schema.scm').write_text(
+    schema_file = project / 'schema' / 'custom.schema.scm'
+    schema_file.write_text(
         '(kind "beacon" 4 64 ("x" i32 #t))\n'
         '(stratum "bad"\n'
         '  (kernel "k1" (reads ("beacon" "x")) (writes ("beacon" "x")))\n'
         '  (kernel "k2" (reads ("beacon" "x")) (writes)))\n')
+    future = time.time() + 2
+    os.utime(schema_file, (future, future))
     bad_result = run_engine_build(project, sdk)
     check(bad_result.returncode != 0, 'stratum hazard in schema/*.schema.scm fails engine-build')
 

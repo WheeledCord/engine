@@ -16,9 +16,9 @@
 #define BIN_HEADER_SIZE 16u
 #define BIN_SECTION_SIZE 16u
 
-static uint32_t BinAlign16(uint32_t n)
+static uint64_t BinAlign16(uint64_t x)
 {
-    return (uint32_t)(((uint64_t)n + (BIN_ALIGN - 1u)) & ~UINT64_C(15));
+    return (x + 15ULL) & ~15ULL;
 }
 
 /* ---- builder ---------------------------------------------------------------------------------- */
@@ -72,9 +72,15 @@ bool TrenchBinBuilderAddSection(TrenchBinBuilder *b, uint32_t tag, const void *d
             b->failed = true;
             return false;
         }
-    uint32_t offset = BinAlign16(b->payloadSize);
-    uint64_t newSize = (uint64_t)offset + bytes;
-    if (newSize > UINT32_MAX || !BinGrowPayload(b, (uint32_t)newSize))
+    uint64_t offset64 = BinAlign16(b->payloadSize);
+    if (offset64 > UINT32_MAX || bytes > UINT32_MAX - (uint32_t)offset64)
+    {
+        b->failed = true;
+        return false;
+    }
+    uint32_t offset = (uint32_t)offset64;
+    uint64_t newSize = offset64 + bytes;
+    if (!BinGrowPayload(b, (uint32_t)newSize))
     {
         b->failed = true;
         return false;
@@ -174,7 +180,11 @@ static int BinSectionRangeByOffset(const void *a, const void *b)
 {
     const BinSectionRange *ra = (const BinSectionRange *)a;
     const BinSectionRange *rb = (const BinSectionRange *)b;
-    return (ra->offset > rb->offset) - (ra->offset < rb->offset);
+    if (ra->offset != rb->offset)
+        return (ra->offset > rb->offset) - (ra->offset < rb->offset);
+    if (ra->end != rb->end)
+        return (ra->end > rb->end) - (ra->end < rb->end);
+    return (ra->tag > rb->tag) - (ra->tag < rb->tag);
 }
 
 bool TrenchBinViewOpen(TrenchBinView *view, const void *bytes, uint32_t size, uint32_t expectedMagic)
@@ -182,7 +192,7 @@ bool TrenchBinViewOpen(TrenchBinView *view, const void *bytes, uint32_t size, ui
     if (!view)
         return false;
     memset(view, 0, sizeof *view);
-    if (!bytes || size < BIN_HEADER_SIZE)
+    if (!bytes || (((uintptr_t)bytes) & 3u) != 0u || size < BIN_HEADER_SIZE)
         return false;
     TrenchBinHeader header;
     memcpy(&header, bytes, sizeof header);
@@ -311,7 +321,9 @@ static int RigClipRangeByStart(const void *a, const void *b)
 {
     const RigClipRange *ra = (const RigClipRange *)a;
     const RigClipRange *rb = (const RigClipRange *)b;
-    return (ra->start > rb->start) - (ra->start < rb->start);
+    if (ra->start != rb->start)
+        return (ra->start > rb->start) - (ra->start < rb->start);
+    return (ra->end > rb->end) - (ra->end < rb->end);
 }
 
 static bool RigDataCheck(const TrenchRigCData *d)
@@ -495,7 +507,7 @@ static bool SprDataCheck(const TrenchSprCData *d)
     if (d->meta.frameCount && !d->frames)
         return false;
     uint64_t pixels = (uint64_t)d->meta.width * (uint64_t)d->meta.height;
-    if (pixels == 0u || pixels * 4ULL > UINT32_MAX || !d->pixels)
+    if (pixels == 0u || pixels > (UINT32_MAX / 4u) || !d->pixels)
         return false;
     uint32_t bufLen = (uint32_t)(pixels * 4ULL);
     for (uint32_t f = 0; f < d->meta.frameCount; f++)
@@ -525,7 +537,7 @@ bool TrenchSprCValidate(const TrenchBinView *view)
     TrenchSprCMeta meta;
     memcpy(&meta, metaPtr, sizeof meta);
     uint64_t pixels = (uint64_t)meta.width * (uint64_t)meta.height;
-    if (pixels * 4ULL > UINT32_MAX)
+    if (pixels == 0u || pixels > (UINT32_MAX / 4u))
         return false;
     if (!BinRequire(view, TRENCH_TAG_FRAM, meta.frameCount, (uint32_t)sizeof(TrenchSprCFrame),
                     &framePtr) ||
@@ -576,10 +588,12 @@ bool TrenchSprCRead(const TrenchBinView *view, TrenchSprCData *out)
     if (!BinRequire(view, TRENCH_TAG_META, 1u, (uint32_t)sizeof(TrenchSprCMeta), &metaPtr))
         return false;
     memcpy(&out->meta, metaPtr, sizeof out->meta);
-    uint32_t pixels = (uint32_t)((uint64_t)out->meta.width * (uint64_t)out->meta.height);
+    uint64_t pixels = (uint64_t)out->meta.width * (uint64_t)out->meta.height;
+    if (pixels == 0u || pixels > (UINT32_MAX / 4u))
+        return false;
     if (!BinRequire(view, TRENCH_TAG_FRAM, out->meta.frameCount,
                     (uint32_t)sizeof(TrenchSprCFrame), &framePtr) ||
-        !BinRequire(view, TRENCH_TAG_PIXL, pixels, 4u, &pixelPtr))
+        !BinRequire(view, TRENCH_TAG_PIXL, (uint32_t)pixels, 4u, &pixelPtr))
         return false;
     out->frames = framePtr;
     out->pixels = pixelPtr;
@@ -705,7 +719,7 @@ static bool FontDataCheck(const TrenchFontCData *d)
     if (d->glyphCount && !d->glyphs)
         return false;
     uint64_t pixels = (uint64_t)d->header.atlas_width * (uint64_t)d->header.atlas_height;
-    if (pixels * 4ULL > UINT32_MAX || !d->pixels)
+    if (pixels == 0u || pixels > (UINT32_MAX / 4u) || !d->pixels)
         return false;
     uint32_t bufLen = (uint32_t)(pixels * 4ULL);
     /* The white pixel is what a drawer stretches for solid quads; it must exist. */
@@ -735,7 +749,7 @@ bool TrenchFontCValidate(const TrenchBinView *view)
     TrenchFontCHeader header;
     memcpy(&header, headPtr, sizeof header);
     uint64_t pixels = (uint64_t)header.atlas_width * (uint64_t)header.atlas_height;
-    if (pixels * 4ULL > UINT32_MAX)
+    if (pixels == 0u || pixels > (UINT32_MAX / 4u))
         return false;
     uint32_t glyphCount = 0;
     if (!TrenchBinViewFindSection(view, TRENCH_TAG_GLYP, (uint32_t)sizeof(TrenchFontCGlyph),
@@ -789,11 +803,12 @@ bool TrenchFontCRead(const TrenchBinView *view, TrenchFontCData *out)
     if (!BinRequire(view, TRENCH_TAG_HEAD, 1u, (uint32_t)sizeof(TrenchFontCHeader), &headPtr))
         return false;
     memcpy(&out->header, headPtr, sizeof out->header);
-    uint32_t pixels =
-        (uint32_t)((uint64_t)out->header.atlas_width * (uint64_t)out->header.atlas_height);
+    uint64_t pixels = (uint64_t)out->header.atlas_width * (uint64_t)out->header.atlas_height;
+    if (pixels == 0u || pixels > (UINT32_MAX / 4u))
+        return false;
     if (!TrenchBinViewFindSection(view, TRENCH_TAG_GLYP, (uint32_t)sizeof(TrenchFontCGlyph),
                                   &glyphPtr, &out->glyphCount) ||
-        !BinRequire(view, TRENCH_TAG_PIXL, pixels, 4u, &pixelPtr))
+        !BinRequire(view, TRENCH_TAG_PIXL, (uint32_t)pixels, 4u, &pixelPtr))
         return false;
     out->glyphs = glyphPtr;
     out->pixels = pixelPtr;

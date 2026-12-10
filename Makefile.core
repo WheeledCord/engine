@@ -58,15 +58,15 @@ MODULE_LIBS := $(BUILD)/libtrench_authoring.a $(BUILD)/libtrench_script.a \
 	$(BUILD)/libtrench_iso.a $(BUILD)/libtrench_fps.a $(BUILD)/libtrench_render_gl21.a \
 	$(BUILD)/libtrench_audio.a $(BUILD)/libtrench_sim.a
 
-CFLAGS := -std=c99 -O2 -g -Wall -Wextra -Wpedantic -Werror -DGRAPHICS_API_OPENGL_21 \
+CFLAGS := -std=c99 -O2 -g -ffp-contract=off -Wall -Wextra -Wpedantic -Werror -DGRAPHICS_API_OPENGL_21 \
 	-ffunction-sections -fdata-sections \
 	-I. -Ivendor/enet/include -Ivendor/ufbx -Ivendor/tinyfiledialogs
 LDLIBS := -Wl,--gc-sections -lm -lpthread -ldl -lGL -lX11
-RAYLIB_CFLAGS := -DSUPPORT_FILEFORMAT_BDF
+RAYLIB_CFLAGS := -DSUPPORT_FILEFORMAT_BDF -ffp-contract=off
 RAYLIB_REV := $(shell git -C raylib rev-parse HEAD 2>/dev/null)
 # What the SDK says it is: the revision it was built from, and whether that tree had uncommitted
 # changes, so a build can always be traced back to an engine someone can check out.
-ENGINE_REV := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)$(shell git diff --quiet 2>/dev/null || echo -dirty)
+ENGINE_REV := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)$(shell (git diff --quiet && git diff --cached --quiet) 2>/dev/null || echo -dirty)
 .PHONY: sdk install all run test-gameplay test-regression integration smoke full-check api-docs-update docs-check script-api codegen clean boundary FORCE
 # A normal build produces the engine's seven module archives. Tests are opt-in commands below.
 all: $(MODULE_LIBS)
@@ -114,7 +114,7 @@ $(BUILD)/gameplay_%.o: gameplay/%.c $(RLSRC)/.exported | boundary
 # Vendored interpreters are other people's code: they build under their own warning settings.
 $(BUILD)/vendor/s7.o: vendor/s7/s7.c $(RLSRC)/.exported
 	@mkdir -p $(@D)
-	$(CC) -std=gnu11 -O2 -g -w -DWITH_SYSTEM_EXTRAS=0 -DWITH_C_LOADER=0 -c $< -o $@
+	$(CC) -std=gnu11 -O2 -g -ffp-contract=off -w -DWITH_SYSTEM_EXTRAS=0 -DWITH_C_LOADER=0 -c $< -o $@
 define module_archive
 $(BUILD)/libtrench_$(1).a: $($(2)) Makefile.core
 	rm -f $$@
@@ -174,7 +174,7 @@ sdk: $(MODULE_LIBS) $(RLLIB) script-api gameplay/script/trench_schema_gen.scm
 		$(SDK)/share/engine/docs
 	cp $(RUNTIME_HEADERS) $(SDK)/include/core/
 	cp $(AUTHORING_HEADERS) $(SDK)/include-authoring/core/
-	cp $(filter gameplay/%.h,$(SDK_HEADERS)) $(SDK)/include/gameplay/ 2>/dev/null || true
+	cp $(filter-out gameplay/script/%,$(filter gameplay/%.h,$(SDK_HEADERS))) $(SDK)/include/gameplay/ 2>/dev/null || true
 	cp gameplay/script/*.h $(SDK)/include/gameplay/script/
 	cp $(RLSRC)/raylib.h $(RLSRC)/raymath.h $(RLSRC)/rlgl.h $(SDK)/include/
 	cp $(MODULE_LIBS) $(RLLIB) $(SDK)/lib/
@@ -194,7 +194,7 @@ sdk: $(MODULE_LIBS) $(RLLIB) script-api gameplay/script/trench_schema_gen.scm
 # The old header trees go first, so a header that moved or left the engine never lingers behind.
 install: sdk
 	mkdir -p $(PREFIX)
-	rm -rf $(PREFIX)/include/core $(PREFIX)/include-authoring
+	rm -rf $(PREFIX)/include/core $(PREFIX)/include/gameplay $(PREFIX)/include-authoring
 	rm -f $(PREFIX)/lib/libcore.a $(PREFIX)/lib/libgameplay.a $(PREFIX)/lib/libscript.a \
 		$(PREFIX)/lib/libtrench_*.a $(PREFIX)/lib/pkgconfig/engine*.pc
 	cp -r $(SDK)/include $(SDK)/include-authoring $(SDK)/lib $(SDK)/bin $(SDK)/share $(PREFIX)/

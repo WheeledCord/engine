@@ -13,6 +13,7 @@ import datetime
 import hashlib
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -52,6 +53,8 @@ def read_manifest(path):
             project[key].append(value)
     if not project['name']:
         fail(f'{path}: the project needs a name')
+    if not re.fullmatch(r'[A-Za-z0-9._-]+', project['name']) or project['name'] in ('.', '..'):
+        fail(f'{path}: invalid project name `{project["name"]}`')
     if not project['source']:
         fail(f'{path}: the project needs at least one source')
     return project
@@ -174,11 +177,16 @@ def write_stamp(path, project, version, revision, sdk, compiler, cflags, libs, s
 
 def sources_of(project, project_dir):
     files = []
+    seen = set()
     for pattern in project['source']:
         matched = sorted(project_dir.glob(pattern))
         if not matched:
             fail(f'no source matches {pattern}')
-        files.extend(matched)
+        for path in matched:
+            resolved = path.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                files.append(path)
     return files
 
 
@@ -229,8 +237,17 @@ def _up_to_date(target, source, command):
 def compile_sources(cc, warnings, cflags, sources, project_dir, objects_dir):
     """Compile what changed, in parallel. Returns how many were compiled and every object path."""
     jobs = []
+    seen_targets = {}
     for source in sources:
         target = object_for(project_dir, objects_dir, source)
+        resolved_target = target.resolve()
+        resolved_source = pathlib.Path(source).resolve()
+        if resolved_target in seen_targets:
+            if seen_targets[resolved_target] == resolved_source:
+                continue
+            fail(f'two sources map to the same object {target}: '
+                 f'{seen_targets[resolved_target]} and {source}')
+        seen_targets[resolved_target] = resolved_source
         jobs.append((source, target, [cc, *warnings, *cflags, '-c', str(source), '-o', str(target)]))
 
     def build(job):
@@ -254,8 +271,8 @@ def compile_sources(cc, warnings, cflags, sources, project_dir, objects_dir):
 
 def sync_tree(source, destination, output_root):
     """Replace one declared output tree, so removed source assets cannot survive another build."""
-    output_root = pathlib.Path(output_root).absolute()
-    destination = pathlib.Path(destination).absolute()
+    output_root = pathlib.Path(output_root).resolve()
+    destination = pathlib.Path(destination).resolve()
     if destination == output_root or output_root not in destination.parents:
         fail(f'refusing to synchronize content outside the build directory: {destination}')
     if destination.is_symlink() or destination.is_file():
@@ -325,7 +342,7 @@ def check_includes(compiler, cflags, sources, project_dir, sdk_includes):
                *(pathlib.Path(p) for p in ('/usr/include', '/usr/lib', '/usr/local/include',
                                            '/usr/local/lib'))]
     for source in sources:
-        result = subprocess.run([compiler, *cflags, '-M', '-MT', 'project', str(source)],
+        result = subprocess.run([compiler, '-std=c99', *cflags, '-M', '-MT', 'project', str(source)],
                                 capture_output=True, text=True)
         if result.returncode:
             sys.stderr.write(result.stderr)
@@ -371,7 +388,7 @@ def main():
 
     # The standard main lives in libtrench_render_gl21: the linker takes it only when the project
     # has none. A sim-only project links no renderer at all and provides its own main.
-    warnings = ['-std=c99', '-O2', '-g', '-Wall', '-Wextra']
+    warnings = ['-std=c99', '-O2', '-g', '-ffp-contract=off', '-Wall', '-Wextra']
     _, objects = compile_sources(args.cc, warnings, cflags, sources, project_dir, objects_dir)
     binary = out / project['name']
     # One static binary: the SDK's libraries are linked in, so it needs no engine to be installed.

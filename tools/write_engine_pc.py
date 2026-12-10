@@ -33,7 +33,7 @@ version = f'{RELEASE}-{args.revision}'
 # (name, description, requires, cflags, libs). The umbrella packages carry no library of their own.
 MODULES = [
     ('engine-sim', 'Headless engine simulation: world rows, canvas layout, files, transforms, grids, clocks and net',
-     '', '-I${includedir}',
+     '', '-I${includedir} -ffp-contract=off -DRAYMATH_STATIC_INLINE',
      '-Wl,--gc-sections -L${libdir} -ltrench_sim -lm -lpthread'),
     ('engine-audio', 'Engine audio on raylib',
      'engine-sim', '-I${includedir}',
