@@ -86,12 +86,6 @@ write_pc "engine-script" \
     "-I\${includedir}" \
     "-L\${libdir} -ltrench_script -lm -ldl"
 
-write_pc "engine-authoring" \
-    "Engine authoring tools" \
-    "engine-render" \
-    "-I\${includedir}-authoring" \
-    "-L\${libdir} -ltrench_authoring"
-
 write_pc "engine" \
     "TrenchEngine C99 runtime with Scheme scripting" \
     "engine-core engine-script engine-fps engine-iso" \

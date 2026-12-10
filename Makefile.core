@@ -14,10 +14,6 @@ CORE_OBJ := $(patsubst core/%.c,$(BUILD)/%.o,$(CORE_SRC))
 ENET_SRC := vendor/enet/callbacks.c vendor/enet/compress.c vendor/enet/host.c vendor/enet/list.c \
 	vendor/enet/packet.c vendor/enet/peer.c vendor/enet/protocol.c vendor/enet/unix.c
 ENET_OBJ := $(patsubst vendor/enet/%.c,$(BUILD)/vendor/enet_%.o,$(ENET_SRC))
-# FBX and OBJ import for core/model_import: one file, other people's code, their warning settings.
-UFBX_OBJ := $(BUILD)/vendor/ufbx.o
-# The system's file dialogs for core/file_dialog: likewise one file, built as its author ships it.
-TFD_OBJ := $(BUILD)/vendor/tinyfiledialogs.o
 GAMEPLAY_SRC := $(wildcard gameplay/*.c)
 GAMEPLAY_OBJ_ALL := $(patsubst gameplay/%.c,$(BUILD)/gameplay_%.o,$(GAMEPLAY_SRC))
 SCRIPT_SRC := $(wildcard gameplay/script/*.c)
@@ -39,12 +35,9 @@ RENDER_OBJ := $(addprefix $(BUILD)/,capabilities.o shader.o frame_uniforms.o ren
 FPS_OBJ := $(BUILD)/viewmodel.o
 ISO_OBJ := $(addprefix $(BUILD)/,iso_map.o iso_wall.o gameplay_iso_move.o)
 SCRIPT_OBJ := $(SCRIPT_SRC_OBJ) $(BUILD)/vendor/s7.o
-AUTHORING_OBJ := $(addprefix $(BUILD)/,model_import.o file_dialog.o sprite_bake.o \
-	uv_bake.o) $(UFBX_OBJ) $(TFD_OBJ)
 # Every engine source lands in exactly one module archive: a new file nobody assigned stops the
 # build here instead of going missing at link time.
-MODULE_OBJ := $(SIM_OBJ) $(AUDIO_OBJ) $(RENDER_OBJ) $(FPS_OBJ) $(ISO_OBJ) \
-	$(SCRIPT_OBJ) $(AUTHORING_OBJ)
+MODULE_OBJ := $(SIM_OBJ) $(AUDIO_OBJ) $(RENDER_OBJ) $(FPS_OBJ) $(ISO_OBJ) $(SCRIPT_OBJ)
 ENGINE_OBJ := $(CORE_OBJ) $(GAMEPLAY_OBJ_ALL) $(SCRIPT_SRC_OBJ)
 UNASSIGNED_OBJ := $(filter-out $(MODULE_OBJ),$(ENGINE_OBJ))
 ifneq ($(UNASSIGNED_OBJ),)
@@ -54,15 +47,15 @@ ASSIGNED_ENGINE_OBJ := $(filter $(ENGINE_OBJ),$(MODULE_OBJ))
 ifneq ($(words $(ASSIGNED_ENGINE_OBJ)),$(words $(sort $(ASSIGNED_ENGINE_OBJ))))
 $(error engine sources assigned to more than one module archive)
 endif
-MODULE_LIBS := $(BUILD)/libtrench_authoring.a $(BUILD)/libtrench_script.a \
+MODULE_LIBS := $(BUILD)/libtrench_script.a \
 	$(BUILD)/libtrench_iso.a $(BUILD)/libtrench_fps.a $(BUILD)/libtrench_render_gl21.a \
 	$(BUILD)/libtrench_audio.a $(BUILD)/libtrench_sim.a
 
 CFLAGS := -std=c99 -O2 -g -ffp-contract=off -Wall -Wextra -Wpedantic -Werror -DGRAPHICS_API_OPENGL_21 \
 	-ffunction-sections -fdata-sections \
-	-I. -Ivendor/enet/include -Ivendor/ufbx -Ivendor/tinyfiledialogs
+	-I. -Ivendor/enet/include
 LDLIBS := -Wl,--gc-sections -lm -lpthread -ldl -lGL -lX11
-RAYLIB_CFLAGS := -DSUPPORT_FILEFORMAT_BDF -ffp-contract=off
+RAYLIB_CFLAGS := -ffp-contract=off
 RAYLIB_REV := $(shell git -C raylib rev-parse HEAD 2>/dev/null)
 # What the SDK says it is: the revision it was built from, and whether that tree had uncommitted
 # changes, so a build can always be traced back to an engine someone can check out.
@@ -107,12 +100,6 @@ $(BUILD)/vendor/enet_%.o: vendor/enet/%.c
 	$(CC) -std=c99 -O2 -w -D_DEFAULT_SOURCE -Ivendor/enet/include -DHAS_SOCKLEN_T -DHAS_POLL -DHAS_FCNTL \
 		-DHAS_INET_PTON -DHAS_INET_NTOP -DHAS_GETADDRINFO -DHAS_GETNAMEINFO \
 		-c $< -o $@
-$(UFBX_OBJ): vendor/ufbx/ufbx.c vendor/ufbx/ufbx.h
-	@mkdir -p $(@D)
-	$(CC) -std=gnu11 -O2 -w -c $< -o $@
-$(TFD_OBJ): vendor/tinyfiledialogs/tinyfiledialogs.c vendor/tinyfiledialogs/tinyfiledialogs.h
-	@mkdir -p $(@D)
-	$(CC) -std=gnu11 -O2 -w -c $< -o $@
 $(BUILD)/gameplay_%.o: gameplay/%.c $(RLSRC)/.exported | boundary
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -I. -I$(RLSRC) -Ivendor/s7 -MMD -MP -c $< -o $@
@@ -131,7 +118,6 @@ $(eval $(call module_archive,render_gl21,RENDER_OBJ))
 $(eval $(call module_archive,fps,FPS_OBJ))
 $(eval $(call module_archive,iso,ISO_OBJ))
 $(eval $(call module_archive,script,SCRIPT_OBJ))
-$(eval $(call module_archive,authoring,AUTHORING_OBJ))
 # One declaration per executable test: target name, source root. Every program links the whole
 # engine, as a game does; the linker keeps only what it calls. Test sources deliberately live
 # outside the engine's project-facing API.
@@ -162,21 +148,19 @@ $(BUILD)/headless_sim_test: $(BUILD)/headless_sim/main.o $(BUILD)/libtrench_sim.
 # tools' headers apart in include-authoring/, so a runtime project cannot reach them by accident.
 SDK ?= $(BUILD)/sdk
 PREFIX ?= $(HOME)/.local
-AUTHORING_HEADERS := $(addprefix core/,model_import.h file_dialog.h sprite_bake.h uv_bake.h)
 SDK_HEADERS := $(filter-out core/iso_wall_internal.h,$(wildcard core/*.h)) $(wildcard gameplay/*.h) \
 	$(wildcard gameplay/script/*.h)
-RUNTIME_HEADERS := $(filter-out $(AUTHORING_HEADERS),$(filter core/%,$(SDK_HEADERS)))
+RUNTIME_HEADERS := $(filter core/%,$(SDK_HEADERS))
 sdk: $(MODULE_LIBS) $(RLLIB) gameplay/script/trench_schema_gen.scm
 	rm -rf $(SDK)
-	mkdir -p $(SDK)/include/core $(SDK)/include-authoring/core $(SDK)/include/gameplay/script $(SDK)/lib/pkgconfig $(SDK)/bin \
+	mkdir -p $(SDK)/include/core $(SDK)/include/gameplay/script $(SDK)/lib/pkgconfig $(SDK)/bin \
 		$(SDK)/share/engine
 	cp $(RUNTIME_HEADERS) $(SDK)/include/core/
-	cp $(AUTHORING_HEADERS) $(SDK)/include-authoring/core/
 	cp $(filter-out gameplay/script/%,$(filter gameplay/%.h,$(SDK_HEADERS))) $(SDK)/include/gameplay/ 2>/dev/null || true
 	cp gameplay/script/*.h $(SDK)/include/gameplay/script/
 	cp $(RLSRC)/raylib.h $(RLSRC)/raymath.h $(RLSRC)/rlgl.h $(SDK)/include/
 	cp $(MODULE_LIBS) $(RLLIB) $(SDK)/lib/
-	cp -r core/fonts core/shaders $(SDK)/share/engine/
+	cp -r core/shaders $(SDK)/share/engine/
 	cp gameplay/script/trench_schema_gen.scm $(SDK)/share/engine/
 	if [ -x tools/trench-gen/.lake/build/bin/trench_gen ]; then \
 		cp tools/trench-gen/.lake/build/bin/trench_gen $(SDK)/bin/trench-gen; \
@@ -188,11 +172,12 @@ sdk: $(MODULE_LIBS) $(RLLIB) gameplay/script/trench_schema_gen.scm
 # The old header trees go first, so a header that moved or left the engine never lingers behind.
 install: sdk
 	mkdir -p $(PREFIX)
-	rm -rf $(PREFIX)/include/core $(PREFIX)/include/gameplay $(PREFIX)/include-authoring $(PREFIX)/share/engine/docs
+	rm -rf $(PREFIX)/include/core $(PREFIX)/include/gameplay $(PREFIX)/include-authoring \
+		$(PREFIX)/share/engine/docs $(PREFIX)/share/engine/fonts
 	rm -f $(PREFIX)/lib/libcore.a $(PREFIX)/lib/libgameplay.a $(PREFIX)/lib/libscript.a \
 		$(PREFIX)/lib/libtrench_*.a $(PREFIX)/lib/pkgconfig/engine*.pc \
 		$(PREFIX)/bin/engine-build $(PREFIX)/bin/engine-new
-	cp -r $(SDK)/include $(SDK)/include-authoring $(SDK)/lib $(SDK)/bin $(SDK)/share $(PREFIX)/
+	cp -r $(SDK)/include $(SDK)/lib $(SDK)/bin $(SDK)/share $(PREFIX)/
 	sh tools/write_pc.sh "$(abspath $(PREFIX))" "$(ENGINE_REV)" "$(PREFIX)/lib/pkgconfig"
 	@echo "Installed to $(PREFIX). PKG_CONFIG_PATH=$(PREFIX)/lib/pkgconfig"
 purity: $(BUILD)/libtrench_sim.a $(BUILD)/libtrench_script.a
