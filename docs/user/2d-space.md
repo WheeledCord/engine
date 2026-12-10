@@ -52,4 +52,4 @@ Layer/mask filtering follows the familiar symmetric rule for two objects: both `
 
 Call `Collision2DWorldRemove` when an owner dies and `Collision2DWorldFree` when the project state ends. Do not retain a collision handle after removal; its generation deliberately makes stale handles invalid.
 
-See [CoreCamera2D](../api/core/CoreCamera2D.xml) and [Collision2DWorld](../api/core/Collision2DWorld.xml) for exact API contracts.
+See `core/camera2d.h` and `core/collision2d.h` for exact API contracts.

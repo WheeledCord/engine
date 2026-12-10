@@ -2,9 +2,17 @@
 
 Documentation serves two audiences:
 
-- A **user guide** answers a task such as “lay out a HUD” with prerequisites, a complete minimal example, variations, and pitfalls.
-- An **API reference** states the exact public contract in XML. It is for lookup, not a tutorial.
+- A **user guide** answers a task such as “build and link with `pkg-config`” with prerequisites,
+  a complete minimal example, variations, and pitfalls.
+- A **header contract** states the exact C API contract directly in `core/*.h` and
+  `gameplay/script/*.h`.
 
-Use one XML file per coherent C-facing service, modeled after Godot class-reference XML. The XML is generated, not hand-written: add a service to `docs/api/manifest.json`, then write a `/** ... */` block immediately above each exported declaration. Every block needs `@brief`, one `@param name` for every parameter, and `@return`; prose after a blank line becomes the detailed description. `tools/generate_api_docs.py` extracts the declarations and comments, while `tools/check_api_docs.py` validates the generated XML.
+Write a `/** ... */` block immediately above each exported declaration in public headers, with
+`@brief`, one `@param` per parameter, and `@return`, plus ownership, lifetime, and failure
+behaviour in the description.
 
-The complete command and tag guide is [Generate API reference from public headers](api-reference-generation.md). When adding a method to a reference-covered service, update its header comment in the same change and run `make api-docs-update`. When adding a new public service, add its manifest entry and a task-focused user guide before calling it supported. Run `make docs-check`.
+Keep `README.md`, `core/README.md`, `gameplay/script/README.md`, `docs/reference/feature-catalogue.md`,
+and `docs/user/*.md` synchronized with code changes in the same commit. When adding a new
+script-facing capability in `gameplay/script/script_mealy.c`, document the builtin (or intentional
+C-only boundary) in `gameplay/script/README.md`. Do not describe an unfinished feature as
+supported; record deliberate limits in `docs/reference/compatibility.md`.

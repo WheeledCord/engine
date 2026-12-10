@@ -1,8 +1,8 @@
 # Scripting
 
-Games are scripted in Scheme, through s7, directly over the fixed-tick simulation world. Every
-engine row is a packed `trench-handle`: `(h 'field)` reads a column, `(set! (h 'field) value)`
-writes one, and `handle-alive?` / `handle-kind` say what a handle names. Spawns, sends and
+Games are scripted in Scheme, through vendored `s7`, directly over the fixed-tick simulation world.
+Every engine row is a packed `trench-handle`: `(h 'field)` reads a column, `(set! (h 'field) value)`
+writes one, and `handle-alive?` / `handle-kind` say what a handle names. Spawns, sends, and
 structural changes inside a body handler become commands applied after the tick, so a handler can
 only touch its own row.
 
@@ -21,6 +21,5 @@ An optional `TrenchCanvas` binds the skinless layout engine: scripts open styled
 rectangles and clips, and ask `canvas-hovered?` / `canvas-clicked?` per stable id — headlessly, with
 no widget chrome.
 
-Use the [scripting README](../../gameplay/script/README.md) for the full builtin list, row
-isolation, schema constants, loading and reload. `make script-api` writes the reference for every
-builtin into the build directory, generated from the registrations themselves.
+Use [gameplay/script/README.md](../../gameplay/script/README.md) for the full builtin list, row
+isolation, extension table syncing, schema constants, loading, and reload.

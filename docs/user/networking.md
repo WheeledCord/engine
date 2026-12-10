@@ -4,7 +4,7 @@ A game says what is shared and what it means; the engine does the rest. `core/me
 replicates the fixed-tick simulation world with a single authority: the host steps it, clients
 send inputs and commands and draw what arrives. Under it, `core/net_clock.h` keeps the server tick
 and the client's interpolation clock, and `core/network.h` is the ENet transport. All of it is
-headless — a dedicated server links no raylib, GL or X11.
+headless — a dedicated server links no raylib, GL, or X11.
 
 ## A session
 
@@ -17,6 +17,7 @@ static void Step(void *user, TrenchWorld *world, const TrenchInputCmd *inputs,
 
 static const MealyConfig config = {
     .game_version = 3, .world_seed = 1234,   /* a joiner that differs is refused */
+    .tick_rate = 60, .send_rate = 20,        /* 0 defaults to MEALY_TICK_RATE / MEALY_SEND_RATE */
     .step = Step,                            /* server only: the one place the sim advances */
     .allow_cmd = AllowCmd,                   /* the game's policy for client commands; NULL allows all */
 };
@@ -30,21 +31,22 @@ MealyNetStep(&net, dt);
 ```
 
 The host is the server. Only its `step` callback advances the simulation; a joiner's world is
-render-only (`MealyNetJoin` clears its body handler), so a client never steps, spawns or destroys
+render-only (`MealyNetJoin` clears its body handler), so a client never steps, spawns, or destroys
 on its own. `MealyNetPort` reads back the UDP port a host bound when given zero.
 
 Joining is gated, as id Tech 3's connected / primed / active: the joiner says which game version it
 runs; the server refuses a mismatch or a full session with a reason, or welcomes it with a player
-id, the current tick, the world seed and a schema hash. The hash is FNV-1a over the generated field
+id, the current tick, the world seed, and a schema hash. The hash is FNV-1a over the generated field
 metadata, so two machines built from different schemas refuse each other before any state moves.
 The welcome is followed by a reliable full snapshot; the joiner's first acknowledgement doubles as
 its READY, and only then is it sent ongoing snapshots. A player who times out is disconnected.
 
 Inputs and commands:
 
-- `MealyNetSendInput(&net, &cmd)` sends one `TrenchInputCmd` sample, unreliably. The server checks
-  the player id, drops samples too far outside the current tick window, clamps the Q10 move axes
-  and sanitizes yaw/pitch, then banks accepted samples for the next tick.
+- `MealyNetSendInput(&net, &cmd)` sends one genre-agnostic `TrenchInputCmd` sample (`tick`,
+  `player_id`, `kind`, `buttons`, `axes[TRENCH_INPUT_AXES]`), unreliably. The server checks the
+  `player_id` and drops samples outside the current tick window (`[-32, 8]`), then banks accepted
+  samples for the next tick; game code interprets and validates `kind`, `buttons`, and `axes`.
 - `MealyNetSendCmd(&net, &cmd)` asks the server to apply one discrete `TrenchCmd`, reliably.
   Sequence numbers never go backwards per player, and the game's `allow_cmd` callback decides
   whether a command is accepted at all. Accepted commands enter the world's queue in arrival order
@@ -58,9 +60,10 @@ and never sends more snapshots than it has simulated ticks. Broadcasting on arri
 world's cadence to whoever happens to be talking, and the traffic grows with the square of the
 player count.
 
-`core/net_clock.h` is those two rates, and `MealyNetStep` drives them: 60 ticks a second
-(`MEALY_TICK_RATE`), 20 snapshots (`MEALY_SEND_RATE`), with a ceiling on catch-up so a long stall
-cannot demand an unbounded backlog — time beyond the ceiling is discarded instead.
+`core/net_clock.h` is those two rates, and `MealyNetStep` drives them using `cfg.tick_rate` and
+`cfg.send_rate` (defaulting to `MEALY_TICK_RATE` = 60 and `MEALY_SEND_RATE` = 20 when 0), with a
+ceiling on catch-up so a long stall cannot demand an unbounded backlog — time beyond the ceiling is
+discarded instead.
 
 ```c
 CoreNetClock clock;
@@ -111,7 +114,7 @@ and this snapshot does not are named so the receiver drops them. The codecs are 
 same schema as the tables (`core/trench_schema_gen.h`), bit-exact and verified
 (`core/trench_verified.h`).
 
-Game-specific extension tables generated from `schema/*.schema.scm` (`trench-gen --schema`) replicate
+Game-specific extension tables generated from `*.schema.scm` (`trench-gen --schema`) replicate
 the same way without heap allocation inside the step loop. Allocate a 16-byte aligned
 (`TRENCH_ALIGN16` or `calloc`) buffer of `trench_ext_ring_bytes(&trench_<kind>_vtable)` bytes
 (32 snapshot ring slots + zero baseline + transactional scratch slot) and register each table on
@@ -147,5 +150,5 @@ has already passed is worse than dropping the packet.
 There is no client-side prediction of a player's own movement against the server and no
 reconciliation: a client sends inputs and draws the authoritative world in the past. There is no
 lag compensation, no interest management (every active player is sent the whole world), no
-encryption, no authentication, no matchmaking and no NAT traversal. `MealyNet` is C only for now;
+encryption, no authentication, no matchmaking, and no NAT traversal. `MealyNet` is C only for now;
 the Scheme frontend exposes the world and the canvas, not hosting or joining.

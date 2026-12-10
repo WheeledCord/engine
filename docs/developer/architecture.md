@@ -1,11 +1,33 @@
 # Architecture
 
 ```text
-project code  -->  gameplay (optional)  -->  core  -->  raylib / ENet / system
-                    |                         |
-                    +-- scripting             +-- window, input, rendering, simulation
+project code  -->  gameplay/script (optional)  -->  core  -->  raylib / ENet / s7 / system
+                    |                                |
+                    +-- s7 Scheme over TrenchWorld   +-- sim (headless), render (GL 2.1+), audio
 ```
 
-`core/` contains the engine's runtime systems and may not include gameplay or project code. The build checks this boundary from compiler dependency output. The authoring tools (`model_import`, `file_dialog`, `sprite_bake`, `uv_bake`) are the only core files that may reach each other or their vendored backends (ufbx, tinyfiledialogs); the runtime archives link without them, and `libtrench_sim` and `libtrench_script` link without raylib, GL or X11 altogether. `gameplay/` holds isometric routing and the Scheme frontend over the fixed-tick simulation world. The engine provides systems; games provide their rules and content. Some systems a game would expect from an engine do not exist yet: there is no physics or collision response, and `core/collision2d.h` answers overlap and sweep queries without resolving movement. Until those systems exist, games that need them supply their own.
+`core/` contains the engine's runtime systems and must not include `gameplay/` or project code
+(`make boundary` enforces this). The engine compiles into four static archives in `build/core/`:
 
-The application loop samples frame input once, applies the project's `CaptureInput` routing when configured, runs zero or more simulation updates, then draws. Keep simulation advancement in `Update`; `Draw` only renders an interpolated view.
+- `libtrench_sim.a` (`engine-sim.pc`) — 100% headless C99 simulation (`TrenchWorld`, snapshots,
+  deltas, `MealyNet` + ENet, `CoreNetClock`, `TrenchCanvas`, transforms, 2D camera/collision,
+  waypoints, timers, playback, file I/O, verified `.rig_c`/`.spr_c`/`.font_c` containers).
+- `libtrench_render.a` (`engine-render.pc`) — OpenGL 2.1+ / GLSL 120 windowing, input,
+  capabilities, diagnostics, 64-bit radix-sorted `TrenchRenderQueue`, frustum culling,
+  `DrawTrenchWorld`, shaders, frame uniforms, render targets, textures, meshes, skeletal
+  animation, sprite sheets, `.font_c` / fallback fonts, particles, and 3D ray queries.
+- `libtrench_audio.a` (`engine-audio.pc`) — sound/music cache, buses, and 3D positional voices.
+- `libtrench_script.a` (`engine-script.pc`) — 100% headless `s7` Scheme bindings over
+  `TrenchWorld`, extension tables, and `TrenchCanvas`.
+
+`make purity` verifies that `libtrench_sim.a` and `libtrench_script.a` reference no GL, X11, or
+raylib window/draw symbols.
+
+The engine provides genre-agnostic systems; games provide their own rules, content, and
+`.schema.scm` extension tables. Physics and collision response are not engine systems;
+`core/collision2d.h` and `core/collision3d.h` answer overlap/sweep/ray queries without resolving
+movement.
+
+The application loop samples frame input once, applies the project's `CaptureInput` routing when
+configured, runs zero or more fixed simulation updates, then draws. Keep simulation advancement in
+`Update`; `Draw` only renders an interpolated view.
