@@ -26,10 +26,34 @@
 
 static char s_root[CORE_ROOT_CAPACITY];
 
+#ifdef _WIN32
+static wchar_t *Utf8ToWide(const char *utf8)
+{
+    if (!utf8 || !*utf8)
+        return NULL;
+    int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, NULL, 0);
+    if (needed <= 0)
+        return NULL;
+    wchar_t *wide = (wchar_t *)malloc((size_t)needed * sizeof(wchar_t));
+    if (!wide)
+        return NULL;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, wide, needed) != needed)
+    {
+        free(wide);
+        return NULL;
+    }
+    return wide;
+}
+#endif
+
 static bool IsRegularFile(const char *path)
 {
 #ifdef _WIN32
-    DWORD attr = GetFileAttributesA(path);
+    wchar_t *wpath = Utf8ToWide(path);
+    if (!wpath)
+        return false;
+    DWORD attr = GetFileAttributesW(wpath);
+    free(wpath);
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
 #else
     // Not fopen: opening a directory succeeds on glibc, which would let a directory of the same
@@ -42,7 +66,11 @@ static bool IsRegularFile(const char *path)
 static bool IsDirectory(const char *path)
 {
 #ifdef _WIN32
-    DWORD attr = GetFileAttributesA(path);
+    wchar_t *wpath = Utf8ToWide(path);
+    if (!wpath)
+        return false;
+    DWORD attr = GetFileAttributesW(wpath);
+    free(wpath);
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
 #else
     struct stat entry;
@@ -112,7 +140,20 @@ unsigned char *CoreReadData(const char *path, size_t *outSize)
         *outSize = 0;
     char resolved[1024];
     const char *actual = CoreResolvePath(path, resolved, sizeof resolved);
-    FILE *f = actual ? fopen(actual, "rb") : NULL;
+    FILE *f = NULL;
+#ifdef _WIN32
+    if (actual)
+    {
+        wchar_t *wactual = Utf8ToWide(actual);
+        if (wactual)
+        {
+            f = _wfopen(wactual, L"rb");
+            free(wactual);
+        }
+    }
+#else
+    f = actual ? fopen(actual, "rb") : NULL;
+#endif
     if (!f)
         return NULL;
 #ifdef _WIN32
@@ -194,25 +235,33 @@ FILE *CoreAtomicBegin(CoreAtomicFile *atomic, const char *path)
             sizeof atomic->temporary)
         return NULL;
 #ifdef _WIN32
+    wchar_t *wtmp = Utf8ToWide(atomic->temporary);
+    if (!wtmp)
+        return NULL;
     int flags = _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY;
-    int fd = _open(atomic->temporary, flags, _S_IREAD | _S_IWRITE);
+    int fd = _wopen(wtmp, flags, _S_IREAD | _S_IWRITE);
     if (fd < 0 && errno == EEXIST)
     {
-        DWORD attr = GetFileAttributesA(atomic->temporary);
+        DWORD attr = GetFileAttributesW(wtmp);
         if (attr != INVALID_FILE_ATTRIBUTES &&
             (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0 &&
-            DeleteFileA(atomic->temporary))
-            fd = _open(atomic->temporary, flags, _S_IREAD | _S_IWRITE);
+            DeleteFileW(wtmp))
+            fd = _wopen(wtmp, flags, _S_IREAD | _S_IWRITE);
     }
     if (fd < 0)
+    {
+        free(wtmp);
         return NULL;
+    }
     atomic->file = _fdopen(fd, "wb");
     if (!atomic->file)
     {
         _close(fd);
-        DeleteFileA(atomic->temporary);
+        DeleteFileW(wtmp);
+        free(wtmp);
         return NULL;
     }
+    free(wtmp);
 #else
     int flags = O_CREAT | O_EXCL | O_WRONLY;
 #ifdef O_NOFOLLOW
@@ -254,10 +303,17 @@ bool CoreAtomicCommit(CoreAtomicFile *atomic, bool ok)
         ok = false;
     atomic->file = NULL;
 #ifdef _WIN32
-    if (ok && MoveFileExA(atomic->temporary, atomic->path,
-                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        return true;
-    DeleteFileA(atomic->temporary);
+    wchar_t *wtmp = Utf8ToWide(atomic->temporary);
+    wchar_t *wpath = ok ? Utf8ToWide(atomic->path) : NULL;
+    bool committed = false;
+    if (ok && wtmp && wpath &&
+        MoveFileExW(wtmp, wpath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        committed = true;
+    else if (wtmp)
+        DeleteFileW(wtmp);
+    free(wpath);
+    free(wtmp);
+    return committed;
 #else
     if (ok && rename(atomic->temporary, atomic->path) == 0)
         return true;

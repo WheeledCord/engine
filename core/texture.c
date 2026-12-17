@@ -4,6 +4,7 @@
 
 #include "texture.h"
 #include "file.h"
+#include <limits.h>
 
 CoreTextureOptions CoreTextureOptionsDefault(void)
 {
@@ -17,11 +18,22 @@ bool CoreLoadTexture(Texture2D *out, const char *path, CoreTextureOptions option
     *out = (Texture2D){0};
     if (!path || !*path)
         return false;
-    char resolved[1024];
-    const char *actual = CoreResolvePath(path, resolved, sizeof resolved);
-    if (!actual || !FileExists(actual))
+    const char *ext = GetFileExtension(path);
+    if (!ext || !*ext)
         return false;
-    Texture2D texture = LoadTexture(actual);
+    size_t bytes = 0;
+    unsigned char *data = CoreReadData(path, &bytes);
+    if (!data || bytes == 0 || bytes > (size_t)INT_MAX)
+    {
+        CoreFreeData(data);
+        return false;
+    }
+    Image image = LoadImageFromMemory(ext, data, (int)bytes);
+    CoreFreeData(data);
+    if (!image.data)
+        return false;
+    Texture2D texture = LoadTextureFromImage(image);
+    UnloadImage(image);
     if (!texture.id)
         return false;
     if (options.mipmaps)

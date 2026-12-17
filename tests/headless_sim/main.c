@@ -23,7 +23,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <wchar.h>
+#else
 #include <unistd.h>
 #endif
 
@@ -3004,6 +3006,18 @@ static void WorldSaveLoadChecks(void)
     Check(trench_world_load_file(lw, rel_path) && lw->tick == 42u,
           "trench_world_load_file loads relative paths written by save_file");
     remove(rel_path);
+
+    /* UTF-8 non-ASCII filename round-trip (verifies Win32 UTF-16 wide file APIs as well as POSIX). */
+    const char *utf8_path = "trench_utf8_\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E_caf\xC3\xA9.twld";
+    Check(trench_world_save_file(sw, utf8_path), "trench_world_save_file supports UTF-8 non-ASCII paths");
+    lw->tick = 0u;
+    Check(trench_world_load_file(lw, utf8_path) && lw->tick == 42u,
+          "trench_world_load_file loads UTF-8 non-ASCII paths");
+#ifdef _WIN32
+    _wremove(L"trench_utf8_\x65E5\x672C\x8A9E_caf\x00E9.twld");
+#else
+    remove(utf8_path);
+#endif
 
 cleanup:
     free(sw);

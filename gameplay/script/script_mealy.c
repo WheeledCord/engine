@@ -1516,19 +1516,41 @@ static s7_pointer OnError(s7_scheme *sc, s7_pointer args)
     return s7_nil(sc);
 }
 
-/* The C side of loading: s7_load_with_environment returns NULL only when the file cannot be
-   opened. A Scheme error during the load is caught by the trench-load wrapper, not here. */
-static s7_pointer LoadFile(s7_scheme *sc, s7_pointer args)
+/* The C side of loading: evaluates UTF-8 source text already read through CoreReadData so
+   Windows Unicode paths never depend on s7's ANSI fopen. A Scheme error during the load is caught
+   by the trench-load wrapper, not here. */
+static s7_pointer LoadSource(s7_scheme *sc, s7_pointer args)
 {
     TrenchScriptMealy *sm = MealyOf(sc);
     if (!sm)
         return NoInstance(sc);
-    if (!s7_is_string(s7_car(args)))
-        return s7_wrong_type_arg_error(sc, "trench-load-file", 1, s7_car(args), "a string");
-    s7_pointer result = s7_load_with_environment(sc, s7_string(s7_car(args)), s7_cadr(args));
+    s7_pointer src = s7_car(args);
+    if (!s7_is_string(src))
+        return s7_wrong_type_arg_error(sc, "trench-load-file", 1, src, "a string");
+    s7_pointer result = s7_load_c_string_with_environment(sc, s7_string(src), s7_string_length(src), s7_cadr(args));
     if (!result)
-        return MealyError(sc, sm, "load: could not open the file");
+        return MealyError(sc, sm, "load: could not evaluate source");
     return result;
+}
+
+static bool LoadResolvedScript(TrenchScriptMealy *sm, const char *path, s7_pointer env)
+{
+    size_t bytes = 0u;
+    unsigned char *data = CoreReadData(path, &bytes);
+    if (!data)
+        return false;
+    s7_scheme *sc = sm->sc;
+    s7_pointer text = s7_make_string_with_length(sc, (const char *)data, (s7_int)bytes);
+    CoreFreeData(data);
+    s7_pointer load_args = s7_list(sc, 2, text, env);
+    s7_int loadLoc = s7_gc_protect(sc, load_args);
+    bool prev_raised = sm->raised;
+    sm->raised = false;
+    s7_call(sc, sm->loadProc, load_args);
+    s7_gc_unprotect_at(sc, loadLoc);
+    bool ok = !sm->raised;
+    sm->raised = prev_raised;
+    return ok;
 }
 
 static const char *prelude =
@@ -1732,8 +1754,8 @@ TrenchScriptMealy *TrenchScriptMealyOpen(TrenchWorld *world)
                        "(canvas-captures-mouse?) whether any box is hovered or active");
     s7_define_function(sc, "trench-on-error", OnError, 0, 0, true,
                        "reports a script error and lets the engine carry on");
-    s7_define_function(sc, "trench-load-file", LoadFile, 2, 0, false,
-                       "(trench-load-file path env) load a file into env; the caught side of trench-load");
+    s7_define_function(sc, "trench-load-file", LoadSource, 2, 0, false,
+                       "(trench-load-file source env) load source text into env; the caught side of trench-load");
     s7_eval_c_string(sc, prelude);
 
     /* Cache the prelude's procedures alongside the symbols, in the one protection. */
@@ -1754,23 +1776,10 @@ TrenchScriptMealy *TrenchScriptMealyOpen(TrenchWorld *world)
         "trench_schema_gen.scm",
         "share/engine/trench_schema_gen.scm"
     };
-    char resolved[1024];
     bool schema_ok = false;
     for (size_t i = 0u; i < sizeof schema_candidates / sizeof schema_candidates[0]; ++i)
     {
-        const char *schema_path = CoreResolvePath(schema_candidates[i], resolved, sizeof resolved);
-        if (!schema_path)
-            continue;
-        FILE *probe = fopen(schema_path, "rb");
-        if (!probe)
-            continue;
-        fclose(probe);
-        sm->raised = false;
-        s7_pointer schema_args = s7_list(sc, 2, s7_make_string(sc, schema_path), s7_rootlet(sc));
-        s7_int schemaLoc = s7_gc_protect(sc, schema_args);
-        s7_call(sc, sm->loadProc, schema_args);
-        s7_gc_unprotect_at(sc, schemaLoc);
-        if (!sm->raised)
+        if (LoadResolvedScript(sm, schema_candidates[i], s7_rootlet(sc)))
         {
             schema_ok = true;
             break;
@@ -1922,47 +1931,23 @@ bool TrenchScriptMealyLoad(TrenchScriptMealy *sm, const char *path)
 {
     if (!sm || !sm->sc || !path)
         return false;
-    char resolved[512];
-    const char *actual = CoreResolvePath(path, resolved, sizeof resolved);
-    if (!actual)
-        return false;
-    bool prev_raised = sm->raised;
-    sm->raised = false;
-    s7_pointer load_args = s7_list(sm->sc, 2, s7_make_string(sm->sc, actual), sm->gameEnv);
-    s7_int loadLoc = s7_gc_protect(sm->sc, load_args);
-    s7_call(sm->sc, sm->loadProc, load_args);
-    s7_gc_unprotect_at(sm->sc, loadLoc);
-    bool ok = !sm->raised;
-    sm->raised = prev_raised;
-    return ok;
+    return LoadResolvedScript(sm, path, sm->gameEnv);
 }
 
 bool TrenchScriptMealyReload(TrenchScriptMealy *sm, const char *path)
 {
     if (!sm || !sm->sc || !path || sm->active_ctx != NULL)
         return false;
-    char resolved[512];
-    const char *actual = CoreResolvePath(path, resolved, sizeof resolved);
-    if (!actual)
-        return false;
     s7_scheme *sc = sm->sc;
     /* A fresh environment to load into; only a clean load earns the swap. The world itself is
        never touched, so authoritative state persists through both success and failure. */
     s7_pointer fresh = s7_sublet(sc, s7_rootlet(sc), s7_nil(sc));
     s7_int freshLoc = s7_gc_protect(sc, fresh);
-    bool prev_raised = sm->raised;
-    sm->raised = false;
-    s7_pointer reload_args = s7_list(sc, 2, s7_make_string(sc, actual), fresh);
-    s7_int reloadLoc = s7_gc_protect(sc, reload_args);
-    s7_call(sc, sm->loadProc, reload_args);
-    s7_gc_unprotect_at(sc, reloadLoc);
-    if (sm->raised)
+    if (!LoadResolvedScript(sm, path, fresh))
     {
-        sm->raised = prev_raised;
         s7_gc_unprotect_at(sc, freshLoc);
         return false;
     }
-    sm->raised = prev_raised;
     /* Success: release the old environment and adopt the fresh one's protection in its place. */
     s7_gc_unprotect_at(sc, sm->gameEnvLoc);
     sm->gameEnv = fresh;

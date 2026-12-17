@@ -4,6 +4,7 @@
 #include "audio.h"
 #include "file.h"
 #include "raymath.h"
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -90,7 +91,10 @@ void CoreAudioFree(CoreAudio *a)
         UnloadSound(a->sounds[i].sound);
     }
     for (size_t i = 0; i < a->musicCount; i++)
+    {
         UnloadMusicStream(a->music[i].music);
+        CoreFreeData(a->music[i].fileData);
+    }
     if (a->ownsDevice)
         CloseAudioDevice();
     free(a->buses);
@@ -211,9 +215,20 @@ static CoreAudioSound *Cached(CoreAudio *a, const char *path, const char *busNam
             a->sounds[i].bus = bus;
             return &a->sounds[i];
         }
-    char resolved[512];
-    const char *file = CoreResolvePath(path, resolved, sizeof resolved);
-    Sound sound = file ? LoadSound(file) : (Sound){0};
+    const char *ext = GetFileExtension(path);
+    size_t bytes = 0;
+    unsigned char *data = (ext && *ext) ? CoreReadData(path, &bytes) : NULL;
+    Sound sound = {0};
+    if (data && bytes > 0 && bytes <= (size_t)INT_MAX)
+    {
+        Wave wave = LoadWaveFromMemory(ext, data, (int)bytes);
+        if (IsWaveValid(wave))
+        {
+            sound = LoadSoundFromWave(wave);
+            UnloadWave(wave);
+        }
+    }
+    CoreFreeData(data);
     if (!IsSoundValid(sound))
         return NULL;
     if (a->soundCount == a->soundCapacity &&
@@ -327,18 +342,22 @@ bool CoreAudioPlayMusic(CoreAudio *a, const char *path, const char *busName)
             a->music[i].playing = true;
             return true;
         }
-    char resolved[512];
-    const char *file = CoreResolvePath(path, resolved, sizeof resolved);
-    Music music = file ? LoadMusicStream(file) : (Music){0};
+    const char *ext = GetFileExtension(path);
+    size_t bytes = 0;
+    unsigned char *data = (ext && *ext) ? CoreReadData(path, &bytes) : NULL;
+    Music music = {0};
+    if (data && bytes > 0 && bytes <= (size_t)INT_MAX)
+        music = LoadMusicStreamFromMemory(ext, data, (int)bytes);
     if (!IsMusicValid(music) ||
         (a->musicCount == a->musicCapacity && !Grow((void **)&a->music, &a->musicCapacity, sizeof *a->music)))
     {
         if (IsMusicValid(music))
             UnloadMusicStream(music);
+        CoreFreeData(data);
         return false;
     }
     CoreAudioMusic *item = &a->music[a->musicCount++];
-    *item = (CoreAudioMusic){.music = music, .bus = bus, .playing = true};
+    *item = (CoreAudioMusic){.music = music, .fileData = data, .bus = bus, .playing = true};
     strcpy(item->path, path);
     SetMusicVolume(music, Volume(a, bus));
     PlayMusicStream(music);

@@ -26,7 +26,7 @@ typedef struct CoreAudioSound
     int voiceCount, next;
     size_t bus;
 } CoreAudioSound;
-typedef struct CoreAudioMusic { char path[256]; Music music; size_t bus; bool playing; } CoreAudioMusic;
+typedef struct CoreAudioMusic { char path[256]; Music music; unsigned char *fileData; size_t bus; bool playing; } CoreAudioMusic;
 
 /* A voice the caller holds on to: started, moved, looped, stopped and asked about for as long as it
    wants, the way Godot's AudioStreamPlayer3D is -- a mortar's whistle that follows its shell, an

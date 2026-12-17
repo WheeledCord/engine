@@ -297,11 +297,14 @@ bool SpriteSheetLoad(SpriteSheet *out, const char *imagePath, const char *sheetP
     CoreFreeFile(text);
     if (!ok)
         return false;
-    /* What CoreLoadTexture does, keeping the decoded image long enough to find each frame's opaque
-       area: raylib's LoadTexture is LoadImage plus LoadTextureFromImage, so the upload is the same. */
-    char resolved[1024];
-    const char *actual = CoreResolvePath(imagePath, resolved, sizeof resolved);
-    Image image = actual && FileExists(actual) ? LoadImage(actual) : (Image){0};
+    /* Read image bytes via CoreReadData so UTF-8 paths work identically on Windows and Linux. */
+    const char *ext = GetFileExtension(imagePath);
+    size_t imageBytes = 0;
+    unsigned char *imageData = (ext && *ext) ? CoreReadData(imagePath, &imageBytes) : NULL;
+    Image image = {0};
+    if (imageData && imageBytes > 0 && imageBytes <= (size_t)INT_MAX)
+        image = LoadImageFromMemory(ext, imageData, (int)imageBytes);
+    CoreFreeData(imageData);
     if (!image.data)
         return false;
     Texture2D atlas = LoadTextureFromImage(image);
