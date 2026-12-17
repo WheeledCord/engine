@@ -48,13 +48,15 @@ write_pc() {
 if [ "$TARGET" = "win64" ]; then
     SIM_LIBS="-Wl,--gc-sections -Wl,--stack,8388608 -L\${libdir} -ltrench_sim -lws2_32 -lwinmm -lm -static-libgcc"
     AUDIO_LIBS="-L\${libdir} -ltrench_audio -lraylib -lopengl32 -lgdi32 -lwinmm -lole32 -lm"
-    RENDER_LIBS="-Wl,--stack,8388608 -L\${libdir} -ltrench_render -lraylib -lopengl32 -lgdi32 -lwinmm -lole32 -lws2_32 -lm -static-libgcc"
+    RENDER_LIBS="-Wl,--stack,8388608 -L\${libdir} -ltrench_render -lraylib -lopengl32 -lgdi32 -lwinmm -lole32 -ladvapi32 -lws2_32 -lm -static-libgcc"
     SCRIPT_LIBS="-L\${libdir} -ltrench_script -Wl,-Bstatic,-lpthread,-Bdynamic -lm"
+    GUI_LIBS="-mwindows -Wl,--major-subsystem-version,6 -Wl,--minor-subsystem-version,0"
 else
     SIM_LIBS="-Wl,--gc-sections -L\${libdir} -ltrench_sim -lm -lpthread"
     AUDIO_LIBS="-L\${libdir} -ltrench_audio -lraylib -lm -lpthread -ldl"
     RENDER_LIBS="-L\${libdir} -ltrench_render -lraylib -lm -lpthread -ldl -lGL -lX11"
     SCRIPT_LIBS="-L\${libdir} -ltrench_script -lm -ldl"
+    GUI_LIBS=""
 fi
 
 write_pc "engine-sim" \
@@ -87,10 +89,16 @@ write_pc "engine-script" \
     "-I\${includedir}" \
     "$SCRIPT_LIBS"
 
+write_pc "engine-gui" \
+    "GUI subsystem link flags (Windows -mwindows + Subsystem 6.0; no-op on Linux)" \
+    "engine-render" \
+    "" \
+    "$GUI_LIBS"
+
 write_pc "engine" \
     "TrenchEngine C99 4-archive genre-agnostic runtime (sim, render, audio, script)" \
     "engine-core engine-script" \
     "-I\${includedir} -DGRAPHICS_API_OPENGL_21" \
     ""
 
-echo "engine pkg-config (${TARGET}): wrote 6 .pc packages into ${OUT_DIR}"
+echo "engine pkg-config (${TARGET}): wrote 7 .pc packages into ${OUT_DIR}"

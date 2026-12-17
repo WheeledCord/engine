@@ -28,13 +28,14 @@ raylib is a submodule, compiled from source into `build/core/raylib/` on the fir
 after that. If you cloned without `--recurse-submodules`, run `git submodule update --init` first.
 
 ```sh
-make all           # build the 4 static archives in build/core/
-make sdk           # stage headers, archives, raylib, shaders, and .pc files in build/core/sdk
-make install       # install the SDK into PREFIX (default ~/.local)
-make smoke         # purity, gameplay, regression, headless_sim_test, and pkg-config SDK checks
-make integration   # graphical core_integration --smoke and regression_test --runner
-make full-check    # smoke plus integration
-make run           # run graphical core_integration interactively
+make all                  # build the 4 static archives in build/core/
+make sdk                  # stage headers, archives, raylib, shaders, and .pc files in build/core/sdk
+make install              # install Linux SDK into PREFIX (default ~/.local)
+make TARGET=win64 install # install Windows x86_64 SDK into PREFIX (default ~/.local/win64)
+make smoke                # purity, gameplay, regression, headless_sim_test, and pkg-config SDK checks
+make integration          # graphical core_integration --smoke and regression_test --runner
+make full-check           # smoke plus integration
+make run                  # run graphical core_integration interactively
 ```
 
 ## Documentation
@@ -74,18 +75,28 @@ GLSL 120 shaders, `trench_schema_gen.scm`, `trench-gen` (if built), and `pkg-con
 - `libtrench_audio.a` (`engine-audio.pc`) — sound/music cache, named buses, and 3D positional voices.
 - `libtrench_script.a` (`engine-script.pc`) — 100% headless `s7` Scheme bindings over `TrenchWorld`,
   extension tables, and `TrenchCanvas`.
-- Umbrella packages: `engine-core.pc` (`engine-render` + `engine-audio` + `engine-sim`) and
-  `engine.pc` (`engine-core` + `engine-script`).
+- Umbrella packages: `engine-core.pc` (`engine-render` + `engine-audio` + `engine-sim`),
+  `engine.pc` (`engine-core` + `engine-script`), and `engine-gui.pc` (adds Windows `-mwindows` +
+  Subsystem 6.0 for shipping GUI games; transparent no-op on Linux).
 
 Projects build with standard `make` or `cc` using `pkg-config`:
 
 ```sh
-# Full runtime (sim + render + audio + script)
+# Full runtime (sim + render + audio + script; add engine-gui for GUI subsystem on Windows)
 PKG_CONFIG_PATH=~/.local/lib/pkgconfig cc -std=c99 -O2 \
-  $(PKG_CONFIG_PATH=~/.local/lib/pkgconfig pkg-config --cflags engine) \
+  $(PKG_CONFIG_PATH=~/.local/lib/pkgconfig pkg-config --cflags engine engine-gui) \
   src/*.c \
-  $(PKG_CONFIG_PATH=~/.local/lib/pkgconfig pkg-config --libs engine) \
+  $(PKG_CONFIG_PATH=~/.local/lib/pkgconfig pkg-config --libs engine engine-gui) \
   -o mygame
+
+# Windows GUI executable cross-compiled from Linux (manifest, VERSIONINFO, optional .ico, no console)
+~/.local/win64/bin/trench-win32-res --out build/app.res.o \
+  --name "My Game" --exe mygame.exe --version 1.0.0.0 --icon assets/app.ico
+PKG_CONFIG_PATH=~/.local/win64/lib/pkgconfig x86_64-w64-mingw32-gcc -std=c99 -O2 \
+  $(PKG_CONFIG_PATH=~/.local/win64/lib/pkgconfig pkg-config --cflags engine engine-gui) \
+  src/*.c build/app.res.o \
+  $(PKG_CONFIG_PATH=~/.local/win64/lib/pkgconfig pkg-config --libs engine engine-gui) \
+  -o mygame.exe
 
 # Headless dedicated server (zero raylib, GL, or X11)
 PKG_CONFIG_PATH=~/.local/lib/pkgconfig cc -std=c99 -O2 \

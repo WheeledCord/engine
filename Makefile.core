@@ -13,16 +13,21 @@ ifeq ($(OS),Windows_NT)
 CC ?= gcc
 AR ?= ar
 NM ?= nm
+PREFIX ?= $(HOME)/.local
+HOST_MATCHES_TARGET := yes
 else
 CC := x86_64-w64-mingw32-gcc
 AR := x86_64-w64-mingw32-ar
 NM := x86_64-w64-mingw32-nm
+# Keep cross-compiled Windows installs out of Linux's ~/.local SDK prefix.
+PREFIX ?= $(HOME)/.local/win64
+HOST_MATCHES_TARGET :=
 endif
 BUILD ?= build/win64
 EXE := .exe
 ENET_OS_SRC := vendor/enet/win32.c
 ENET_CFLAGS := -std=c99 -O2 -w -Ivendor/enet/include
-LDLIBS := -Wl,--gc-sections -Wl,--stack,8388608 -lopengl32 -lgdi32 -lwinmm -lole32 -lws2_32 -lm -Wl,-Bstatic,-lpthread,-Bdynamic -static-libgcc
+LDLIBS := -Wl,--gc-sections -Wl,--stack,8388608 -lopengl32 -lgdi32 -lwinmm -lole32 -ladvapi32 -lws2_32 -lm -Wl,-Bstatic,-lpthread,-Bdynamic -static-libgcc
 SIM_LDLIBS := -Wl,--gc-sections -Wl,--stack,8388608 -lws2_32 -lwinmm -lm -static-libgcc
 RAYLIB_MAKE_ARGS := OS=Windows_NT PLATFORM=PLATFORM_DESKTOP GRAPHICS=GRAPHICS_API_OPENGL_21 CC='$(CC)' AR='$(AR)' CUSTOM_CFLAGS='$(RAYLIB_CFLAGS)'
 RUN_TARGET = $(if $(filter Windows_NT,$(OS)),$(1),WINEDEBUG=-all wine $(1))
@@ -30,6 +35,8 @@ else
 CC ?= cc
 AR ?= ar
 NM ?= nm
+PREFIX ?= $(HOME)/.local
+HOST_MATCHES_TARGET := $(if $(filter Windows_NT,$(OS)),,yes)
 BUILD ?= build/core
 EXE :=
 ENET_OS_SRC := vendor/enet/unix.c
@@ -170,9 +177,8 @@ $(BUILD)/headless_sim_test$(EXE): $(BUILD)/headless_sim/main.o $(BUILD)/libtrenc
 # its own, never into a project's own directory. Runtime headers live in include/, the authoring
 # tools' headers apart in include-authoring/, so a runtime project cannot reach them by accident.
 SDK ?= $(BUILD)/sdk
-PREFIX ?= $(HOME)/.local
 RUNTIME_HEADERS := $(filter-out core/platform_win32_internal.h,$(wildcard core/*.h))
-sdk: $(MODULE_LIBS) $(RLLIB) gameplay/script/trench_schema_gen.scm
+sdk: $(MODULE_LIBS) $(RLLIB) gameplay/script/trench_schema_gen.scm tools/win32_res.sh
 	rm -rf $(SDK)
 	mkdir -p $(SDK)/include/core $(SDK)/include/gameplay/script $(SDK)/lib/pkgconfig $(SDK)/bin \
 		$(SDK)/share/engine
@@ -182,9 +188,11 @@ sdk: $(MODULE_LIBS) $(RLLIB) gameplay/script/trench_schema_gen.scm
 	cp $(MODULE_LIBS) $(RLLIB) $(SDK)/lib/
 	cp -r core/shaders $(SDK)/share/engine/
 	cp gameplay/script/trench_schema_gen.scm $(SDK)/share/engine/
-	if [ -x tools/trench-gen/.lake/build/bin/trench_gen ]; then \
-		cp tools/trench-gen/.lake/build/bin/trench_gen $(SDK)/bin/trench-gen; \
-		chmod +x $(SDK)/bin/trench-gen; \
+	cp tools/win32_res.sh $(SDK)/bin/trench-win32-res
+	chmod +x $(SDK)/bin/trench-win32-res
+	if [ -n "$(HOST_MATCHES_TARGET)" ] && [ -x "tools/trench-gen/.lake/build/bin/trench_gen$(EXE)" ]; then \
+		cp "tools/trench-gen/.lake/build/bin/trench_gen$(EXE)" "$(SDK)/bin/trench-gen$(EXE)"; \
+		chmod +x "$(SDK)/bin/trench-gen$(EXE)"; \
 	fi
 	sh tools/write_pc.sh "$(abspath $(SDK))" "$(ENGINE_REV)" "$(SDK)/lib/pkgconfig" "$(TARGET)"
 	@echo "SDK $(ENGINE_REV) ($(TARGET)) staged in $(SDK) (PKG_CONFIG_PATH=$(abspath $(SDK))/lib/pkgconfig)"
@@ -196,7 +204,8 @@ install: sdk
 		$(PREFIX)/share/engine/docs $(PREFIX)/share/engine/fonts
 	rm -f $(PREFIX)/lib/libcore.a $(PREFIX)/lib/libgameplay.a $(PREFIX)/lib/libscript.a \
 		$(PREFIX)/lib/libtrench_*.a $(PREFIX)/lib/pkgconfig/engine*.pc \
-		$(PREFIX)/bin/engine-build $(PREFIX)/bin/engine-new
+		$(PREFIX)/bin/engine-build $(PREFIX)/bin/engine-new \
+		$(PREFIX)/bin/trench-gen $(PREFIX)/bin/trench-gen.exe $(PREFIX)/bin/trench-win32-res
 	cp -r $(SDK)/include $(SDK)/lib $(SDK)/bin $(SDK)/share $(PREFIX)/
 	sh tools/write_pc.sh "$(abspath $(PREFIX))" "$(ENGINE_REV)" "$(PREFIX)/lib/pkgconfig" "$(TARGET)"
 	@echo "Installed ($(TARGET)) to $(PREFIX). PKG_CONFIG_PATH=$(PREFIX)/lib/pkgconfig"
@@ -224,12 +233,31 @@ test-sdk: sdk
 	elif command -v wine >/dev/null 2>&1; then \
 		WINEDEBUG=-all wine $(BUILD)/sdk-smoke/sim_only$(EXE); \
 	fi
-	@printf '%s\n' '#include "core/engine.h"' '#include "gameplay/script/script_mealy.h"' 'static void s(void){TrenchScriptMealyClose(0);}' 'EngineApplication EngineApplicationMain(int c,char**v){(void)c;(void)v;(void)s;return EngineApplicationDefault();}' > $(BUILD)/sdk-smoke/full_app.c
+	@printf '%s\n' '#include "core/engine.h"' '#include "gameplay/script/script_mealy.h"' 'static void s(void){TrenchScriptMealyClose(0);EngineToggleFullscreen();EngineEnsureCapturableWindow();}' 'EngineApplication EngineApplicationMain(int c,char**v){(void)c;(void)v;(void)s;return EngineApplicationDefault();}' > $(BUILD)/sdk-smoke/full_app.c
 	PKG_CONFIG_PATH="$(abspath $(SDK))/lib/pkgconfig" $(CC) -std=c99 -O2 -Wall -Wextra -Werror \
 		$$(PKG_CONFIG_PATH="$(abspath $(SDK))/lib/pkgconfig" pkg-config --cflags engine) \
 		$(BUILD)/sdk-smoke/full_app.c \
 		$$(PKG_CONFIG_PATH="$(abspath $(SDK))/lib/pkgconfig" pkg-config --libs engine) \
 		-o $(BUILD)/sdk-smoke/full_app$(EXE)
+	@if [ "$(TARGET)" = "win64" ]; then \
+		sh "$(SDK)/bin/trench-win32-res" --out "$(BUILD)/sdk-smoke/app.res.o" \
+			--name "SDK Smoke" --exe "gui_app.exe" --version 0.1.0.0; \
+		PKG_CONFIG_PATH="$(abspath $(SDK))/lib/pkgconfig" $(CC) -std=c99 -O2 -Wall -Wextra -Werror \
+			$$(PKG_CONFIG_PATH="$(abspath $(SDK))/lib/pkgconfig" pkg-config --cflags engine engine-gui) \
+			$(BUILD)/sdk-smoke/full_app.c "$(BUILD)/sdk-smoke/app.res.o" \
+			$$(PKG_CONFIG_PATH="$(abspath $(SDK))/lib/pkgconfig" pkg-config --libs engine engine-gui) \
+			-o $(BUILD)/sdk-smoke/gui_app$(EXE); \
+		if command -v x86_64-w64-mingw32-objdump >/dev/null 2>&1; then \
+			x86_64-w64-mingw32-objdump -p $(BUILD)/sdk-smoke/gui_app$(EXE) | grep -q 'Subsystem[[:space:]]*00000002' || { echo "ERROR: engine-gui did not set Windows GUI subsystem" >&2; exit 1; }; \
+			x86_64-w64-mingw32-objdump -p $(BUILD)/sdk-smoke/gui_app$(EXE) | grep -q 'MajorSubsystemVersion[[:space:]]*6' || { echo "ERROR: engine-gui did not set Subsystem 6.0" >&2; exit 1; }; \
+		fi; \
+	else \
+		PKG_CONFIG_PATH="$(abspath $(SDK))/lib/pkgconfig" $(CC) -std=c99 -O2 -Wall -Wextra -Werror \
+			$$(PKG_CONFIG_PATH="$(abspath $(SDK))/lib/pkgconfig" pkg-config --cflags engine engine-gui) \
+			$(BUILD)/sdk-smoke/full_app.c \
+			$$(PKG_CONFIG_PATH="$(abspath $(SDK))/lib/pkgconfig" pkg-config --libs engine engine-gui) \
+			-o $(BUILD)/sdk-smoke/gui_app$(EXE); \
+	fi
 	@rm -rf $(BUILD)/sdk-smoke
 	@echo "pkg-config SDK smoke test ($(TARGET)): PASS"
 BUILD_RUN := $(if $(filter /%,$(BUILD)),$(BUILD),./$(BUILD))
