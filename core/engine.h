@@ -87,4 +87,23 @@ EngineApplication EngineApplicationMain(int argc, char **argv);
  * @return Zero after normal exit, or nonzero after startup or render failure.
  */
 int EngineRun(const EngineConfig *config, const EngineProject *project, void *context);
+/**
+ * @brief Reports whether the window is currently in fullscreen or borderless windowed fullscreen.
+ */
+bool EngineIsFullscreen(void);
+/**
+ * @brief Toggles capture-safe borderless windowed fullscreen and re-applies platform window
+ *        capture registration (e.g. Win32 virtual desktop / WS_EX_APPWINDOW).
+ */
+void EngineToggleFullscreen(void);
+/**
+ * @brief Switches between windowed and capture-safe borderless fullscreen when state differs.
+ */
+void EngineSetFullscreen(bool fullscreen);
+/**
+ * @brief Re-applies platform capture and taskbar registration to the active window.
+ *
+ * Call after direct raylib window-state changes on Windows if needed; no-op on other platforms.
+ */
+void EngineEnsureCapturableWindow(void);
 #endif

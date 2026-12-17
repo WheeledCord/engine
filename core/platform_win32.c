@@ -66,6 +66,115 @@ static BOOL CALLBACK FindCurrentDesktopCb(HWND h, LPARAM lp)
     return TRUE;
 }
 
+/* Tier 2 (empty virtual desktop): create an invisible, off-screen top-level probe window so
+   Windows Shell assigns it to the active virtual desktop, query its GUID, and destroy it. */
+static BOOL TryProbeWindowDesktopGuid(IVirtualDesktopManager *vdm, GUID *outGuid)
+{
+    HWND probe = CreateWindowExW(
+        WS_EX_APPWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+        L"STATIC",
+        L"",
+        WS_POPUP,
+        -32000, -32000, 1, 1,
+        NULL, NULL, GetModuleHandleW(NULL), NULL);
+    if (!probe)
+        return FALSE;
+
+    SetLayeredWindowAttributes(probe, 0, 0, LWA_ALPHA);
+    ShowWindow(probe, SW_SHOWNOACTIVATE);
+
+    MSG msg;
+    while (PeekMessageW(&msg, probe, 0, 0, PM_REMOVE))
+        DispatchMessageW(&msg);
+
+    GUID g = {0};
+    BOOL ok = SUCCEEDED(vdm->lpVtbl->GetWindowDesktopId(vdm, probe, &g)) && !IsGuidZero(&g);
+    DestroyWindow(probe);
+    if (ok)
+        *outGuid = g;
+    return ok;
+}
+
+static BOOL ReadRegGuid(const wchar_t *subkey, const wchar_t *valueName, BOOL allowList, GUID *outGuid)
+{
+    HKEY key = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ, &key) != ERROR_SUCCESS)
+        return FALSE;
+
+    BYTE buf[256];
+    DWORD type = 0;
+    DWORD size = (DWORD)sizeof buf;
+    LONG rc = RegQueryValueExW(key, valueName, NULL, &type, buf, &size);
+    RegCloseKey(key);
+
+    if (rc != ERROR_SUCCESS || type != REG_BINARY)
+        return FALSE;
+    if (!allowList)
+    {
+        if (size != (DWORD)sizeof(GUID))
+            return FALSE;
+    }
+    else
+    {
+        if (size < (DWORD)sizeof(GUID) || (size % (DWORD)sizeof(GUID)) != 0)
+            return FALSE;
+    }
+
+    GUID g = {0};
+    memcpy(&g, buf, sizeof(GUID));
+    if (IsGuidZero(&g))
+        return FALSE;
+    *outGuid = g;
+    return TRUE;
+}
+
+static BOOL FormatSessionDesktopKey(DWORD sessionId, wchar_t *out, size_t cap)
+{
+    static const wchar_t kPrefix[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SessionInfo\\";
+    static const wchar_t kSuffix[] = L"\\VirtualDesktops";
+    wchar_t digits[16];
+    size_t dlen = 0;
+    DWORD v = sessionId;
+    do
+    {
+        digits[dlen++] = (wchar_t)(L'0' + (v % 10u));
+        v /= 10u;
+    } while (v != 0u && dlen < sizeof digits / sizeof digits[0]);
+
+    size_t plen = (sizeof kPrefix / sizeof kPrefix[0]) - 1u;
+    size_t slen = (sizeof kSuffix / sizeof kSuffix[0]) - 1u;
+    if (plen + dlen + slen + 1u > cap)
+        return FALSE;
+
+    size_t pos = 0;
+    memcpy(out + pos, kPrefix, plen * sizeof(wchar_t));
+    pos += plen;
+    while (dlen > 0)
+        out[pos++] = digits[--dlen];
+    memcpy(out + pos, kSuffix, (slen + 1u) * sizeof(wchar_t));
+    return TRUE;
+}
+
+/* Tier 3 (fallback when empty desktop probe did not settle synchronously): read Explorer's
+   CurrentVirtualDesktop (SessionInfo\<sid>\VirtualDesktops on Win10 2004+/Win11, then legacy
+   VirtualDesktops, then the first entry of VirtualDesktopIDs on single-desktop installs). */
+static BOOL TryRegistryCurrentDesktopGuid(GUID *outGuid)
+{
+    DWORD sessionId = 0;
+    if (ProcessIdToSessionId(GetCurrentProcessId(), &sessionId))
+    {
+        wchar_t sessionKey[160];
+        if (FormatSessionDesktopKey(sessionId, sessionKey, sizeof sessionKey / sizeof sessionKey[0]) &&
+            ReadRegGuid(sessionKey, L"CurrentVirtualDesktop", FALSE, outGuid))
+            return TRUE;
+    }
+
+    static const wchar_t kBaseKey[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops";
+    if (ReadRegGuid(kBaseKey, L"CurrentVirtualDesktop", FALSE, outGuid))
+        return TRUE;
+    return ReadRegGuid(kBaseKey, L"VirtualDesktopIDs", TRUE, outGuid);
+}
+
 static void EnsureRegisteredOnCurrentVirtualDesktop(HWND hwnd)
 {
     HRESULT coHr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
@@ -76,17 +185,40 @@ static void EnsureRegisteredOnCurrentVirtualDesktop(HWND hwnd)
     if (SUCCEEDED(CoCreateInstance(&kCLSID_VDM, NULL, CLSCTX_ALL, &kIID_VDM, (void **)&vdm)) && vdm)
     {
         BOOL onCur = FALSE;
-        if (SUCCEEDED(vdm->lpVtbl->IsWindowOnCurrentVirtualDesktop(vdm, hwnd, &onCur)) && !onCur)
+        GUID selfGuid = {0};
+        BOOL hasGuid = SUCCEEDED(vdm->lpVtbl->GetWindowDesktopId(vdm, hwnd, &selfGuid)) &&
+                       !IsGuidZero(&selfGuid);
+        BOOL okCur = SUCCEEDED(vdm->lpVtbl->IsWindowOnCurrentVirtualDesktop(vdm, hwnd, &onCur));
+        if (!(okCur && onCur && hasGuid))
         {
             /* Windows 10/11 can leave GLFW windows unassigned to a virtual desktop, causing
                Chromium/WebRTC/OBS window-capture checks (IsWindowOnCurrentDesktop) to drop them.
-               Explicitly move the window onto the active virtual desktop GUID. */
+               Resolve the active desktop GUID via: (1) another visible window on this desktop,
+               (2) a temporary invisible top-level probe window (handles empty desktops), or
+               (3) Explorer's VirtualDesktops registry keys. */
+            GUID targetGuid = {0};
+            BOOL found = FALSE;
+
             FindDesktopCtx ctx = {0};
             ctx.vdm = vdm;
             ctx.self = hwnd;
             EnumWindows(FindCurrentDesktopCb, (LPARAM)&ctx);
             if (ctx.found)
-                vdm->lpVtbl->MoveWindowToDesktop(vdm, hwnd, &ctx.foundGuid);
+            {
+                targetGuid = ctx.foundGuid;
+                found = TRUE;
+            }
+            else if (TryProbeWindowDesktopGuid(vdm, &targetGuid))
+            {
+                found = TRUE;
+            }
+            else if (TryRegistryCurrentDesktopGuid(&targetGuid))
+            {
+                found = TRUE;
+            }
+
+            if (found)
+                vdm->lpVtbl->MoveWindowToDesktop(vdm, hwnd, &targetGuid);
         }
         vdm->lpVtbl->Release(vdm);
     }
@@ -133,6 +265,32 @@ void CorePlatformWin32EnsureCapturableWindow(void *rawHwnd)
     }
 
     EnsureRegisteredOnCurrentVirtualDesktop(hwnd);
+}
+
+bool CorePlatformWin32GetExecutableDirUtf8(char *out, size_t cap)
+{
+    if (!out || cap < 2u)
+        return false;
+    out[0] = '\0';
+
+    wchar_t widePath[4096];
+    DWORD len = GetModuleFileNameW(NULL, widePath, (DWORD)(sizeof widePath / sizeof widePath[0]));
+    if (len == 0u || len >= (DWORD)(sizeof widePath / sizeof widePath[0]))
+        return false;
+
+    DWORD cut = len;
+    while (cut > 0u && widePath[cut - 1u] != L'\\' && widePath[cut - 1u] != L'/')
+        cut--;
+    if (cut == 0u)
+        return false;
+    if (cut > 1u && !(cut == 3u && widePath[1] == L':'))
+        cut--;
+    widePath[cut] = L'\0';
+
+    int needed = WideCharToMultiByte(CP_UTF8, 0, widePath, -1, NULL, 0, NULL, NULL);
+    if (needed <= 0 || (size_t)needed > cap)
+        return false;
+    return WideCharToMultiByte(CP_UTF8, 0, widePath, -1, out, (int)cap, NULL, NULL) == needed;
 }
 
 void CorePlatformWin32ResetFrameClock(void)
@@ -187,6 +345,12 @@ void CorePlatformWin32WaitFrame(double targetSeconds)
 void CorePlatformWin32Init(void) {}
 void CorePlatformWin32Shutdown(void) {}
 void CorePlatformWin32EnsureCapturableWindow(void *rawHwnd) { (void)rawHwnd; }
+bool CorePlatformWin32GetExecutableDirUtf8(char *out, size_t cap)
+{
+    (void)out;
+    (void)cap;
+    return false;
+}
 void CorePlatformWin32ResetFrameClock(void) {}
 void CorePlatformWin32WaitFrame(double targetSeconds) { (void)targetSeconds; }
 

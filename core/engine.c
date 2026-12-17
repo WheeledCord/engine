@@ -8,8 +8,58 @@
 #include "platform_win32_internal.h"
 #include "core/world_draw.h"
 #include "core/collision3d.h"
+#include <limits.h>
 #include <math.h>
 #include <string.h>
+
+#ifdef _WIN32
+static unsigned char *Win32LoadFileDataCallback(const char *fileName, int *dataSize)
+{
+    if (dataSize)
+        *dataSize = 0;
+    size_t bytes = 0;
+    unsigned char *raw = CoreReadData(fileName, &bytes);
+    if (!raw || bytes > (size_t)INT_MAX)
+    {
+        CoreFreeData(raw);
+        return NULL;
+    }
+    unsigned char *copy = (unsigned char *)MemAlloc((unsigned int)(bytes ? bytes : 1u));
+    if (!copy)
+    {
+        CoreFreeData(raw);
+        return NULL;
+    }
+    if (bytes)
+        memcpy(copy, raw, bytes);
+    CoreFreeData(raw);
+    if (dataSize)
+        *dataSize = (int)bytes;
+    return copy;
+}
+
+static char *Win32LoadFileTextCallback(const char *fileName)
+{
+    size_t bytes = 0;
+    unsigned char *raw = CoreReadData(fileName, &bytes);
+    if (!raw || bytes >= (size_t)INT_MAX)
+    {
+        CoreFreeData(raw);
+        return NULL;
+    }
+    char *copy = (char *)MemAlloc((unsigned int)(bytes + 1u));
+    if (!copy)
+    {
+        CoreFreeData(raw);
+        return NULL;
+    }
+    if (bytes)
+        memcpy(copy, raw, bytes);
+    copy[bytes] = '\0';
+    CoreFreeData(raw);
+    return copy;
+}
+#endif
 static EngineInput PollInput(void)
 {
     EngineInput f = {0};
@@ -57,6 +107,41 @@ static const EngineConfig *runningConfig;
 
 const EngineConfig *EngineRunningConfig(void) { return runningConfig; }
 
+bool EngineIsFullscreen(void)
+{
+    if (!IsWindowReady())
+        return false;
+    return IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE) || IsWindowFullscreen();
+}
+
+void EngineEnsureCapturableWindow(void)
+{
+    if (!IsWindowReady())
+        return;
+    CorePlatformWin32EnsureCapturableWindow(GetWindowHandle());
+}
+
+void EngineToggleFullscreen(void)
+{
+    if (!IsWindowReady())
+        return;
+    /* Prefer borderless windowed fullscreen over exclusive fullscreen so Windows Desktop
+       Duplication (Discord, OBS, WebRTC) keeps capturing the window cleanly. */
+    if (IsWindowFullscreen())
+        ToggleFullscreen();
+    else
+        ToggleBorderlessWindowed();
+    CorePlatformWin32EnsureCapturableWindow(GetWindowHandle());
+}
+
+void EngineSetFullscreen(bool fullscreen)
+{
+    if (!IsWindowReady())
+        return;
+    if (EngineIsFullscreen() != fullscreen)
+        EngineToggleFullscreen();
+}
+
 int EngineRunApplication(const EngineApplication *application)
 {
     if (!application) { TraceLog(LOG_ERROR, "Engine: missing application descriptor"); return 1; }
@@ -76,11 +161,34 @@ int EngineRunApplication(const EngineApplication *application)
     }
     runningConfig = c;
     CorePlatformWin32Init();
+#ifdef _WIN32
+    SetLoadFileDataCallback(Win32LoadFileDataCallback);
+    SetLoadFileTextCallback(Win32LoadFileTextCallback);
+#endif
     SetConfigFlags(c->windowFlags);
     InitWindow(c->width, c->height, c->title ? c->title : "Core");
-    if (!IsWindowReady()) { CorePlatformWin32Shutdown(); runningConfig = NULL; return 1; }
+    if (!IsWindowReady())
+    {
+#ifdef _WIN32
+        SetLoadFileDataCallback(NULL);
+        SetLoadFileTextCallback(NULL);
+#endif
+        CorePlatformWin32Shutdown();
+        runningConfig = NULL;
+        return 1;
+    }
     CorePlatformWin32EnsureCapturableWindow(GetWindowHandle());
-    CoreSetDataRoot(c->engine_path ? c->engine_path : GetApplicationDirectory());
+    if (c->engine_path)
+    {
+        CoreSetDataRoot(c->engine_path);
+    }
+    else
+    {
+        char exeDir[512];
+        CoreSetDataRoot(CorePlatformWin32GetExecutableDirUtf8(exeDir, sizeof exeDir)
+                            ? exeDir
+                            : GetApplicationDirectory());
+    }
     SetExitKey(KEY_NULL);
 #ifdef _WIN32
     /* Pace frames via QS_SENDMESSAGE-aware MsgWaitForMultipleObjects instead of raylib's Sleep(). */
@@ -88,7 +196,17 @@ int EngineRunApplication(const EngineApplication *application)
 #else
     SetTargetFPS(c->targetFps);
 #endif
-    if (!CoreCheckCapabilities(c->requirements)) { CloseWindow(); CorePlatformWin32Shutdown(); runningConfig = NULL; return 1; }
+    if (!CoreCheckCapabilities(c->requirements))
+    {
+        CloseWindow();
+#ifdef _WIN32
+        SetLoadFileDataCallback(NULL);
+        SetLoadFileTextCallback(NULL);
+#endif
+        CorePlatformWin32Shutdown();
+        runningConfig = NULL;
+        return 1;
+    }
     CoreDiagnostics diagnostics = {0};
     CoreDiagnosticsSetCurrent(&diagnostics);
     bool initialised = !p->Init || p->Init(context);
@@ -202,6 +320,10 @@ int EngineRunApplication(const EngineApplication *application)
     WorldDrawShutdown();
     CoreCollision3DInvalidateCache();
     CloseWindow();
+#ifdef _WIN32
+    SetLoadFileDataCallback(NULL);
+    SetLoadFileTextCallback(NULL);
+#endif
     CorePlatformWin32Shutdown();
     runningConfig = NULL;
     CoreDiagnosticsSetCurrent(NULL);
