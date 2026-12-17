@@ -551,13 +551,22 @@ static void ExtTableScriptChecks(Test *test)
           "stratum 2 refuses ext-destroy!");
 
     /* Scheme (world-save! path) and (world-load! path) round-trip + Stratum-2 isolation. */
-    const char *save_path = "/tmp/trench_w9_scheme.twld";
-    const char *stratum2_save_path = "/tmp/trench_w9_scheme_s2.twld";
+#ifdef _WIN32
+#define TEST_SAVE_PATH "trench_w9_scheme.twld"
+#define TEST_STRATUM2_SAVE_PATH "trench_w9_scheme_s2.twld"
+#define TEST_RELOAD_PATH "trench_w8_ext_reload.scm"
+#else
+#define TEST_SAVE_PATH "/tmp/trench_w9_scheme.twld"
+#define TEST_STRATUM2_SAVE_PATH "/tmp/trench_w9_scheme_s2.twld"
+#define TEST_RELOAD_PATH "/tmp/trench_w8_ext_reload.scm"
+#endif
+    const char *save_path = TEST_SAVE_PATH;
+    const char *stratum2_save_path = TEST_STRATUM2_SAVE_PATH;
     remove(save_path);
     remove(stratum2_save_path);
     ok = TrenchScriptMealyEval(
         sm,
-        "(world-save! \"/tmp/trench_w9_scheme.twld\")",
+        "(world-save! \"" TEST_SAVE_PATH "\")",
         &answer);
     Check(test, ok && answer && strcmp(answer, "#t") == 0,
           "(world-save! path) succeeds outside stratum 2");
@@ -580,7 +589,7 @@ static void ExtTableScriptChecks(Test *test)
 
     ok = TrenchScriptMealyEval(
         sm,
-        "(world-load! \"/tmp/trench_w9_scheme.twld\")",
+        "(world-load! \"" TEST_SAVE_PATH "\")",
         &answer);
     Check(test, ok && answer && strcmp(answer, "#t") == 0,
           "(world-load! path) succeeds outside stratum 2");
@@ -605,7 +614,7 @@ static void ExtTableScriptChecks(Test *test)
         "(varlet (rootlet) 's2-load-ran #f)\n"
         "(set! (b 'next_think_tick) (+ (world-tick) 1))\n"
         "(define (on-body-tick self inbox fired)\n"
-        "  (world-load! \"/tmp/trench_w9_scheme.twld\")\n"
+        "  (world-load! \"" TEST_SAVE_PATH "\")\n"
         "  (varlet (rootlet) 's2-load-ran #t))\n",
         NULL);
     trench_world_step(mw, NULL, 0u, 1024u);
@@ -620,7 +629,7 @@ static void ExtTableScriptChecks(Test *test)
         "(varlet (rootlet) 's2-save-ran #f)\n"
         "(set! (b 'next_think_tick) (+ (world-tick) 1))\n"
         "(define (on-body-tick self inbox fired)\n"
-        "  (world-save! \"/tmp/trench_w9_scheme_s2.twld\")\n"
+        "  (world-save! \"" TEST_STRATUM2_SAVE_PATH "\")\n"
         "  (varlet (rootlet) 's2-save-ran #t))\n",
         NULL);
     trench_world_step(mw, NULL, 0u, 1024u);
@@ -638,7 +647,10 @@ static void ExtTableScriptChecks(Test *test)
     /* SyncTables idempotency + Reload preserving TRENCH_<EXT>_KIND_ID constants. */
     Check(test, TrenchScriptMealySyncTables(sm) && TrenchScriptMealySyncTables(sm),
           "TrenchScriptMealySyncTables is idempotent across repeated calls");
-    const char *reload_path = "/tmp/trench_w8_ext_reload.scm";
+    const char *reload_path = TEST_RELOAD_PATH;
+#undef TEST_SAVE_PATH
+#undef TEST_STRATUM2_SAVE_PATH
+#undef TEST_RELOAD_PATH
     FILE *rf = fopen(reload_path, "w");
     Check(test, rf != NULL, "ext reload script fixture opens");
     if (rf)

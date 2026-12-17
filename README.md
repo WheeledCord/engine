@@ -13,13 +13,15 @@ regression checks.
 
 ## Building
 
-Linux, with a C99 compiler, `make`, `git`, `pkg-config`, and the X11/OpenGL development packages
-(zero Python required):
+Linux (C99 compiler, `make`, `git`, `pkg-config`, and X11/OpenGL development packages) or Windows
+64-bit (`TARGET=win64`, native MinGW-w64 or Linux cross-compile with `x86_64-w64-mingw32-gcc`; zero
+Python required):
 
 ```sh
 git clone --recurse-submodules https://github.com/WheeledCord/engine.git
 cd engine
-make all
+make all                  # Linux (default TARGET=linux, output in build/core/)
+make TARGET=win64 sdk     # Windows x86_64 SDK in build/win64/sdk/ (static winpthread/libgcc)
 ```
 
 raylib is a submodule, compiled from source into `build/core/raylib/` on the first build and cached

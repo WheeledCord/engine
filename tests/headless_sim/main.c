@@ -23,7 +23,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 static int failures;
 static void Check(bool ok, const char *what)
@@ -2099,26 +2101,31 @@ static void MealyHardeningChecks(void)
     Check(w->renderables.count == rc0 + 1u, "a dead body handle refuses the renderable spawn");
 
     /* Delta monotonicity: a blob whose tick does not advance past the base is rejected. */
-    TrenchWorldRing ring;
-    trench_world_ring_init(&ring);
-    trench_world_ring_push(&ring, w);
-    uint32_t base_tick = w->tick;
-    trench_world_step(w, NULL, 0u, 1024u);
-    uint8_t buf[16384];
-    size_t n = 0u;
-    Check(trench_world_ring_write_delta(&ring, base_tick, w, buf, sizeof buf, &n), "hardening delta writes");
-    uint8_t tampered[16384];
-    memcpy(tampered, buf, n);
-    uint32_t same = base_tick; /* new_tick == base_tick: not strictly forward */
-    /* The bit codec packs the 32-bit tick LSB-first, so byte 0 holds the low octet. */
-    tampered[0] = (uint8_t)same; tampered[1] = (uint8_t)(same >> 8);
-    tampered[2] = (uint8_t)(same >> 16); tampered[3] = (uint8_t)(same >> 24);
-    TrenchWorld *cli = calloc(1, sizeof *cli);
-    trench_world_init(cli);
-    Check(!trench_world_ring_read_delta(&ring, base_tick, cli, tampered, n),
-          "read_delta rejects a non-advancing tick");
-    Check(trench_world_ring_read_delta(&ring, base_tick, cli, buf, n), "the honest delta still reads");
-    free(cli);
+    TrenchWorldRing *ring = calloc(1, sizeof *ring);
+    Check(ring != NULL, "hardening delta ring allocates");
+    if (ring)
+    {
+        trench_world_ring_init(ring);
+        trench_world_ring_push(ring, w);
+        uint32_t base_tick = w->tick;
+        trench_world_step(w, NULL, 0u, 1024u);
+        uint8_t buf[16384];
+        size_t n = 0u;
+        Check(trench_world_ring_write_delta(ring, base_tick, w, buf, sizeof buf, &n), "hardening delta writes");
+        uint8_t tampered[16384];
+        memcpy(tampered, buf, n);
+        uint32_t same = base_tick; /* new_tick == base_tick: not strictly forward */
+        /* The bit codec packs the 32-bit tick LSB-first, so byte 0 holds the low octet. */
+        tampered[0] = (uint8_t)same; tampered[1] = (uint8_t)(same >> 8);
+        tampered[2] = (uint8_t)(same >> 16); tampered[3] = (uint8_t)(same >> 24);
+        TrenchWorld *cli = calloc(1, sizeof *cli);
+        trench_world_init(cli);
+        Check(!trench_world_ring_read_delta(ring, base_tick, cli, tampered, n),
+              "read_delta rejects a non-advancing tick");
+        Check(trench_world_ring_read_delta(ring, base_tick, cli, buf, n), "the honest delta still reads");
+        free(cli);
+        free(ring);
+    }
     free(w);
 }
 
@@ -2657,6 +2664,9 @@ cleanup:
 
 static void TrenchGenSchemaHazardChecks(void)
 {
+#ifdef _WIN32
+    return;
+#else
     const char *gen_bin = "tools/trench-gen/.lake/build/bin/trench_gen";
     if (access(gen_bin, X_OK) != 0)
         return;
@@ -2786,6 +2796,7 @@ static void TrenchGenSchemaHazardChecks(void)
 
     remove(out_h);
     remove(out_c);
+#endif
 }
 
 static void DummySaveHandler(TrenchRowCtx *ctx, uint32_t self_handle, uint32_t slot)
@@ -2866,7 +2877,11 @@ static void WorldSaveLoadChecks(void)
     su->col_speed[uslot] = 3.5f;
     su->col_dead[uslot] = false;
 
+#ifdef _WIN32
+    const char *save_path = "trench_w9_save.twld";
+#else
     const char *save_path = "/tmp/trench_w9_save.twld";
+#endif
     Check(trench_world_save_file(sw, save_path), "trench_world_save_file writes TWLD snapshot");
 
     /* Seed dirty state and handler pointers on lw before loading. */
@@ -2935,7 +2950,11 @@ static void WorldSaveLoadChecks(void)
         lw->tick = 55u;
         lu->col_hp[uslot] = 77;
 
+#ifdef _WIN32
+        const char *trunc_path = "trench_w9_trunc.twld";
+#else
         const char *trunc_path = "/tmp/trench_w9_trunc.twld";
+#endif
         FILE *tf = fopen(trunc_path, "wb");
         if (tf)
         {

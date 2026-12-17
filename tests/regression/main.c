@@ -32,7 +32,7 @@
 #include "core/waypoints.h"
 #include "core/transform.h"
 #include "rlgl.h"
-#include <GL/gl.h>
+#include "external/glad.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
