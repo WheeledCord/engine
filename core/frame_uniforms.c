@@ -4,7 +4,7 @@
 
 #include "frame_uniforms.h"
 #include "config.h"
-#include <GL/gl.h>
+#include "external/glad.h"
 #include "rlgl.h"
 #include <limits.h>
 #include <stdlib.h>

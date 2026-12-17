@@ -4,7 +4,7 @@
 
 #include "render_target.h"
 #include "rlgl.h"
-#include <GL/gl.h>
+#include "external/glad.h"
 #include <stddef.h>
 void CoreUnloadRT(RenderTexture *rt)
 {

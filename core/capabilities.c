@@ -8,7 +8,7 @@
 #include "render_target.h"
 #include "rlgl.h"
 #include "shader.h"
-#include <GL/gl.h>
+#include "external/glad.h"
 #include <stdlib.h>
 #include <string.h>
 static bool Has(const char *s, const char *name)
@@ -134,6 +134,8 @@ bool CoreCheckCapabilities(CoreRequirements r)
 
 int CoreMaxTextureSize(void)
 {
+    if (!glad_glGetIntegerv)
+        return 0;
     GLint size = 0;
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &size);
     return size;
@@ -141,6 +143,8 @@ int CoreMaxTextureSize(void)
 
 bool CoreCheckGraphicsErrors(const char *where)
 {
+    if (!glad_glGetError)
+        return true;
     bool ok = true;
     GLenum e;
     while ((e = glGetError()) != GL_NO_ERROR)
@@ -156,7 +160,7 @@ bool CorePreferCpuSkinning(void)
     const char *env = getenv("TRENCH_CPU_SKINNING");
     if (env && env[0])
         return env[0] != '0';
-    if (rlGetShaderIdDefault() == 0)
+    if (rlGetShaderIdDefault() == 0 || !glad_glGetString)
         return false;
     const char *renderer = (const char *)glGetString(GL_RENDERER);
     if (!renderer)

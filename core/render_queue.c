@@ -7,7 +7,7 @@
 #include "raylib.h"
 #include "raymath.h"
 #include "rlgl.h"
-#include <GL/gl.h>
+#include "external/glad.h"
 #include <config.h>
 #include <math.h>
 #include <stdlib.h>

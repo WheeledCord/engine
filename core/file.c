@@ -2,16 +2,24 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#else
 // fsync and fileno are POSIX, outside strict C99.
 #define _POSIX_C_SOURCE 200809L
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include "file.h"
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #define CORE_ROOT_CAPACITY 512
 #define CORE_ROOT_SEARCH_DEPTH 6
@@ -20,16 +28,26 @@ static char s_root[CORE_ROOT_CAPACITY];
 
 static bool IsRegularFile(const char *path)
 {
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(path);
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+#else
     // Not fopen: opening a directory succeeds on glibc, which would let a directory of the same
     // name shadow the file being looked for.
     struct stat entry;
     return stat(path, &entry) == 0 && S_ISREG(entry.st_mode);
+#endif
 }
 
 static bool IsDirectory(const char *path)
 {
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(path);
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
     struct stat entry;
     return stat(path, &entry) == 0 && S_ISDIR(entry.st_mode);
+#endif
 }
 
 // A drive letter or a UNC prefix is absolute on Windows, where the leading slash test is not enough.
@@ -97,8 +115,13 @@ unsigned char *CoreReadData(const char *path, size_t *outSize)
     FILE *f = actual ? fopen(actual, "rb") : NULL;
     if (!f)
         return NULL;
+#ifdef _WIN32
+    struct _stat st;
+    if (_fstat(_fileno(f), &st) != 0 || (st.st_mode & _S_IFREG) == 0)
+#else
     struct stat st;
     if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode))
+#endif
     {
         fclose(f);
         return NULL;
@@ -170,6 +193,27 @@ FILE *CoreAtomicBegin(CoreAtomicFile *atomic, const char *path)
         (size_t)snprintf(atomic->temporary, sizeof atomic->temporary, "%s.tmp", path) >=
             sizeof atomic->temporary)
         return NULL;
+#ifdef _WIN32
+    int flags = _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY;
+    int fd = _open(atomic->temporary, flags, _S_IREAD | _S_IWRITE);
+    if (fd < 0 && errno == EEXIST)
+    {
+        DWORD attr = GetFileAttributesA(atomic->temporary);
+        if (attr != INVALID_FILE_ATTRIBUTES &&
+            (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0 &&
+            DeleteFileA(atomic->temporary))
+            fd = _open(atomic->temporary, flags, _S_IREAD | _S_IWRITE);
+    }
+    if (fd < 0)
+        return NULL;
+    atomic->file = _fdopen(fd, "wb");
+    if (!atomic->file)
+    {
+        _close(fd);
+        DeleteFileA(atomic->temporary);
+        return NULL;
+    }
+#else
     int flags = O_CREAT | O_EXCL | O_WRONLY;
 #ifdef O_NOFOLLOW
     flags |= O_NOFOLLOW;
@@ -191,6 +235,7 @@ FILE *CoreAtomicBegin(CoreAtomicFile *atomic, const char *path)
         unlink(atomic->temporary);
         return NULL;
     }
+#endif
     return atomic->file;
 }
 
@@ -199,13 +244,24 @@ bool CoreAtomicCommit(CoreAtomicFile *atomic, bool ok)
     if (!atomic || !atomic->file)
         return false;
     // Buffered bytes can still fail to write here, so every step has to be checked before the old
-    // file is given up. fsync makes the rename safe against a crash as well as a full disk.
+    // file is given up. fsync/_commit makes the replace safe against a crash as well as a full disk.
+#ifdef _WIN32
+    ok = ok && !ferror(atomic->file) && fflush(atomic->file) == 0 && _commit(_fileno(atomic->file)) == 0;
+#else
     ok = ok && !ferror(atomic->file) && fflush(atomic->file) == 0 && fsync(fileno(atomic->file)) == 0;
+#endif
     if (fclose(atomic->file) != 0)
         ok = false;
     atomic->file = NULL;
+#ifdef _WIN32
+    if (ok && MoveFileExA(atomic->temporary, atomic->path,
+                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        return true;
+    DeleteFileA(atomic->temporary);
+#else
     if (ok && rename(atomic->temporary, atomic->path) == 0)
         return true;
     remove(atomic->temporary);
+#endif
     return false;
 }

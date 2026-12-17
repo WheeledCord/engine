@@ -2,21 +2,36 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 /* clock_gettime and CLOCK_MONOTONIC are POSIX, and -std=c99 alone hides them. This has to precede
    every include in the translation unit to take effect. */
 #define _POSIX_C_SOURCE 199309L
+#include <time.h>
+#endif
 
 #include "net_clock.h"
 #include <math.h>
 #include <string.h>
-#include <time.h>
 
 double CoreNetClockNow(void)
 {
+#ifdef _WIN32
+    static LARGE_INTEGER freq = {0};
+    if (freq.QuadPart == 0)
+        QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER now = {0};
+    if (freq.QuadPart <= 0 || !QueryPerformanceCounter(&now))
+        return 0.0;
+    return (double)now.QuadPart / (double)freq.QuadPart;
+#else
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
         return 0.0;
     return (double)now.tv_sec + (double)now.tv_nsec * 1e-9;
+#endif
 }
 
 bool CoreNetClockInit(CoreNetClock *clock, int tickRate, int sendRate)
