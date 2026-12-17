@@ -5,6 +5,7 @@
 #include "engine.h"
 #include "file.h"
 #include "diagnostics_internal.h"
+#include "platform_win32_internal.h"
 #include "core/world_draw.h"
 #include "core/collision3d.h"
 #include <math.h>
@@ -74,13 +75,20 @@ int EngineRunApplication(const EngineApplication *application)
         return 1;
     }
     runningConfig = c;
+    CorePlatformWin32Init();
     SetConfigFlags(c->windowFlags);
     InitWindow(c->width, c->height, c->title ? c->title : "Core");
-    if (!IsWindowReady()) { runningConfig = NULL; return 1; }
+    if (!IsWindowReady()) { CorePlatformWin32Shutdown(); runningConfig = NULL; return 1; }
+    CorePlatformWin32EnsureCapturableWindow(GetWindowHandle());
     CoreSetDataRoot(c->engine_path ? c->engine_path : GetApplicationDirectory());
     SetExitKey(KEY_NULL);
+#ifdef _WIN32
+    /* Pace frames via QS_SENDMESSAGE-aware MsgWaitForMultipleObjects instead of raylib's Sleep(). */
+    SetTargetFPS(0);
+#else
     SetTargetFPS(c->targetFps);
-    if (!CoreCheckCapabilities(c->requirements)) { CloseWindow(); runningConfig = NULL; return 1; }
+#endif
+    if (!CoreCheckCapabilities(c->requirements)) { CloseWindow(); CorePlatformWin32Shutdown(); runningConfig = NULL; return 1; }
     CoreDiagnostics diagnostics = {0};
     CoreDiagnosticsSetCurrent(&diagnostics);
     bool initialised = !p->Init || p->Init(context);
@@ -160,7 +168,11 @@ int EngineRunApplication(const EngineApplication *application)
             limit = limit > 0 && limit < c->idleFps ? limit : c->idleFps;
         if (c->backgroundFps > 0 && (!IsWindowFocused() || IsWindowMinimized()))
             limit = limit > 0 && limit < c->backgroundFps ? limit : c->backgroundFps;
+#ifdef _WIN32
+        frameLimit = limit;
+#else
         if (limit != frameLimit) { SetTargetFPS(limit); frameLimit = limit; }
+#endif
         if (running)
         {
             BeginDrawing();
@@ -176,6 +188,12 @@ int EngineRunApplication(const EngineApplication *application)
                 eventWaiting = wait;
             }
             EndDrawing();
+#ifdef _WIN32
+            if (frameLimit > 0 && !eventWaiting)
+                CorePlatformWin32WaitFrame(1.0 / (double)frameLimit);
+            else
+                CorePlatformWin32ResetFrameClock();
+#endif
         }
     }
     if (p->Shutdown) p->Shutdown(context);
@@ -184,6 +202,7 @@ int EngineRunApplication(const EngineApplication *application)
     WorldDrawShutdown();
     CoreCollision3DInvalidateCache();
     CloseWindow();
+    CorePlatformWin32Shutdown();
     runningConfig = NULL;
     CoreDiagnosticsSetCurrent(NULL);
     return result;
